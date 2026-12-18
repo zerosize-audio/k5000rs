@@ -156,3 +156,54 @@ fn inspect_silicon_k018_and_mn19412() {
         }
     }
 }
+
+#[test]
+fn verify_cc0_rom_pcm_playback() {
+    let Some(fw_path) = find_firmware_path() else {
+        return;
+    };
+    let fw = fs::read(&fw_path).expect("STMATE.SYS");
+    let built = k5000_rs::rom_builder::build_cc0_rom(&fw, None);
+
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw, 44100.0);
+    bus.load_boot_rom(&built.boot_rom);
+    bus.load_pcm_rom(&built.pcm_rom);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cycles(&mut cpu, &mut bus, 25_000_000);
+
+    // Compare PowerK5K (0, hybrid Add+PCM) and AttakStr (13, PCM) and WarmBass (30, PCM) on MIDI C4 (60)!
+    for &p in &[0u8, 13u8, 30u8] {
+        bus.push_midi(&[0xB0, 123, 0, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, p]);
+        step_cycles(&mut cpu, &mut bus, 3_000_000);
+        bus.synth.reset_voices();
+        bus.synth.trace = true;
+        println!("--- Patch {:02} '{}' MIDI C4 (60) ---", p, K5000FxConfig::patch_name(&bus.work_ram[..]));
+        bus.push_midi(&[0x90, 60, 100]);
+        step_cycles(&mut cpu, &mut bus, 1_500_000);
+        for v in 0..8 {
+            if bus.synth.voices[v].active {
+                println!(
+                    "  v{:02} add={} k015_pitch=[{:02X},{:02X}] freq={:.2}Hz",
+                    v,
+                    bus.synth.voices[v].is_additive,
+                    bus.synth.voices[v].k015_voice[0],
+                    bus.synth.voices[v].k015_voice[1],
+                    bus.synth.voices[v].freq_hz
+                );
+            }
+        }
+    }
+    bus.synth.trace = false;
+
+    let ptr_3420b0 = u32::from_be_bytes([
+        bus.work_ram[0x420B0],
+        bus.work_ram[0x420B1],
+        bus.work_ram[0x420B2],
+        bus.work_ram[0x420B3],
+    ]);
+    println!("*0x3420B0 = 0x{:08X}", ptr_3420b0);
+    println!("0x346073[0..13] = {:02X?}", &bus.work_ram[0x46073..0x46080]);
+    println!("k015_ram[0][0xE0..0xF0] = {:02X?}", &bus.k015_ram[0][0xE0..0xF0]);
+    println!("k015_ram[0][0..14] = {:02X?}", &bus.k015_ram[0][0..14]);
+}

@@ -6,10 +6,12 @@
 //!     k5000-rs <STMATE.SYS> <out.wav> [patch 0..63] [--dry] [--boot-rom <path>] [--pcm-rom <path>]
 //!     k5000-rs --render-all <STMATE.SYS> <out_dir> [--dry] [--boot-rom <path>] [--pcm-rom <path>]
 //!     k5000-rs --bench <STMATE.SYS> [--dry] [--boot-rom <path>] [--pcm-rom <path>]
+//!     k5000-rs --build-rom <STMATE.SYS> <out_dir> [--custom-wavs <wav_dir>]
 
 use k5000_rs::bus::K5000Bus;
 use k5000_rs::fr30::Fr30;
 use k5000_rs::fx::K5000FxConfig;
+use k5000_rs::rom_builder::build_cc0_rom;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -313,11 +315,12 @@ fn run_render_all(
     let audition = build_patch_audition_events();
     let duration_sec = 4.5;
     let mut showcase_samples: Vec<(f32, f32)> = Vec::new();
-    let showcase_indices: &[u8] = &[0, 2, 5, 11, 16, 26, 35, 45, 51, 63];
+    let showcase_indices: &[u8] = &[0, 5, 13, 19, 25, 30, 31, 52, 63];
 
     let t_all = Instant::now();
     let mut additive_patches = 0usize;
     let mut pcm_only_patches = 0usize;
+    let mut audible_patches = 0usize;
 
     println!("\nRendering all 64 Bank A factory patches to '{}'...", out_dir);
     println!(
@@ -351,6 +354,9 @@ fn run_render_all(
         }
 
         let (peak, rms_db, max_delta) = audio_stats(&samples);
+        if peak > 1e-4 {
+            audible_patches += 1;
+        }
         let fname = format!("{:02}_{}.wav", p, sanitize_filename(&name));
         let fpath = Path::new(out_dir).join(&fname);
         write_wav_stereo_16(&fpath, SAMPLE_RATE, &samples).expect("write patch wav");
@@ -398,8 +404,8 @@ fn run_render_all(
         total_audio_sec / total_wall_sec
     );
     println!(
-        "Summary: {} additive patches rendered with audio, {} PCM-only patches (clean silence without external PCM ROM).",
-        additive_patches, pcm_only_patches
+        "Summary: {}/64 patches rendered with audio ({} additive/hybrid, {} PCM-only).",
+        audible_patches, additive_patches, pcm_only_patches
     );
     println!("Showcase reel written to '{}'", showcase_path.display());
 }
@@ -457,6 +463,7 @@ fn main() {
     let mut dry = false;
     let mut boot_rom_path: Option<String> = None;
     let mut pcm_rom_path: Option<String> = None;
+    let mut custom_wavs_path: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
@@ -470,9 +477,44 @@ fn main() {
                 i += 1;
                 pcm_rom_path = raw_args.get(i).cloned();
             }
+            "--custom-wavs" => {
+                i += 1;
+                custom_wavs_path = raw_args.get(i).cloned();
+            }
             _ => args.push(raw_args[i].clone()),
         }
         i += 1;
+    }
+
+    if args.len() >= 2 && args[1] == "--build-rom" {
+        let fw_path = args.get(2).map(|s| s.as_str()).unwrap_or("roms/STMATE.SYS");
+        let out_dir = args.get(3).map(|s| s.as_str()).unwrap_or("roms");
+        let fw = fs::read(fw_path).unwrap_or_else(|e| {
+            eprintln!("Failed to read firmware '{}': {}", fw_path, e);
+            std::process::exit(1);
+        });
+        fs::create_dir_all(out_dir).expect("create rom output dir");
+        let t0 = Instant::now();
+        let built = build_cc0_rom(&fw, custom_wavs_path.as_deref().map(Path::new));
+        let boot_out = Path::new(out_dir).join("boot_rom.bin");
+        let pcm_out = Path::new(out_dir).join("pcm_rom.bin");
+        fs::write(&boot_out, &built.boot_rom).expect("write boot_rom.bin");
+        fs::write(&pcm_out, &built.pcm_rom).expect("write pcm_rom.bin");
+        println!(
+            "Built CC0 K5000W ROM set in {:.2?}: {} waves ({} custom WAVs, {} total 16-bit samples)",
+            t0.elapsed(),
+            built.wave_count,
+            built.custom_wav_count,
+            built.total_samples
+        );
+        println!(
+            "  {} ({} bytes)\n  {} ({} bytes)",
+            boot_out.display(),
+            built.boot_rom.len(),
+            pcm_out.display(),
+            built.pcm_rom.len()
+        );
+        return;
     }
 
     let boot_rom_data = boot_rom_path

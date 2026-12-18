@@ -238,8 +238,10 @@ pub struct AdditiveVoice {
     pub ff_env_val: f32,
     pub ff_env_stage: u8, // 0=atk, 1=dec, 2=rel
 
-    // Optional PCM ROM playback state (when external PCM ROM is provided)
+    // K015-FP external PCM Sample ROM playback state
     pub pcm_addr: u32,
+    pub pcm_len: u32,
+    pub pcm_loop: bool,
     pub pcm_pos: f64,
 
     // Raw hardware register snapshots
@@ -305,6 +307,8 @@ impl Default for AdditiveVoice {
             ff_env_val: 0.0,
             ff_env_stage: 0,
             pcm_addr: 0,
+            pcm_len: 0,
+            pcm_loop: false,
             pcm_pos: 0.0,
             k018_regs: [0; 12],
             k015_voice: [0; 7],
@@ -790,19 +794,51 @@ impl K5000Synth {
         if !is_additive {
             self.pcm_keyons += 1;
             if self.pcm_rom.is_some() {
-                // External PCM ROM loaded: extract 24-bit sample start address from stage[1..4]
+                // K015-FP hardware PCM key-on staging (copied from 0x0D2C6C/0x0D5A9C by STMATE.SYS @ 0x115046..0x115092):
+                //   stage[0] bit 7 = loop enable
+                //   stage[1..4]    = 24-bit sample start index in PCM ROM
+                //   stage[4..6]    = 16-bit sample/loop length
+                voice.pcm_loop = (voice.k015_keyon[0] & 0x80) != 0;
                 voice.pcm_addr = ((voice.k015_keyon[1] as u32) << 16)
                     | ((voice.k015_keyon[2] as u32) << 8)
                     | (voice.k015_keyon[3] as u32);
+                voice.pcm_len =
+                    ((voice.k015_keyon[4] as u32) << 8) | (voice.k015_keyon[5] as u32);
                 voice.pcm_pos = 0.0;
-                voice.active = true;
-                voice.gate = true;
+                voice.active = voice.pcm_len > 0;
+                voice.gate = voice.active;
+                voice.age_samples = 0;
+                voice.silent_samples = 0;
+                voice.svf_ic1 = 0.0;
+                voice.svf_ic2 = 0.0;
+                voice.dca_gain = 0.0; // smooth 1 ms fade-in
                 voice.sync_from_k015(self.sample_rate as f64);
                 voice.dcf_cutoff_hz = voice.dcf_target_hz;
                 voice.update_svf_coeffs(self.sample_rate);
-                self.active_mask |= 1u32 << v;
+                let pan_byte = voice.k015_keyon[0x19] as i32;
+                let pan = (((v as i32 % 5) - 2) as f32 * 0.14
+                    + ((pan_byte - 96) as f32 * 0.002))
+                    .clamp(-0.6, 0.6);
+                let ang = (pan + 1.0) * 0.25 * PI;
+                voice.pan_l = ang.cos();
+                voice.pan_r = ang.sin();
+                if voice.active {
+                    self.active_mask |= 1u32 << v;
+                }
+                if self.trace {
+                    println!(
+                        "[K015 PCM v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz addr=0x{:06X} len={} loop={}",
+                        v,
+                        voice.freq_hz,
+                        voice.k015_voice[5],
+                        voice.dcf_target_hz,
+                        voice.pcm_addr,
+                        voice.pcm_len,
+                        voice.pcm_loop
+                    );
+                }
             } else {
-                // Authentic silicon: no external PCM ROM dump present -> keep PCM source silent
+                // Authentic silicon: no external PCM ROM loaded -> keep PCM source silent
                 voice.active = false;
                 voice.gate = false;
             }
@@ -1035,17 +1071,41 @@ impl K5000Synth {
                     }
                     voice.phase = phase;
                 } else if let Some(ref rom) = self.pcm_rom {
-                    let rate = voice.freq_hz / 261.6256;
+                    // K015-FP hardware linearly-interpolated 16-bit PCM ROM playback with seamless loop wrap
+                    let rate = (voice.freq_hz / 261.62558) * (44100.0 / (sr as f64));
                     let base = voice.pcm_addr as usize;
+                    let len = voice.pcm_len as usize;
+                    let len_f = len as f64;
+                    let looped = voice.pcm_loop;
                     let mut pos = voice.pcm_pos;
+                    let rom_len = rom.len();
+
                     for i in 0..n {
-                        let idx = base + (pos as usize);
-                        pos += rate;
-                        let raw_sample = if idx < rom.len() {
-                            (rom[idx] as f32) * (1.0 / 32768.0) * svf_in_gain
+                        let raw_sample = if len > 1 && base + len <= rom_len {
+                            if looped {
+                                while pos >= len_f {
+                                    pos -= len_f;
+                                }
+                                let p0 = pos as usize;
+                                let p1 = if p0 + 1 < len { p0 + 1 } else { 0 };
+                                let frac = (pos - (p0 as f64)) as f32;
+                                let s0 = (rom[base + p0] as f32) * (1.0 / 32768.0);
+                                let s1 = (rom[base + p1] as f32) * (1.0 / 32768.0);
+                                (s0 + (s1 - s0) * frac) * svf_in_gain
+                            } else if pos < len_f - 1.0 {
+                                let p0 = pos as usize;
+                                let frac = (pos - (p0 as f64)) as f32;
+                                let s0 = (rom[base + p0] as f32) * (1.0 / 32768.0);
+                                let s1 = (rom[base + p0 + 1] as f32) * (1.0 / 32768.0);
+                                (s0 + (s1 - s0) * frac) * svf_in_gain
+                            } else {
+                                0.0
+                            }
                         } else {
                             0.0
                         };
+                        pos += rate;
+
                         let v3 = raw_sample - ic2;
                         let v1 = a1 * ic1 + a2 * v3;
                         let v2 = ic2 + a2 * ic1 + a3 * v3;
