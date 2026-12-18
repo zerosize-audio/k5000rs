@@ -1,8 +1,10 @@
-# k5000-rs
+# k5000-rs (`k5000rs`)
 
-A zero-dependency Rust hardware emulator for the **Kawai K5000W** Advanced Additive Synthesizer running the original **Fujitsu FR30 (MB91101) OS v4.03 firmware (`STMATE.SYS`)** headless (no LCD required) at **15.8×–22.0× realtime**.
+A Rust hardware emulator and native **CLAP + VST3 audio plugin (`k5000rs`)** for the **Kawai K5000W** Advanced Additive Synthesizer running the original unmodified **Fujitsu FR30 (MB91101) OS v4.03 firmware (`STMATE.SYS`)** headless (no LCD required) at **15.8×–22.0× realtime**.
 
-Designed as a clean, embeddable Rust core intended to be wrapped into a native audio plugin (`nih-plug` + custom UI), including a built-in **CC0 K5000W Hardware ROM Compiler** so all 64/64 Bank A patches work out of the box—and so users will be able to build custom PCM ROMs from their own WAV samples directly inside the future plugin.
+- **Zero engine substitution:** Every patch edit in the plugin sends genuine Kawai K5000 SysEx (`F0 40 00 10 00 0A ... F7`) directly into the running FR30 CPU, K018-FP additive ASIC, and K015-FP 32-voice tone generator.
+- **Silver & Black Swiss-Architectural UI + 3D CAD Background:** Scalable 11-tab interface (`nih-plug` + `egui`) in satin silver (`#D6DAE0`) and pitch black (`#0D0F14`) over a live OpenGL 3.2 Core hidden-line 3D Kawai K5000R wireframe with per-tab camera presets.
+- **Built-in CC0 1.0 ROM & Interactive ROM Builder:** Prompts you for your legally obtained `STMATE.SYS` (or `k5kw403.zip`) on first launch, compiles our **CC0 1.0 Public Domain PCM ROM** automatically as the default, and includes a dedicated **`ROM`** tab to inject your own `.wav` samples into any of the 464 PCM wave slots or load physical hardware ROM dumps.
 
 ---
 
@@ -75,9 +77,46 @@ Because the physical K5000W Boot/Wave-Table and PCM Mask ROM chips are copyright
 
 ---
 
-## Building & Running
+## `k5000rs` CLAP & VST3 Audio Plugin
 
-Requires Rust 1.75+ (zero external crate dependencies).
+### Building & Installing the Plugin
+
+```bash
+# Build & bundle release CLAP and VST3 plugins
+cargo xtask bundle k5000rs-plugin --release
+
+# Output bundles:
+#   target/bundled/k5000rs.clap
+#   target/bundled/k5000rs.vst3
+
+# macOS install:
+cp -R target/bundled/k5000rs.clap ~/Library/Audio/Plug-Ins/CLAP/
+cp -R target/bundled/k5000rs.vst3 ~/Library/Audio/Plug-Ins/VST3/
+```
+
+On first launch in your DAW, **`k5000rs`** prompts you to select your Kawai K5000W OS v4.03 file (`STMATE.SYS` or `k5kw403.zip` — extracted automatically into `~/Library/Application Support/k5000rs` on macOS). Once loaded, our **CC0 1.0 Public Domain PCM ROM** is built automatically (~132 ms) as the default so all 64/64 Bank A patches play immediately.
+
+### Full 11-Tab Editing Architecture
+
+| Tab | Capabilities |
+|---|---|
+| **`HOME`** | Bank A patch selector (`A01–A64`), live interactive signal chain (`SRC 1–6 → FORMANT → DCF → DCA → FX+EQ → OUT`), scoped patch randomizer + undo, and 8 performance encoders (`E1–E8`) |
+| **`PROGRAMS`** | 64-patch Bank A browser parsed live from `STMATE.SYS`, Init, Revert, Rename, and standard `.syx` Single Patch import/export |
+| **`SOURCE`** | Per-source Additive (`K018`) / PCM (`K015`) switching, 464-wave searchable picker, Pitch Envelope (6-stage), Key Zones, Poly/Solo/Portamento, AM Ring Mod, and 6-Source Overview Map |
+| **`HARMONICS`** | Click/drag 64-harmonic Soft & Loud drawpads, waveform generators (`SAW`, `SQUARE`, `ODD`, `EVEN`, `ORGAN`, `BELL`, `SMOOTH`, `CLEAR`, `RAND`), per-harmonic 4-stage envelopes for all 64 partials (`Apply to All 64`), and Hardware Morph Mode (`T1–T4`) |
+| **`FORMANT`** | Interactive 128-band Formant Filter drawpad (1 band/semitone), spectral presets (`VOWEL AAH/OOH`, `STRINGS`, `BRASS`, `COMB`, `BANDPASS`), Formant Envelope, and Formant LFO |
+| **`FILTER`** | Live K015-FP 12 dB/oct LP/HP curve visualizer, Cutoff/Reso/Env/Vel/KS dials, and interactive 6-stage DCF Envelope |
+| **`AMP`** | Interactive 6-stage DCA Envelope, Source Level/Pan, Velocity Curve, and full Key-Scaling + Velocity rate/level modulation |
+| **`MOD`** | Per-source LFO (Triangle/Saw/Random + Vibrato/Growl/Tremolo + KS), full Controller Modulation Matrix (Aftertouch 1–2, Mod Wheel 1–2, Expression 1–2, Assignable 1–2), and K5000 Macro Controllers 1–4 |
+| **`FX`** | Interactive FX routing signal chain (Algorithms 1–4), EFX Slots 1–4 (37 algorithms), Reverb (11 algorithms), interactive 7-Band Graphic EQ (`-6` to `+6 dB`), and Real-time Effect Control 1–2 |
+| **`ROM`** | **Interactive K5000W ROM Builder**: switch between **CC0 1.0 Default**, **Custom WAV Builder** (browse/search all 464 slots, preview waveforms, assign per-slot `.wav` or bulk-import `<id>_name.wav` folders, hot-reload live into K015-FP, or export `boot_rom.bin` + `pcm_rom.bin`), or **External Dump** (physical hardware ROMs) |
+| **`SETUP`** | OS v4.03 firmware selector/reloader, ROM source & FX rack toggles, 3D K5000R background toggle, UI window scale (`50%–125%` + drag-resize grip), and live FR30/K018/K015/MN19412A telemetry |
+
+---
+
+## Building & Running (CLI Core)
+
+Requires Rust 1.85+ (`k5000-rs` core binary has zero external crate dependencies; `k5000rs-plugin` uses `nih-plug` + `egui`).
 
 ```bash
 # 1. Build optimized release binary (LTO enabled)
@@ -131,6 +170,6 @@ Measured on Apple Silicon (`cargo build --release`, `opt-level = 3`, `lto = "fat
 - [x] K015-FP 32-voice TG registers, live DCF/DCA, active voice mask, hardware looped/one-shot PCM ROM reader
 - [x] CC0 Open PCM ROM Builder (`src/rom_builder.rs`) with custom user `.wav` slot overrides (`64/64` Bank A patches audible, zero overloads)
 - [x] 3× Panasonic MN19412A bit-banged I2C PRAM/CRAM capture + firmware-driven FX/EQ rack
+- [x] Wrap core into a `nih-plug` CLAP + VST3 plugin (`k5000rs`) with a Silver & Black 11-tab UI and live OpenGL 3.2 Core 3D Kawai K5000R background
+- [x] Embed the **Custom PCM ROM Builder** directly inside the plugin's `ROM` tab so users can build/hot-reload/export custom K5000W ROMs from their own `.wav` samples or load physical dumps
 - [ ] Reverse-engineer Panasonic MN19412A 32-bit VLIW microcode VM from captured PRAM/CRAM
-- [ ] Wrap core into a `nih-plug` VST3/CLAP/AU plugin with a modern custom UI
-- [ ] Embed the **Custom PCM ROM Builder** directly inside the plugin UI so users can load/pack their own PCM `.wav` samples into K5000W ROMs interactively

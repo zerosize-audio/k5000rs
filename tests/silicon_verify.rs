@@ -207,3 +207,64 @@ fn verify_cc0_rom_pcm_playback() {
     println!("k015_ram[0][0xE0..0xF0] = {:02X?}", &bus.k015_ram[0][0xE0..0xF0]);
     println!("k015_ram[0][0..14] = {:02X?}", &bus.k015_ram[0][0..14]);
 }
+
+#[test]
+fn verify_sysex_and_edit_buffer() {
+    let Some(fw_path) = find_firmware_path() else {
+        return;
+    };
+    let fw = fs::read(&fw_path).expect("STMATE.SYS");
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw, 44100.0);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cycles(&mut cpu, &mut bus, 25_000_000);
+
+    // Find 'PowerK5K' in work_ram
+    for i in 0x52000..0x54000 {
+        if &bus.work_ram[i..i + 8] == b"PowerK5K" {
+            println!("Found 'PowerK5K' in work_ram at 0x{:06X} (VA 0x{:08X})", i, 0x300000 + i);
+        }
+    }
+    let fx_off = 0x524BCusize;
+    let common_off = 0x524E4usize;
+    let src0_off = 0x5250Eusize;
+    println!("FX[0..16]     = {:02X?}", &bus.work_ram[fx_off..fx_off + 16]);
+    println!("Common[0..16] = {:02X?}", &bus.work_ram[common_off..common_off + 16]);
+    println!("Src0[0..32]   = {:02X?}", &bus.work_ram[src0_off..src0_off + 32]);
+
+    let snap_before = bus.work_ram.clone();
+    let k018_before = bus.k018_ram.clone();
+
+    // Send real Kawai K5000 Single Parameter Change SysEx messages!
+    // 1. Source 0 DCF Cutoff (sub5 = 0x2D = 45) -> 42 (0x2A)
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0x00, 0x00, 0x2D, 0x00, 0x2A, 0xF7]);
+    // 2. Common Volume (sub5 = 0x08) -> 0x66
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x66, 0xF7]);
+    // 3. Reverb Wet (sub1=3, sub2=0, sub3=1, sub4=0, sub5=1) -> 0x33
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00, 0x33, 0xF7]);
+    // 4. Soft Harmonic 0 of Source 2 (first ADD source in PowerK5K!) -> 0x55
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x41, 0x02, 0x00, 0x00, 0x00, 0x55, 0xF7]);
+    // 5. Formant Band 0 of Source 2 -> 0x44
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x43, 0x02, 0x00, 0x00, 0x00, 0x44, 0xF7]);
+    // 6. Harmonic Env Stage 0 Rate of Harmonic 0 of Source 2 -> 0x3A
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x44, 0x02, 0x00, 0x00, 0x00, 0x3A, 0xF7]);
+    step_cycles(&mut cpu, &mut bus, 4_000_000);
+
+    println!("Diffs in work_ram (matching 0x33/0x66/0x2A/0x55/0x44/0x3A):");
+    for i in 0..snap_before.len() {
+        let now = bus.work_ram[i];
+        if now != snap_before[i] && matches!(now, 0x33 | 0x66 | 0x2A | 0x55 | 0x44 | 0x3A) {
+            println!("  WRAM VA 0x{:08X} (+0x{:05X}): 0x{:02X} -> 0x{:02X}", 0x300000 + i, i, snap_before[i], now);
+        }
+    }
+    let mut k018_diffs = 0;
+    for i in 0..k018_before.len() {
+        if bus.k018_ram[i] != k018_before[i] {
+            if k018_diffs < 20 {
+                println!("  K018 +0x{:05X}: 0x{:02X} -> 0x{:02X}", i, k018_before[i], bus.k018_ram[i]);
+            }
+            k018_diffs += 1;
+        }
+    }
+    println!("Total K018 RAM diffs: {}", k018_diffs);
+}

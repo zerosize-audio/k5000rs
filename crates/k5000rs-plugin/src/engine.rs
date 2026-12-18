@@ -1,0 +1,624 @@
+//! Dedicated real-time Kawai K5000W hardware emulator worker thread & lock-free audio/MIDI bridge.
+//!
+//! Runs the unmodified Fujitsu FR30 OS v4.03 (`STMATE.SYS`), K018-FP additive ASIC, K015-FP
+//! 32-voice tone generator + PCM ROM reader, and MN19412A FX/EQ rack off the DAW audio thread.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_queue::SegQueue;
+use k5000_rs::bus::K5000Bus;
+use k5000_rs::fr30::Fr30;
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::os_files::{locate_firmware, resolve_roms, PluginSettings};
+use crate::patch::{
+    add_idx, parse_bank_a_catalog, src_idx, sysex_add_common, sysex_reverb, sysex_source,
+    BankAEntry, SinglePatch,
+};
+
+pub const NATIVE_SAMPLE_RATE: f32 = 44_100.0;
+pub const CPU_HZ: f64 = 20_000_000.0;
+pub const BLOCK_FRAMES: usize = 32;
+pub const PERIPH_BATCH_CYCLES: u32 = 256;
+pub const TARGET_LEAD_FRAMES: usize = 512; // ~11.6 ms low-latency ring lead
+pub const AUDIO_RING_CAP: usize = 16_384;
+pub const MIDI_RING_CAP: usize = 2_048;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineStatus {
+    Idle = 0,
+    NoFirmware = 1,
+    Booting = 2,
+    Running = 3,
+    Failed = 4,
+}
+
+impl EngineStatus {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::NoFirmware,
+            2 => Self::Booting,
+            3 => Self::Running,
+            4 => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MidiEvent {
+    pub stamp: u64,
+    pub data: [u8; 3],
+    pub len: u8,
+}
+
+pub enum Control {
+    ReloadFirmware(PluginSettings),
+    RebuildRom(PluginSettings),
+    LoadBankAPatch(u8),
+    SendSysex(Vec<u8>),
+    ApplyFullPatch(Box<SinglePatch>),
+    SetEnableFx(bool),
+    AuditionNote { note: u8, velocity: u8 },
+    AuditionOff { note: u8 },
+    Panic,
+    Stop,
+}
+
+pub struct Shared {
+    pub status: AtomicU8,
+    pub consumed: AtomicU64,
+    pub underruns: AtomicU64,
+    pub rt_speed_x100: AtomicU32,
+    pub active_voices: AtomicU32,
+    pub additive_voices: AtomicU32,
+    pub pcm_voices: AtomicU32,
+    pub peak_l_x1000: AtomicU32,
+    pub peak_r_x1000: AtomicU32,
+    pub mn19412_tx: AtomicU64,
+    pub offline: AtomicBool,
+    pub patch_rev: AtomicU64,
+    pub current_bank_a_idx: AtomicU32,
+    pub daw_macro_dirty: AtomicBool,
+    pub daw_macro_cutoff: AtomicI32,
+    pub daw_macro_reso: AtomicI32,
+    pub daw_macro_ff_bias: AtomicI32,
+    pub daw_macro_attack: AtomicI32,
+    pub daw_macro_decay: AtomicI32,
+    pub daw_macro_release: AtomicI32,
+    pub daw_macro_reverb: AtomicI32,
+    pub daw_fx_enable: AtomicI32,
+    pub control: SegQueue<Control>,
+    pub fw_label: Mutex<String>,
+    pub rom_label: Mutex<String>,
+    pub last_error: Mutex<Option<String>>,
+    pub bank_a: RwLock<Vec<BankAEntry>>,
+    pub active_patch: RwLock<SinglePatch>,
+    pub firmware_bytes: RwLock<Option<Vec<u8>>>,
+    wake_mu: Mutex<bool>,
+    wake_cv: Condvar,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            status: AtomicU8::new(EngineStatus::Idle as u8),
+            consumed: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            rt_speed_x100: AtomicU32::new(0),
+            active_voices: AtomicU32::new(0),
+            additive_voices: AtomicU32::new(0),
+            pcm_voices: AtomicU32::new(0),
+            peak_l_x1000: AtomicU32::new(0),
+            peak_r_x1000: AtomicU32::new(0),
+            mn19412_tx: AtomicU64::new(0),
+            offline: AtomicBool::new(false),
+            patch_rev: AtomicU64::new(1),
+            current_bank_a_idx: AtomicU32::new(0),
+            daw_macro_dirty: AtomicBool::new(false),
+            daw_macro_cutoff: AtomicI32::new(-1),
+            daw_macro_reso: AtomicI32::new(-1),
+            daw_macro_ff_bias: AtomicI32::new(-1),
+            daw_macro_attack: AtomicI32::new(-1),
+            daw_macro_decay: AtomicI32::new(-1),
+            daw_macro_release: AtomicI32::new(-1),
+            daw_macro_reverb: AtomicI32::new(-1),
+            daw_fx_enable: AtomicI32::new(-1),
+            control: SegQueue::new(),
+            fw_label: Mutex::new("NOT LOADED".into()),
+            rom_label: Mutex::new("CC0 1.0 DEFAULT (READY ON OS LOAD)".into()),
+            last_error: Mutex::new(None),
+            bank_a: RwLock::new(Vec::new()),
+            active_patch: RwLock::new(SinglePatch::default()),
+            firmware_bytes: RwLock::new(None),
+            wake_mu: Mutex::new(false),
+            wake_cv: Condvar::new(),
+        })
+    }
+
+    #[inline]
+    pub fn status(&self) -> EngineStatus {
+        EngineStatus::from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    pub fn push_control(&self, ctrl: Control) {
+        self.control.push(ctrl);
+        self.wake();
+    }
+
+    pub fn wake(&self) {
+        if let Ok(mut guard) = self.wake_mu.lock() {
+            *guard = true;
+            self.wake_cv.notify_one();
+        }
+    }
+
+    /// Non-blocking wakeup safe for the DAW audio thread (never sleeps or allocates).
+    #[inline]
+    pub fn wake_try(&self) {
+        if let Ok(mut guard) = self.wake_mu.try_lock() {
+            *guard = true;
+            self.wake_cv.notify_one();
+        }
+    }
+
+    fn wait_timeout(&self, dur: Duration) {
+        if let Ok(mut guard) = self.wake_mu.lock() {
+            if !*guard {
+                let (mut g, _) = self
+                    .wake_cv
+                    .wait_timeout(guard, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                *g = false;
+            } else {
+                *guard = false;
+            }
+        }
+    }
+}
+
+pub struct Engine {
+    pub audio: Consumer<(f32, f32)>,
+    pub midi: Producer<MidiEvent>,
+    shared: Arc<Shared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn spawn(shared: Arc<Shared>, initial_settings: PluginSettings) -> Self {
+        let (audio_prod, audio_cons) = RingBuffer::<(f32, f32)>::new(AUDIO_RING_CAP);
+        let (midi_prod, midi_cons) = RingBuffer::<MidiEvent>::new(MIDI_RING_CAP);
+
+        shared.push_control(Control::ReloadFirmware(initial_settings));
+
+        let s_clone = shared.clone();
+        let handle = thread::Builder::new()
+            .name("k5000rs-emu".into())
+            .spawn(move || worker_main(s_clone, audio_prod, midi_cons))
+            .expect("spawn k5000rs emulator worker thread");
+
+        Self {
+            audio: audio_cons,
+            midi: midi_prod,
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    #[inline]
+    pub fn wake(&self) {
+        self.shared.wake();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.push_control(Control::Stop);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[inline]
+fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
+    let target = cpu.cycles + run_cyc;
+    while cpu.cycles < target {
+        let rem = (target - cpu.cycles).min(PERIPH_BATCH_CYCLES as u64) as u32;
+        let elapsed = cpu.run_batch(bus, rem);
+        bus.tick_peripherals(cpu, elapsed);
+    }
+    if bus.fx_dirty {
+        bus.sync_fx();
+    }
+}
+
+fn boot_machine(
+    shared: &Arc<Shared>,
+    settings: &PluginSettings,
+) -> Option<(Fr30, K5000Bus, Vec<u8>)> {
+    shared
+        .status
+        .store(EngineStatus::Booting as u8, Ordering::Release);
+    if let Ok(mut e) = shared.last_error.lock() {
+        *e = None;
+    }
+
+    let Some((fw_path, fw_bytes)) = locate_firmware(settings) else {
+        shared
+            .status
+            .store(EngineStatus::NoFirmware as u8, Ordering::Release);
+        if let Ok(mut s) = shared.fw_label.lock() {
+            *s = "MISSING — SELECT STMATE.SYS OR K5KW403.ZIP".into();
+        }
+        return None;
+    };
+
+    // Parse all 64 Bank A factory patches straight from firmware
+    let catalog = parse_bank_a_catalog(&fw_bytes);
+    if let Ok(mut bank_a) = shared.bank_a.write() {
+        *bank_a = catalog;
+    }
+    if let Ok(mut fw_store) = shared.firmware_bytes.write() {
+        *fw_store = Some(fw_bytes.clone());
+    }
+
+    // Build / load ROM pair (CC0 Default built in ~132 ms unless user selected Custom or External)
+    let roms = resolve_roms(&fw_bytes, settings);
+    if let Ok(mut s) = shared.rom_label.lock() {
+        *s = roms.status_label;
+    }
+    if let Ok(mut s) = shared.fw_label.lock() {
+        *s = format!("OS v4.03 · {}", fw_path.file_name().and_then(|n| n.to_str()).unwrap_or("STMATE.SYS"));
+    }
+
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw_bytes.clone(), NATIVE_SAMPLE_RATE);
+    bus.load_boot_rom(&roms.boot_rom);
+    bus.load_pcm_rom(&roms.pcm_rom);
+    bus.synth.enable_fx = settings.enable_fx;
+
+    // Cold boot unmodified FR30 OS v4.03 (~58 ms wall time)
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cpu_cycles(&mut cpu, &mut bus, 25_000_000);
+    bus.sync_fx();
+
+    // Sync initial patch 0 (PowerK5K) from Bank A catalog + live Work RAM
+    if let Ok(bank_a) = shared.bank_a.read() {
+        if let Some(first) = bank_a.first() {
+            let mut p = first.patch.clone();
+            p.sync_from_work_ram(&*bus.work_ram);
+            if let Ok(mut ap) = shared.active_patch.write() {
+                *ap = p;
+            }
+        }
+    }
+    shared.current_bank_a_idx.store(0, Ordering::Relaxed);
+    shared.patch_rev.fetch_add(1, Ordering::Release);
+    shared.mn19412_tx.store(
+        bus.mn19412.iter().map(|d| d.i2c_transactions).sum(),
+        Ordering::Relaxed,
+    );
+    shared
+        .status
+        .store(EngineStatus::Running as u8, Ordering::Release);
+
+    Some((cpu, bus, fw_bytes))
+}
+
+fn worker_main(
+    shared: Arc<Shared>,
+    mut audio_out: Producer<(f32, f32)>,
+    mut midi_in: Consumer<MidiEvent>,
+) {
+    let mut machine: Option<(Fr30, K5000Bus, Vec<u8>)> = None;
+    let mut produced_frames: u64 = 0;
+    let mut cycle_accum: f64 = 0.0;
+    let cycles_per_sample = CPU_HZ / (NATIVE_SAMPLE_RATE as f64);
+    let mut pending_midi: Option<MidiEvent> = None;
+    let mut block = [(0.0f32, 0.0f32); BLOCK_FRAMES];
+
+    // Rolling speed telemetry window
+    let mut speed_wall = Duration::ZERO;
+    let mut speed_frames: u64 = 0;
+
+    loop {
+        // 1. Drain control queue (SysEx, program load, ROM rebuild, firmware reload)
+        while let Some(ctrl) = shared.control.pop() {
+            match ctrl {
+                Control::Stop => return,
+                Control::ReloadFirmware(settings) => {
+                    machine = boot_machine(&shared, &settings);
+                    cycle_accum = 0.0;
+                }
+                Control::RebuildRom(settings) => {
+                    if let Some((ref mut _cpu, ref mut bus, ref fw_bytes)) = machine {
+                        let roms = resolve_roms(fw_bytes, &settings);
+                        bus.load_boot_rom(&roms.boot_rom);
+                        bus.load_pcm_rom(&roms.pcm_rom);
+                        if let Ok(mut s) = shared.rom_label.lock() {
+                            *s = roms.status_label;
+                        }
+                    } else {
+                        machine = boot_machine(&shared, &settings);
+                    }
+                }
+                Control::LoadBankAPatch(idx) => {
+                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                        let idx = idx.min(63);
+                        // Real MIDI All Notes Off + Bank Select A (CC0=100, CC32=0) + Program Change
+                        bus.push_midi(&[0xB0, 123, 0, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, idx]);
+                        step_cpu_cycles(cpu, bus, 3_000_000);
+                        bus.synth.reset_voices();
+                        bus.sync_fx();
+                        if let Ok(bank_a) = shared.bank_a.read() {
+                            if let Some(entry) = bank_a.get(idx as usize) {
+                                let mut p = entry.patch.clone();
+                                p.sync_from_work_ram(&*bus.work_ram);
+                                if let Ok(mut ap) = shared.active_patch.write() {
+                                    *ap = p;
+                                }
+                            }
+                        }
+                        shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                        shared.patch_rev.fetch_add(1, Ordering::Release);
+                    }
+                }
+                Control::SendSysex(bytes) => {
+                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                        bus.push_midi(&bytes);
+                        // Give FR30 UART0 ISR enough cycles to process the SysEx cleanly
+                        let cyc = (bytes.len() as u64 * 12_000).clamp(150_000, 3_000_000);
+                        step_cpu_cycles(cpu, bus, cyc);
+                        bus.sync_fx();
+                    }
+                }
+                Control::ApplyFullPatch(patch) => {
+                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                        let stream = patch.to_param_sysex_stream();
+                        for chunk in stream.chunks(14 * 8) {
+                            bus.push_midi(chunk);
+                            step_cpu_cycles(cpu, bus, 400_000);
+                        }
+                        bus.sync_fx();
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            *ap = *patch;
+                        }
+                        shared.patch_rev.fetch_add(1, Ordering::Release);
+                    }
+                }
+                Control::SetEnableFx(en) => {
+                    if let Some((_, ref mut bus, _)) = machine {
+                        bus.synth.enable_fx = en;
+                    }
+                }
+                Control::AuditionNote { note, velocity } => {
+                    if let Some((_, ref mut bus, _)) = machine {
+                        bus.push_midi(&[0x90, note & 0x7F, velocity & 0x7F]);
+                    }
+                }
+                Control::AuditionOff { note } => {
+                    if let Some((_, ref mut bus, _)) = machine {
+                        bus.push_midi(&[0x80, note & 0x7F, 0]);
+                    }
+                }
+                Control::Panic => {
+                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                        bus.push_midi(&[0xB0, 123, 0, 0xB0, 120, 0]);
+                        step_cpu_cycles(cpu, bus, 500_000);
+                        bus.synth.reset_voices();
+                    }
+                }
+            }
+        }
+
+        // 1b. Drain lock-free DAW macro automation updates -> genuine Kawai K5000 SysEx
+        if shared.daw_macro_dirty.swap(false, Ordering::AcqRel) {
+            if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                let mut sent = false;
+                let num_src = shared
+                    .active_patch
+                    .read()
+                    .map(|p| p.common.num_sources().clamp(1, 6))
+                    .unwrap_or(6);
+
+                let cut = shared.daw_macro_cutoff.swap(-1, Ordering::AcqRel);
+                if cut >= 0 {
+                    let v = (cut as u8).min(127);
+                    for s in 0..num_src {
+                        bus.push_midi(&sysex_source(s, src_idx::DCF_CUTOFF as u8, v));
+                    }
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        for s in 0..num_src as usize {
+                            ap.sources[s].set(src_idx::DCF_CUTOFF, v);
+                        }
+                    }
+                    sent = true;
+                }
+                let reso = shared.daw_macro_reso.swap(-1, Ordering::AcqRel);
+                if reso >= 0 {
+                    let v = (reso as u8).min(7);
+                    for s in 0..num_src {
+                        bus.push_midi(&sysex_source(s, src_idx::DCF_RESONANCE as u8, v));
+                    }
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        for s in 0..num_src as usize {
+                            ap.sources[s].set(src_idx::DCF_RESONANCE, v);
+                        }
+                    }
+                    sent = true;
+                }
+                let ff_bias = shared.daw_macro_ff_bias.swap(-1, Ordering::AcqRel);
+                if ff_bias >= 0 {
+                    let v = (ff_bias as u8).min(127);
+                    for s in 0..num_src {
+                        bus.push_midi(&sysex_add_common(s, add_idx::FF_BIAS as u8, v));
+                    }
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        for s in 0..num_src as usize {
+                            ap.add_kits[s].params[add_idx::FF_BIAS] = v;
+                        }
+                    }
+                    sent = true;
+                }
+                let atk = shared.daw_macro_attack.swap(-1, Ordering::AcqRel);
+                if atk >= 0 {
+                    let v = (atk as u8).min(127);
+                    for s in 0..num_src {
+                        bus.push_midi(&sysex_source(s, src_idx::DCA_ATK_TIME as u8, v));
+                    }
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        for s in 0..num_src as usize {
+                            ap.sources[s].set(src_idx::DCA_ATK_TIME, v);
+                        }
+                    }
+                    sent = true;
+                }
+                let dec = shared.daw_macro_decay.swap(-1, Ordering::AcqRel);
+                if dec >= 0 {
+                    let v = (dec as u8).min(127);
+                    for s in 0..num_src {
+                        bus.push_midi(&sysex_source(s, src_idx::DCA_D1_TIME as u8, v));
+                    }
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        for s in 0..num_src as usize {
+                            ap.sources[s].set(src_idx::DCA_D1_TIME, v);
+                        }
+                    }
+                    sent = true;
+                }
+                let rel = shared.daw_macro_release.swap(-1, Ordering::AcqRel);
+                if rel >= 0 {
+                    let v = (rel as u8).min(127);
+                    for s in 0..num_src {
+                        bus.push_midi(&sysex_source(s, src_idx::DCA_REL_TIME as u8, v));
+                    }
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        for s in 0..num_src as usize {
+                            ap.sources[s].set(src_idx::DCA_REL_TIME, v);
+                        }
+                    }
+                    sent = true;
+                }
+                let rev = shared.daw_macro_reverb.swap(-1, Ordering::AcqRel);
+                if rev >= 0 {
+                    let v = (rev as u8).min(100);
+                    bus.push_midi(&sysex_reverb(1, v));
+                    if let Ok(mut ap) = shared.active_patch.write() {
+                        ap.fx.reverb_wet = v;
+                    }
+                    sent = true;
+                }
+                let fx_en = shared.daw_fx_enable.swap(-1, Ordering::AcqRel);
+                if fx_en >= 0 {
+                    bus.synth.enable_fx = fx_en != 0;
+                }
+                if sent {
+                    step_cpu_cycles(cpu, bus, 400_000);
+                    bus.sync_fx();
+                    shared.patch_rev.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+
+        // 2. If firmware isn't booted yet, sleep cleanly until woken by Control
+        let Some((ref mut cpu, ref mut bus, _)) = machine else {
+            // Drain stale MIDI so queue never fills
+            while midi_in.pop().is_ok() {}
+            shared.wait_timeout(Duration::from_millis(16));
+            continue;
+        };
+
+        // 3. Decide how many frames to render ahead into the lock-free ringbuffer
+        let offline = shared.offline.load(Ordering::Acquire);
+        let target_lead = if offline { AUDIO_RING_CAP / 2 } else { TARGET_LEAD_FRAMES };
+        let queued = AUDIO_RING_CAP - audio_out.slots();
+        if queued >= target_lead || audio_out.slots() < BLOCK_FRAMES {
+            shared.wait_timeout(Duration::from_millis(2));
+            continue;
+        }
+
+        // 4. Render one 32-sample lockstep CPU + K018 + K015 + MN19412A block
+        let t0 = Instant::now();
+        let block_end_stamp = produced_frames + BLOCK_FRAMES as u64;
+
+        // Dispatch all MIDI events due in this block
+        loop {
+            let ev = match pending_midi.take() {
+                Some(e) => e,
+                None => match midi_in.pop() {
+                    Ok(e) => e,
+                    Err(_) => break,
+                },
+            };
+            if ev.stamp <= block_end_stamp {
+                let len = (ev.len as usize).min(3);
+                if len > 0 {
+                    bus.push_midi(&ev.data[..len]);
+                }
+            } else {
+                pending_midi = Some(ev);
+                break;
+            }
+        }
+
+        cycle_accum += (BLOCK_FRAMES as f64) * cycles_per_sample;
+        let run_cyc = cycle_accum as u64;
+        cycle_accum -= run_cyc as f64;
+
+        step_cpu_cycles(cpu, bus, run_cyc);
+        bus.synth.render_block(&mut block);
+
+        // Push stereo samples to audio consumer
+        let mut pk_l = 0.0f32;
+        let mut pk_r = 0.0f32;
+        for &(l, r) in &block {
+            pk_l = pk_l.max(l.abs());
+            pk_r = pk_r.max(r.abs());
+            let _ = audio_out.push((l, r));
+        }
+        produced_frames += BLOCK_FRAMES as u64;
+
+        // Update telemetry every ~8 blocks (~5.8 ms)
+        speed_wall += t0.elapsed();
+        speed_frames += BLOCK_FRAMES as u64;
+        if speed_frames >= 256 {
+            let audio_secs = speed_frames as f64 / NATIVE_SAMPLE_RATE as f64;
+            let wall_secs = speed_wall.as_secs_f64().max(1e-6);
+            let rt = ((audio_secs / wall_secs) * 100.0).min(9999.0) as u32;
+            shared.rt_speed_x100.store(rt, Ordering::Relaxed);
+
+            let mut add_v = 0u32;
+            let mut pcm_v = 0u32;
+            for v in &bus.synth.voices {
+                if v.active {
+                    if v.is_additive {
+                        add_v += 1;
+                    } else {
+                        pcm_v += 1;
+                    }
+                }
+            }
+            shared.active_voices.store(add_v + pcm_v, Ordering::Relaxed);
+            shared.additive_voices.store(add_v, Ordering::Relaxed);
+            shared.pcm_voices.store(pcm_v, Ordering::Relaxed);
+            shared
+                .peak_l_x1000
+                .store((pk_l * 1000.0).min(1500.0) as u32, Ordering::Relaxed);
+            shared
+                .peak_r_x1000
+                .store((pk_r * 1000.0).min(1500.0) as u32, Ordering::Relaxed);
+            shared.mn19412_tx.store(
+                bus.mn19412.iter().map(|d| d.i2c_transactions).sum(),
+                Ordering::Relaxed,
+            );
+
+            speed_wall = Duration::ZERO;
+            speed_frames = 0;
+        }
+    }
+}

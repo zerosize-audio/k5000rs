@@ -1,0 +1,900 @@
+//! Complete Kawai K5000W Single Patch data model, live Work RAM / Flash parser,
+//! Kawai K5000 Single Parameter Change & Dump SysEx codec, and Scoped Randomizer.
+
+use serde::{Deserialize, Serialize};
+
+pub const ACTIVE_FX_WRAM_OFF: usize = 0x0005_24BC;
+pub const ACTIVE_COMMON_WRAM_OFF: usize = 0x0005_24E4;
+pub const ACTIVE_SOURCES_WRAM_OFF: usize = 0x0005_250E;
+pub const BANK_A_FW_START: usize = 0x000C_0E2C; // 0x001C0E2C - 0x00100000
+
+pub const REVERB_NAMES: [&str; 11] = [
+    "Hall 1",
+    "Hall 2",
+    "Hall 3",
+    "Room 1",
+    "Room 2",
+    "Room 3",
+    "Plate 1",
+    "Plate 2",
+    "Plate 3",
+    "Reverse",
+    "Long Delay",
+];
+
+pub const EFX_NAMES: [&str; 37] = [
+    "Early Ref 1",      // 11
+    "Early Ref 2",      // 12
+    "Tap Delay 1",      // 13
+    "Tap Delay 2",      // 14
+    "Single Delay",     // 15
+    "Dual Delay",       // 16
+    "Stereo Delay",     // 17
+    "Cross Delay",      // 18
+    "Auto Pan",         // 19
+    "Auto Pan & Dly",   // 20
+    "Chorus 1",         // 21
+    "Chorus 2",         // 22
+    "Chorus 1 & Dly",   // 23
+    "Chorus 2 & Dly",   // 24
+    "Flanger 1",        // 25
+    "Flanger 2",        // 26
+    "Flanger 1 & Dly",  // 27
+    "Flanger 2 & Dly",  // 28
+    "Ensemble",         // 29
+    "Ensemble & Dly",   // 30
+    "Celeste",          // 31
+    "Celeste & Dly",    // 32
+    "Tremolo",          // 33
+    "Tremolo & Dly",    // 34
+    "Phaser 1",         // 35
+    "Phaser 2",         // 36
+    "Phaser 1 & Dly",   // 37
+    "Phaser 2 & Dly",   // 38
+    "Rotary",           // 39
+    "Auto Wah",         // 40
+    "Bandpass Filter",  // 41
+    "Exciter",          // 42
+    "Enhancer",         // 43
+    "Overdrive",        // 44
+    "Distortion",       // 45
+    "Overdrive & Dly",  // 46
+    "Distortion & Dly", // 47
+];
+
+pub const LFO_WAVE_NAMES: [&str; 3] = ["Triangle", "Sawtooth", "Random"];
+pub const POLY_MODE_NAMES: [&str; 3] = ["Poly", "Solo 1", "Solo 2"];
+pub const AM_NAMES: [&str; 6] = ["Off", "1 + 2", "2 + 3", "3 + 4", "4 + 5", "5 + 6"];
+pub const PAN_TYPE_NAMES: [&str; 4] = ["Normal", "Random", "Key Scale", "Neg KS"];
+pub const DCF_MODE_NAMES: [&str; 2] = ["Lowpass", "Highpass"];
+pub const FF_SEL_NAMES: [&str; 3] = ["Off", "Envelope", "LFO"];
+pub const FF_LFO_SHAPE_NAMES: [&str; 3] = ["Triangle", "Sawtooth", "Random"];
+pub const HARM_LOOP_NAMES: [&str; 3] = ["Off", "Loop 1", "Loop 2"];
+
+pub const MOD_DEST_NAMES: [&str; 14] = [
+    "Pitch",
+    "DCF Cutoff",
+    "Level",
+    "Vib Depth",
+    "Growl Depth",
+    "Trem Depth",
+    "LFO Speed",
+    "Attack",
+    "Decay 1",
+    "Release",
+    "Resonance",
+    "Harm Lo",
+    "Harm Hi",
+    "FF Bias",
+];
+
+pub const ASSIGN_SRC_NAMES: [&str; 8] = [
+    "Pitch Bend",
+    "Mod Wheel",
+    "Aftertouch",
+    "Expression",
+    "Velocity",
+    "Key Scale",
+    "Breath",
+    "Foot Ctrl",
+];
+
+pub const MACRO_PARAM_NAMES: [&str; 16] = [
+    "Off",
+    "Cutoff",
+    "Resonance",
+    "DCF Env",
+    "Attack",
+    "Decay",
+    "Release",
+    "FF Bias",
+    "FF LFO Dep",
+    "FF LFO Spd",
+    "LFO Depth",
+    "LFO Speed",
+    "Harm Lo",
+    "Harm Hi",
+    "Porta Spd",
+    "Volume",
+];
+
+pub const GEQ_BAND_LABELS: [&str; 7] = ["63", "160", "400", "1K", "2.5K", "6.3K", "16K"];
+
+#[inline]
+pub fn efx_name(fx_type: u8) -> &'static str {
+    let idx = fx_type.saturating_sub(11) as usize;
+    EFX_NAMES.get(idx).copied().unwrap_or("Thru")
+}
+
+#[inline]
+pub fn reverb_name(rev_type: u8) -> &'static str {
+    REVERB_NAMES.get(rev_type as usize).copied().unwrap_or("Hall 1")
+}
+
+pub fn note_name(midi: u8) -> String {
+    const NOTES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let oct = (midi as i32 / 12) - 1;
+    format!("{}{}", NOTES[(midi % 12) as usize], oct)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EfxSlot {
+    pub fx_type: u8, // 11..47
+    pub depth: u8,   // 0..100
+    pub p: [u8; 4],  // 0..127
+}
+
+impl Default for EfxSlot {
+    fn default() -> Self {
+        Self {
+            fx_type: 11,
+            depth: 0,
+            p: [0; 4],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FxSection {
+    pub algorithm: u8,       // 0..3 (Alg 1..4)
+    pub reverb_type: u8,     // 0..10
+    pub reverb_wet: u8,      // 0..100
+    pub reverb_p: [u8; 4],   // time, damp, predelay, hicut
+    pub efx: [EfxSlot; 4],   // EFX 1..4
+    pub geq: [u8; 7],        // 58..70 (-6..+6 dB around 64)
+}
+
+impl Default for FxSection {
+    fn default() -> Self {
+        Self {
+            algorithm: 0,
+            reverb_type: 0,
+            reverb_wet: 28,
+            reverb_p: [30, 20, 10, 0],
+            efx: [
+                EfxSlot { fx_type: 21, depth: 30, p: [40, 30, 20, 0] },
+                EfxSlot::default(),
+                EfxSlot::default(),
+                EfxSlot::default(),
+            ],
+            geq: [64; 7],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommonSection {
+    pub raw: Vec<u8>, // 42 bytes matching Work RAM 0x3524E4..0x35250D
+}
+
+impl Default for CommonSection {
+    fn default() -> Self {
+        let mut raw = vec![0u8; 42];
+        raw[0..8].copy_from_slice(b"Init K5K");
+        raw[8] = 110; // volume
+        raw[9] = 0;   // poly
+        raw[11] = 2;  // 2 sources
+        raw[12] = 0x03; // src 1+2 active
+        raw[16] = 64; // efx ctrl 1 depth neutral
+        raw[19] = 64; // efx ctrl 2 depth neutral
+        for i in 30..38 {
+            raw[i] = 64; // macro depths neutral
+        }
+        Self { raw }
+    }
+}
+
+impl CommonSection {
+    pub fn name(&self) -> String {
+        self.raw[0..8]
+            .iter()
+            .map(|&b| if (32..127).contains(&b) { b as char } else { ' ' })
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    pub fn set_name(&mut self, s: &str) {
+        let mut buf = [b' '; 8];
+        for (i, ch) in s.chars().take(8).enumerate() {
+            let b = ch as u32;
+            buf[i] = if (32..127).contains(&b) { b as u8 } else { b' ' };
+        }
+        self.raw[0..8].copy_from_slice(&buf);
+    }
+
+    #[inline] pub fn volume(&self) -> u8 { self.raw[8] }
+    #[inline] pub fn poly_mode(&self) -> u8 { self.raw[9].min(2) }
+    #[inline] pub fn num_sources(&self) -> u8 { self.raw[11].clamp(1, 6) }
+    #[inline] pub fn src_enable_mask(&self) -> u8 { self.raw[12] }
+    #[inline] pub fn is_src_enabled(&self, s: usize) -> bool { (self.raw[12] & (1 << s)) != 0 }
+    #[inline] pub fn am(&self) -> u8 { self.raw[13].min(5) }
+    #[inline] pub fn portamento(&self) -> u8 { self.raw[20] & 1 }
+    #[inline] pub fn porta_speed(&self) -> u8 { self.raw[21] }
+}
+
+/// Source parameter indices inside the 86-byte K5000 Source block (`Work RAM 0x35250E + s*86`).
+pub mod src_idx {
+    pub const ZONE_LO: usize = 0;
+    pub const ZONE_HI: usize = 1;
+    pub const VELO_SW_CURVE: usize = 2; // bits 5..6 = velo sw, bits 0..4 = velo curve (0..11)
+    pub const ZONE_PATH: usize = 3;
+    pub const VOLUME: usize = 4;
+    pub const BENDER_PITCH: usize = 5;
+    pub const BENDER_CUTOFF: usize = 6;
+    pub const PRESS_DST1: usize = 7;
+    pub const PRESS_DEP1: usize = 8;
+    pub const PRESS_DST2: usize = 9;
+    pub const PRESS_DEP2: usize = 10;
+    pub const WHEEL_DST1: usize = 11;
+    pub const WHEEL_DEP1: usize = 12;
+    pub const WHEEL_DST2: usize = 13;
+    pub const WHEEL_DEP2: usize = 14;
+    pub const EXPR_DST1: usize = 15;
+    pub const EXPR_DEP1: usize = 16;
+    pub const EXPR_DST2: usize = 17;
+    pub const EXPR_DEP2: usize = 18;
+    pub const ASSIGN1_SRC: usize = 19;
+    pub const ASSIGN1_DST: usize = 20;
+    pub const ASSIGN1_DEP: usize = 21;
+    pub const ASSIGN2_SRC: usize = 22;
+    pub const ASSIGN2_DST: usize = 23;
+    pub const ASSIGN2_DEP: usize = 24;
+    pub const KEY_ON_DELAY: usize = 25;
+    pub const PAN_TYPE: usize = 26;
+    pub const PAN_VALUE: usize = 27;
+    pub const WAVE_MSB: usize = 28;
+    pub const WAVE_LSB: usize = 29;
+    pub const DCO_COARSE: usize = 30;
+    pub const DCO_FINE: usize = 31;
+    pub const DCO_FIXED_KEY: usize = 32;
+    pub const DCO_KS_PITCH: usize = 33;
+    pub const PITCH_START: usize = 34;
+    pub const PITCH_ATK_TIME: usize = 35;
+    pub const PITCH_ATK_LVL: usize = 36;
+    pub const PITCH_DEC_TIME: usize = 37;
+    pub const PITCH_VELO_TIME: usize = 38;
+    pub const PITCH_VELO_LVL: usize = 39;
+    pub const DCF_ENABLE: usize = 40;
+    pub const DCF_MODE: usize = 41;
+    pub const DCF_VELO_CURVE: usize = 42;
+    pub const DCF_RESONANCE: usize = 43;
+    pub const DCF_LEVEL: usize = 44;
+    pub const DCF_CUTOFF: usize = 45;
+    pub const DCF_KS_DEPTH: usize = 46;
+    pub const DCF_VELO_DEPTH: usize = 47;
+    pub const DCF_ENV_DEPTH: usize = 48;
+    pub const DCF_ATK_TIME: usize = 49;
+    pub const DCF_D1_TIME: usize = 50;
+    pub const DCF_D1_LVL: usize = 51;
+    pub const DCF_D2_TIME: usize = 52;
+    pub const DCF_D2_LVL: usize = 53;
+    pub const DCF_REL_TIME: usize = 54;
+    pub const DCF_KS_ATK: usize = 55;
+    pub const DCF_KS_D1: usize = 56;
+    pub const DCF_VELO_LVL: usize = 57;
+    pub const DCF_VELO_ATK: usize = 58;
+    pub const DCF_VELO_D1: usize = 59;
+    pub const DCA_VELO_CURVE: usize = 60;
+    pub const DCA_ATK_TIME: usize = 61;
+    pub const DCA_D1_TIME: usize = 62;
+    pub const DCA_D1_LVL: usize = 63;
+    pub const DCA_D2_TIME: usize = 64;
+    pub const DCA_D2_LVL: usize = 65;
+    pub const DCA_REL_TIME: usize = 66;
+    pub const DCA_KS_LVL: usize = 67;
+    pub const DCA_KS_ATK: usize = 68;
+    pub const DCA_KS_D1: usize = 69;
+    pub const DCA_KS_REL: usize = 70;
+    pub const DCA_VELO_LVL: usize = 71;
+    pub const DCA_VELO_ATK: usize = 72;
+    pub const DCA_VELO_D1: usize = 73;
+    pub const DCA_VELO_REL: usize = 74;
+    pub const LFO_WAVE: usize = 75;
+    pub const LFO_SPEED: usize = 76;
+    pub const LFO_DELAY: usize = 77;
+    pub const LFO_FADE_IN: usize = 78;
+    pub const LFO_FADE_SPEED: usize = 79;
+    pub const LFO_PITCH_DEP: usize = 80;
+    pub const LFO_PITCH_KS: usize = 81;
+    pub const LFO_DCF_DEP: usize = 82;
+    pub const LFO_DCF_KS: usize = 83;
+    pub const LFO_DCA_DEP: usize = 84;
+    pub const LFO_DCA_KS: usize = 85;
+}
+
+/// Additive Kit Common parameter indices (`sub1=0x02, sub2=0x40, sub5=idx`).
+pub mod add_idx {
+    pub const MORF_FLAG: usize = 0;
+    pub const HARM_TOTAL_GAIN: usize = 1;
+    pub const HARM_GROUP: usize = 2;
+    pub const HARM_KS_GAIN: usize = 3;
+    pub const HARM_VELO_CURVE: usize = 4;
+    pub const HARM_VELO_DEPTH: usize = 5;
+    pub const MORF_TIME1: usize = 14;
+    pub const MORF_TIME2: usize = 15;
+    pub const MORF_TIME3: usize = 16;
+    pub const MORF_TIME4: usize = 17;
+    pub const MORF_LOOP: usize = 18;
+    pub const FF_BIAS: usize = 19;
+    pub const FF_ENV_LFO_SEL: usize = 20;
+    pub const FF_ENV_DEPTH: usize = 21;
+    pub const FF_ATK_RATE: usize = 22;
+    pub const FF_ATK_LVL: usize = 23;
+    pub const FF_D1_RATE: usize = 24;
+    pub const FF_D1_LVL: usize = 25;
+    pub const FF_D2_RATE: usize = 26;
+    pub const FF_D2_LVL: usize = 27;
+    pub const FF_REL_RATE: usize = 28;
+    pub const FF_REL_LVL: usize = 29;
+    pub const FF_LOOP: usize = 30;
+    pub const FF_VELO_DEPTH: usize = 31;
+    pub const FF_KS_DEPTH: usize = 32;
+    pub const FF_LFO_SPEED: usize = 33;
+    pub const FF_LFO_SHAPE: usize = 34;
+    pub const FF_LFO_DEPTH: usize = 35;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSection {
+    pub raw: Vec<u8>, // 86 bytes
+}
+
+impl Default for SourceSection {
+    fn default() -> Self {
+        let mut raw = vec![0u8; 86];
+        raw[src_idx::ZONE_LO] = 0;
+        raw[src_idx::ZONE_HI] = 127;
+        raw[src_idx::VOLUME] = 115;
+        raw[src_idx::BENDER_PITCH] = 2;
+        for &i in &[
+            src_idx::PRESS_DEP1, src_idx::PRESS_DEP2, src_idx::WHEEL_DEP1, src_idx::WHEEL_DEP2,
+            src_idx::EXPR_DEP1, src_idx::EXPR_DEP2, src_idx::ASSIGN1_DEP, src_idx::ASSIGN2_DEP,
+            src_idx::PAN_VALUE, src_idx::DCO_COARSE, src_idx::DCO_FINE, src_idx::DCO_KS_PITCH,
+            src_idx::PITCH_START, src_idx::PITCH_ATK_LVL, src_idx::PITCH_VELO_TIME, src_idx::PITCH_VELO_LVL,
+            src_idx::DCF_KS_DEPTH, src_idx::DCF_VELO_DEPTH, src_idx::DCF_ENV_DEPTH,
+            src_idx::DCF_KS_ATK, src_idx::DCF_KS_D1, src_idx::DCF_VELO_LVL, src_idx::DCF_VELO_ATK, src_idx::DCF_VELO_D1,
+            src_idx::DCA_KS_LVL, src_idx::DCA_KS_ATK, src_idx::DCA_KS_D1, src_idx::DCA_KS_REL,
+            src_idx::DCA_VELO_LVL, src_idx::DCA_VELO_ATK, src_idx::DCA_VELO_D1, src_idx::DCA_VELO_REL,
+            src_idx::LFO_PITCH_KS, src_idx::LFO_DCF_KS, src_idx::LFO_DCA_KS,
+        ] {
+            raw[i] = 64;
+        }
+        raw[src_idx::WAVE_MSB] = 4; // 512 = ADD
+        raw[src_idx::WAVE_LSB] = 0;
+        raw[src_idx::DCF_ENABLE] = 0; // 0 = active on K5000
+        raw[src_idx::DCF_CUTOFF] = 105;
+        raw[src_idx::DCF_LEVEL] = 7;
+        raw[src_idx::DCF_D1_LVL] = 96;
+        raw[src_idx::DCF_D2_LVL] = 96;
+        raw[src_idx::DCF_REL_TIME] = 40;
+        raw[src_idx::DCA_ATK_TIME] = 0;
+        raw[src_idx::DCA_D1_TIME] = 40;
+        raw[src_idx::DCA_D1_LVL] = 110;
+        raw[src_idx::DCA_D2_TIME] = 64;
+        raw[src_idx::DCA_D2_LVL] = 100;
+        raw[src_idx::DCA_REL_TIME] = 48;
+        raw[src_idx::LFO_SPEED] = 45;
+        Self { raw }
+    }
+}
+
+impl SourceSection {
+    #[inline]
+    pub fn wave_id(&self) -> u16 {
+        ((self.raw[src_idx::WAVE_MSB] as u16) << 7) | (self.raw[src_idx::WAVE_LSB] as u16)
+    }
+
+    #[inline]
+    pub fn is_additive(&self) -> bool {
+        self.wave_id() == 512
+    }
+
+    pub fn set_wave_id(&mut self, w: u16) {
+        self.raw[src_idx::WAVE_MSB] = ((w >> 7) & 0x07) as u8;
+        self.raw[src_idx::WAVE_LSB] = (w & 0x7F) as u8;
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> u8 {
+        self.raw.get(idx).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize, val: u8) {
+        if idx < self.raw.len() {
+            self.raw[idx] = val & 0x7F;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarmonicEnv {
+    pub rate: [u8; 4],  // 0..127 (R1..R4)
+    pub level: [u8; 4], // 0..127 (L1..L4, 64 = neutral)
+    pub loop_mode: u8,  // 0=Off, 1=Loop1, 2=Loop2
+}
+
+impl Default for HarmonicEnv {
+    fn default() -> Self {
+        Self {
+            rate: [127, 64, 64, 64],
+            level: [127, 96, 80, 0],
+            loop_mode: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdditiveKit {
+    pub params: Vec<u8>,       // 36 bytes (addWaveKitParams[1..37])
+    pub soft_harm: Vec<u8>,    // 64 bytes (0..127)
+    pub loud_harm: Vec<u8>,    // 64 bytes (0..127)
+    pub formant: Vec<u8>,      // 128 bytes (0..127)
+    pub harm_env: Vec<HarmonicEnv>, // 64 envelopes
+}
+
+impl Default for AdditiveKit {
+    fn default() -> Self {
+        let mut params = vec![0u8; 36];
+        params[add_idx::HARM_TOTAL_GAIN] = 100;
+        params[add_idx::HARM_KS_GAIN] = 64;
+        params[add_idx::HARM_VELO_DEPTH] = 64;
+        params[add_idx::FF_BIAS] = 64;
+        params[add_idx::FF_ENV_DEPTH] = 64;
+        params[add_idx::FF_VELO_DEPTH] = 64;
+        params[add_idx::FF_KS_DEPTH] = 64;
+        params[add_idx::FF_LFO_SPEED] = 40;
+        // Classic warm sawtooth harmonic profile
+        let mut soft = vec![0u8; 64];
+        let mut loud = vec![0u8; 64];
+        for h in 0..64 {
+            let hf = (h + 1) as f32;
+            loud[h] = ((120.0 / hf.powf(0.55)).round() as u8).min(127);
+            soft[h] = ((105.0 / hf.powf(0.85)).round() as u8).min(127);
+        }
+        Self {
+            params,
+            soft_harm: soft,
+            loud_harm: loud,
+            formant: vec![64u8; 128],
+            harm_env: vec![HarmonicEnv::default(); 64],
+        }
+    }
+}
+
+impl AdditiveKit {
+    /// Parse an 806-byte K5000 Additive Wave Kit block (checksum + 36 common + 64 soft + 64 loud + 128 formant + 64*8 env + padding).
+    pub fn from_rom_block(block: &[u8]) -> Self {
+        let mut kit = Self::default();
+        if block.len() < 806 {
+            return kit;
+        }
+        // Layout in K5000 ROM / SysEx (806 bytes):
+        //   [0]        checksum
+        //   [1..37]    36 common additive kit params
+        //   [37..101]  64 soft harmonic levels
+        //   [101..165] 64 loud harmonic levels
+        //   [165..293] 128 formant filter band levels
+        //   [293..805] 64 * 8 harmonic envelope bytes (r1, l1, r2, l2, r3, l3, r4, l4/loop)
+        kit.params.copy_from_slice(&block[1..37]);
+        kit.soft_harm.copy_from_slice(&block[37..101]);
+        kit.loud_harm.copy_from_slice(&block[101..165]);
+        kit.formant.copy_from_slice(&block[165..293]);
+        for h in 0..64 {
+            let o = 293 + h * 8;
+            let r1 = block[o] & 0x7F;
+            let l1 = block[o + 1] & 0x7F;
+            let r2 = block[o + 2] & 0x7F;
+            let l2 = block[o + 3] & 0x7F;
+            let r3 = block[o + 4] & 0x7F;
+            let l3 = block[o + 5] & 0x7F;
+            let r4 = block[o + 6] & 0x7F;
+            let l4 = block[o + 7] & 0x7F;
+            let loop_mode = ((block[o + 3] >> 6) & 1) | (((block[o + 5] >> 6) & 1) << 1);
+            kit.harm_env[h] = HarmonicEnv {
+                rate: [r1, r2, r3, r4],
+                level: [l1, l2, l3, l4],
+                loop_mode: loop_mode.min(2),
+            };
+        }
+        kit
+    }
+
+    pub fn to_rom_block(&self) -> Vec<u8> {
+        let mut out = vec![0u8; 806];
+        out[1..37].copy_from_slice(&self.params[..36]);
+        out[37..101].copy_from_slice(&self.soft_harm[..64]);
+        out[101..165].copy_from_slice(&self.loud_harm[..64]);
+        out[165..293].copy_from_slice(&self.formant[..128]);
+        for h in 0..64 {
+            let o = 293 + h * 8;
+            let e = self.harm_env[h];
+            out[o] = e.rate[0] & 0x7F;
+            out[o + 1] = e.level[0] & 0x7F;
+            out[o + 2] = e.rate[1] & 0x7F;
+            out[o + 3] = e.level[1] & 0x7F;
+            out[o + 4] = e.rate[2] & 0x7F;
+            out[o + 5] = e.level[2] & 0x7F;
+            out[o + 6] = e.rate[3] & 0x7F;
+            out[o + 7] = e.level[3] & 0x7F;
+        }
+        let sum: u32 = out[1..805].iter().map(|&b| b as u32).sum();
+        out[0] = ((sum.wrapping_add(0xA5)) & 0x7F) as u8;
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinglePatch {
+    pub fx: FxSection,
+    pub common: CommonSection,
+    pub sources: Vec<SourceSection>,  // always len 6
+    pub add_kits: Vec<AdditiveKit>,   // always len 6
+}
+
+impl Default for SinglePatch {
+    fn default() -> Self {
+        let mut sources = vec![SourceSection::default(); 6];
+        sources[1].set_wave_id(396); // Texture Loop on Src 2
+        Self {
+            fx: FxSection::default(),
+            common: CommonSection::default(),
+            sources,
+            add_kits: vec![AdditiveKit::default(); 6],
+        }
+    }
+}
+
+impl SinglePatch {
+    pub fn init_patch() -> Self {
+        Self::default()
+    }
+
+    pub fn name(&self) -> String {
+        self.common.name()
+    }
+
+    pub fn set_name(&mut self, s: &str) {
+        self.common.set_name(s);
+    }
+
+    pub fn source_summary(&self) -> String {
+        let n = self.common.num_sources() as usize;
+        let mut add = 0;
+        let mut pcm = 0;
+        for s in 0..n {
+            if self.sources[s].is_additive() {
+                add += 1;
+            } else {
+                pcm += 1;
+            }
+        }
+        match (add, pcm) {
+            (a, 0) => format!("{a} ADD"),
+            (0, p) => format!("{p} PCM"),
+            (a, p) => format!("{a} ADD · {p} PCM"),
+        }
+    }
+
+    /// Sync FX, Common, and Sources 1..6 directly from live FR30 Work RAM (`0x003524BC..0x00352712`).
+    pub fn sync_from_work_ram(&mut self, work_ram: &[u8]) {
+        if work_ram.len() < ACTIVE_SOURCES_WRAM_OFF + 6 * 86 {
+            return;
+        }
+        // FX (40 bytes @ 0x524BC)
+        let h = &work_ram[ACTIVE_FX_WRAM_OFF..ACTIVE_FX_WRAM_OFF + 40];
+        self.fx.algorithm = h[1] & 3;
+        self.fx.reverb_type = h[2].min(10);
+        self.fx.reverb_wet = h[3].min(100);
+        self.fx.reverb_p.copy_from_slice(&h[4..8]);
+        for i in 0..4 {
+            let o = 8 + i * 6;
+            self.fx.efx[i] = EfxSlot {
+                fx_type: h[o].clamp(11, 47),
+                depth: h[o + 1].min(100),
+                p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
+            };
+        }
+        self.fx.geq.copy_from_slice(&h[32..39]);
+
+        // Common (42 bytes @ 0x524E4)
+        self.common
+            .raw
+            .copy_from_slice(&work_ram[ACTIVE_COMMON_WRAM_OFF..ACTIVE_COMMON_WRAM_OFF + 42]);
+
+        // Sources 0..5 (6 * 86 bytes @ 0x5250E)
+        for s in 0..6 {
+            let off = ACTIVE_SOURCES_WRAM_OFF + s * 86;
+            self.sources[s]
+                .raw
+                .copy_from_slice(&work_ram[off..off + 86]);
+        }
+    }
+
+    /// Export as a standard Kawai K5000 Single Tone SysEx dump (`F0 40 00 20 00 0A 00 00 ... F7`).
+    pub fn to_sysex_dump(&self) -> Vec<u8> {
+        let n_src = self.common.num_sources() as usize;
+        let mut body = Vec::with_capacity(40 + 42 + n_src * 86 + n_src * 806);
+        // FX block (40 bytes: checksum, alg, rev[6], efx[24], geq[7], drum_mark)
+        let mut fx_bytes = [0u8; 40];
+        fx_bytes[1] = self.fx.algorithm & 3;
+        fx_bytes[2] = self.fx.reverb_type.min(10);
+        fx_bytes[3] = self.fx.reverb_wet.min(100);
+        fx_bytes[4..8].copy_from_slice(&self.fx.reverb_p);
+        for i in 0..4 {
+            let o = 8 + i * 6;
+            fx_bytes[o] = self.fx.efx[i].fx_type.clamp(11, 47);
+            fx_bytes[o + 1] = self.fx.efx[i].depth.min(100);
+            fx_bytes[o + 2..o + 6].copy_from_slice(&self.fx.efx[i].p);
+        }
+        fx_bytes[32..39].copy_from_slice(&self.fx.geq);
+        body.extend_from_slice(&fx_bytes);
+        body.extend_from_slice(&self.common.raw[..42]);
+        for s in 0..n_src {
+            body.extend_from_slice(&self.sources[s].raw[..86]);
+        }
+        // Tone checksum at body[0]
+        let sum: u32 = body[1..].iter().map(|&b| b as u32).sum();
+        body[0] = ((sum.wrapping_add(0xA5)) & 0x7F) as u8;
+
+        for s in 0..n_src {
+            if self.sources[s].is_additive() {
+                body.extend_from_slice(&self.add_kits[s].to_rom_block());
+            }
+        }
+
+        let mut syx = Vec::with_capacity(body.len() + 10);
+        syx.extend_from_slice(&[0xF0, 0x40, 0x00, 0x20, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+        syx.extend_from_slice(&body);
+        syx.push(0xF7);
+        syx
+    }
+
+    /// Parse a Kawai K5000 Single Tone `.syx` dump into a `SinglePatch`.
+    pub fn from_sysex_dump(data: &[u8]) -> Option<Self> {
+        if data.len() < 100 || data[0] != 0xF0 || data[1] != 0x40 {
+            return None;
+        }
+        // Standard K5000 single dump header is 9 bytes (`F0 40 ch 20 00 0A 00 bank prog`)
+        let body = &data[9..data.len() - 1];
+        if body.len() < 40 + 42 + 86 {
+            return None;
+        }
+        let mut p = Self::default();
+        let h = &body[0..40];
+        p.fx.algorithm = h[1] & 3;
+        p.fx.reverb_type = h[2].min(10);
+        p.fx.reverb_wet = h[3].min(100);
+        p.fx.reverb_p.copy_from_slice(&h[4..8]);
+        for i in 0..4 {
+            let o = 8 + i * 6;
+            p.fx.efx[i] = EfxSlot {
+                fx_type: h[o].clamp(11, 47),
+                depth: h[o + 1].min(100),
+                p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
+            };
+        }
+        p.fx.geq.copy_from_slice(&h[32..39]);
+        p.common.raw.copy_from_slice(&body[40..82]);
+        let n_src = p.common.num_sources() as usize;
+        let mut pos = 82usize;
+        for s in 0..n_src {
+            if pos + 86 > body.len() {
+                break;
+            }
+            p.sources[s].raw.copy_from_slice(&body[pos..pos + 86]);
+            pos += 86;
+        }
+        for s in 0..n_src {
+            if p.sources[s].is_additive() && pos + 806 <= body.len() {
+                p.add_kits[s] = AdditiveKit::from_rom_block(&body[pos..pos + 806]);
+                pos += 806;
+            }
+        }
+        Some(p)
+    }
+
+    /// Generate a sequence of real Kawai K5000 Single Parameter Change SysEx messages to push
+    /// every editable parameter of this patch into the live FR30 `STMATE.SYS` engine.
+    pub fn to_param_sysex_stream(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8192);
+        // FX
+        out.extend_from_slice(&sysex_fx_alg(self.fx.algorithm));
+        out.extend_from_slice(&sysex_reverb(0, self.fx.reverb_type));
+        out.extend_from_slice(&sysex_reverb(1, self.fx.reverb_wet));
+        for i in 0..4 {
+            out.extend_from_slice(&sysex_reverb((i + 2) as u8, self.fx.reverb_p[i]));
+        }
+        for slot in 0..4 {
+            let e = self.fx.efx[slot];
+            out.extend_from_slice(&sysex_efx(slot as u8, 0, e.fx_type));
+            out.extend_from_slice(&sysex_efx(slot as u8, 1, e.depth));
+            for p in 0..4 {
+                out.extend_from_slice(&sysex_efx(slot as u8, (p + 2) as u8, e.p[p]));
+            }
+        }
+        for b in 0..7 {
+            out.extend_from_slice(&sysex_geq(b as u8, self.fx.geq[b]));
+        }
+        // Common
+        for i in 0..42 {
+            out.extend_from_slice(&sysex_common(i as u8, self.common.raw[i]));
+        }
+        // Sources + Additive Kits
+        let n_src = self.common.num_sources() as usize;
+        for s in 0..n_src {
+            out.extend_from_slice(&sysex_source_wave(s as u8, self.sources[s].wave_id()));
+            for idx in 0..86 {
+                if idx == src_idx::WAVE_MSB || idx == src_idx::WAVE_LSB {
+                    continue;
+                }
+                out.extend_from_slice(&sysex_source(s as u8, idx as u8, self.sources[s].raw[idx]));
+            }
+            if self.sources[s].is_additive() {
+                let kit = &self.add_kits[s];
+                for i in 0..36 {
+                    out.extend_from_slice(&sysex_add_common(s as u8, i as u8, kit.params[i]));
+                }
+                for h in 0..64 {
+                    out.extend_from_slice(&sysex_soft_harm(s as u8, h as u8, kit.soft_harm[h]));
+                    out.extend_from_slice(&sysex_loud_harm(s as u8, h as u8, kit.loud_harm[h]));
+                }
+                for b in 0..128 {
+                    out.extend_from_slice(&sysex_formant(s as u8, b as u8, kit.formant[b]));
+                }
+            }
+        }
+        out
+    }
+}
+
+// --------------------------------------------------------------------------- Kawai K5000 SysEx encoders
+
+#[inline]
+pub fn sysex_msg(s1: u8, s2: u8, s3: u8, s4: u8, s5: u8, hi: u8, lo: u8) -> [u8; 14] {
+    [
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A,
+        s1 & 0x7F, s2 & 0x7F, s3 & 0x7F, s4 & 0x7F, s5 & 0x7F,
+        hi & 0x7F, lo & 0x7F,
+        0xF7,
+    ]
+}
+
+#[inline] pub fn sysex_common(idx: u8, val: u8) -> [u8; 14] { sysex_msg(0x01, 0x00, 0x00, 0x00, idx, 0x00, val) }
+#[inline] pub fn sysex_source(src: u8, idx: u8, val: u8) -> [u8; 14] { sysex_msg(0x01, 0x01, src, 0x00, idx, 0x00, val) }
+#[inline] pub fn sysex_source_wave(src: u8, wave_id: u16) -> [u8; 14] {
+    sysex_msg(0x01, 0x01, src, 0x00, 0x1C, ((wave_id >> 7) & 0x07) as u8, (wave_id & 0x7F) as u8)
+}
+#[inline] pub fn sysex_fx_alg(alg: u8) -> [u8; 14] { sysex_msg(0x03, 0x00, 0x00, 0x00, 0x00, 0x00, alg & 3) }
+#[inline] pub fn sysex_reverb(sub5: u8, val: u8) -> [u8; 14] { sysex_msg(0x03, 0x00, 0x01, 0x00, sub5, 0x00, val) }
+#[inline] pub fn sysex_efx(slot: u8, sub5: u8, val: u8) -> [u8; 14] { sysex_msg(0x03, 0x00, slot + 2, 0x00, sub5, 0x00, val) }
+#[inline] pub fn sysex_geq(band: u8, val: u8) -> [u8; 14] { sysex_msg(0x03, 0x01, 0x00, 0x00, band, 0x00, val) }
+#[inline] pub fn sysex_add_common(src: u8, sub5: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x40, src, 0x00, sub5, 0x00, val) }
+#[inline] pub fn sysex_soft_harm(src: u8, h: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x41, src, h, 0x00, 0x00, val) }
+#[inline] pub fn sysex_loud_harm(src: u8, h: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x42, src, h, 0x00, 0x00, val) }
+#[inline] pub fn sysex_formant(src: u8, band: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x43, src, band, 0x00, 0x00, val) }
+#[inline] pub fn sysex_harm_env(src: u8, h: u8, field: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x44, src, h, field, 0x00, val) }
+
+// --------------------------------------------------------------------------- Bank A Factory Catalog Parser
+
+/// Summary entry for the 64 Bank A factory patches stored inside `STMATE.SYS`.
+#[derive(Debug, Clone)]
+pub struct BankAEntry {
+    pub index: u8,
+    pub name: String,
+    pub summary: String,
+    pub patch: SinglePatch,
+}
+
+/// Extract all 64 Bank A factory patches straight from `STMATE.SYS` (for instant browser display
+/// and complete Additive Kit readback alongside live Work RAM sync).
+pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
+    let mut entries = Vec::with_capacity(64);
+    if firmware.len() < 0xE0000 {
+        return entries;
+    }
+
+    // In `STMATE.SYS` Bank A, each Single Patch is stored as:
+    //   FX/EQ(40 bytes) IMMEDIATELY BEFORE Common(42 bytes), followed by
+    //   Sources(num_src * 86 bytes) + AddKits(num_add * 806 bytes).
+    // `BANK_A_FW_START` (0xC0E2C) points to Common of Patch 0 (`PowerK5K`),
+    // so Patch 0's 40-byte FX block is at `BANK_A_FW_START - 40`.
+    let mut pos = BANK_A_FW_START;
+    for idx in 0..64u8 {
+        if pos < 40 || pos + 42 + 86 >= firmware.len() {
+            break;
+        }
+        let num_src = firmware[pos + 11].clamp(1, 6) as usize;
+        let mut p = SinglePatch::default();
+
+        // 40-byte FX/EQ block precedes Common by 40 bytes
+        let h = &firmware[pos - 40..pos];
+        p.fx.algorithm = h[1] & 3;
+        p.fx.reverb_type = h[2].min(10);
+        p.fx.reverb_wet = h[3].min(100);
+        p.fx.reverb_p.copy_from_slice(&h[4..8]);
+        for i in 0..4 {
+            let o = 8 + i * 6;
+            p.fx.efx[i] = EfxSlot {
+                fx_type: h[o].clamp(11, 47),
+                depth: h[o + 1].min(100),
+                p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
+            };
+        }
+        p.fx.geq.copy_from_slice(&h[32..39]);
+
+        // 42-byte Common block
+        p.common.raw.copy_from_slice(&firmware[pos..pos + 42]);
+        let mut cur = pos + 42;
+        let mut add_sources = Vec::new();
+        for s in 0..num_src {
+            if cur + 86 > firmware.len() {
+                break;
+            }
+            p.sources[s].raw.copy_from_slice(&firmware[cur..cur + 86]);
+            if p.sources[s].is_additive() {
+                add_sources.push(s);
+            }
+            cur += 86;
+        }
+        // Additive Wave Kits (806 bytes each) follow Sources directly
+        for &s in &add_sources {
+            if cur + 806 <= firmware.len() {
+                p.add_kits[s] = AdditiveKit::from_rom_block(&firmware[cur..cur + 806]);
+                cur += 806;
+            }
+        }
+        let name = p.name();
+        let summary = p.source_summary();
+        entries.push(BankAEntry {
+            index: idx,
+            name,
+            summary,
+            patch: p,
+        });
+
+        // Next patch's 40-byte FX block begins at `cur`, so its Common starts at `cur + 40`
+        let mut next = cur + 40;
+        let is_valid_hdr = |o: usize| -> bool {
+            if o < 40 || o + 42 >= firmware.len() {
+                return false;
+            }
+            let ns = firmware[o + 11];
+            let mask = firmware[o + 12];
+            let ok_ascii = firmware[o..o + 4].iter().all(|&b| (32..127).contains(&b));
+            ok_ascii && (1..=6).contains(&ns) && mask <= 0x3F && firmware[o + 8] <= 127
+        };
+        if idx < 63 && !is_valid_hdr(next) {
+            for delta in 0..256usize {
+                if is_valid_hdr(cur + delta) {
+                    next = cur + delta;
+                    break;
+                }
+            }
+        }
+        pos = next;
+    }
+
+    entries
+}
