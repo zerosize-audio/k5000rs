@@ -618,13 +618,15 @@ impl Gui {
     }
 
     pub(crate) fn apply_full_patch(&mut self, next: SinglePatch, set_as_ref: bool) {
-        self.patch = next.clone();
+        let prev = std::mem::replace(&mut self.patch, next.clone());
         if set_as_ref {
             self.reference = next.clone();
         }
         self.persist_patch();
-        self.shared
-            .push_control(Control::ApplyFullPatch(Box::new(next)));
+        self.shared.push_control(Control::ApplyFullPatch {
+            prev: Box::new(prev),
+            next: Box::new(next),
+        });
     }
 
     pub(crate) fn poll_pick(&mut self, ctx: &egui::Context) {

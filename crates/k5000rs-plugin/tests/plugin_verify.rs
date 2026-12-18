@@ -181,12 +181,23 @@ fn engine_boots_cc0_rom_plays_audio_edits_sysex_and_hot_rebuilds_custom_wav_rom(
         "Expected clean audible signal from CC0 ROM + K018/K015, got peak={max_abs}"
     );
 
-    // 4. Send genuine live Kawai K5000 SysEx edits + DAW macro automation
-    shared.push_control(Control::SendSysex(
-        sysex_source(0, src_idx::DCF_CUTOFF as u8, 42).to_vec(),
-    ));
-    shared.push_control(Control::SendSysex(sysex_soft_harm(0, 0, 115).to_vec()));
-    shared.push_control(Control::SendSysex(sysex_formant(0, 32, 90).to_vec()));
+    // 4. Send genuine live Kawai K5000 SysEx edits + ApplyFullPatch diff + DAW macro automation
+    let before_patch = shared.active_patch.read().unwrap().clone();
+    let mut rand_patch = before_patch.clone();
+    for s in 0..rand_patch.common.num_sources() as usize {
+        rand_patch.sources[s].set(src_idx::DCF_CUTOFF, 24);
+    }
+    rand_patch.fx.reverb_wet = 77;
+    assert!(
+        !rand_patch.diff_sysex_stream(&before_patch).is_empty(),
+        "diff_sysex_stream must emit SysEx messages for changed parameters"
+    );
+    shared.push_control(Control::ApplyFullPatch {
+        prev: Box::new(before_patch),
+        next: Box::new(rand_patch.clone()),
+    });
+    shared.push_control(Control::SendSysex(sysex_soft_harm(2, 0, 115).to_vec()));
+    shared.push_control(Control::SendSysex(sysex_formant(2, 32, 90).to_vec()));
     shared.push_control(Control::SendSysex(sysex_reverb(1, 45).to_vec()));
     shared.daw_macro_cutoff.store(72, Ordering::Release);
     shared.daw_macro_dirty.store(true, Ordering::Release);

@@ -66,7 +66,10 @@ pub enum Control {
     },
     SendSysex(Vec<u8>),
     SendMidi([u8; 3]),
-    ApplyFullPatch(Box<SinglePatch>),
+    ApplyFullPatch {
+        prev: Box<SinglePatch>,
+        next: Box<SinglePatch>,
+    },
     SetEnableFx(bool),
     AuditionNote { note: u8, velocity: u8 },
     AuditionOff { note: u8 },
@@ -475,17 +478,12 @@ fn worker_main(
                         bus.push_midi(&msg);
                     }
                 }
-                Control::ApplyFullPatch(patch) => {
+                Control::ApplyFullPatch { prev, next } => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
-                        let stream = shared
-                            .active_patch
-                            .read()
-                            .ok()
-                            .map(|prev| patch.diff_sysex_stream(&prev))
-                            .unwrap_or_else(|| patch.to_param_sysex_stream());
+                        let stream = next.diff_sysex_stream(&prev);
                         send_sysex_drained(cpu, bus, &stream);
                         if let Ok(mut ap) = shared.active_patch.write() {
-                            *ap = *patch;
+                            *ap = *next;
                         }
                         // Note: do NOT bump `program_rev` or `patch_rev` here — this change
                         // originated from the UI (e.g. Randomize / Undo / Init / Import), so the
