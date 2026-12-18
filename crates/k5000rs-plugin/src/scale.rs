@@ -13,7 +13,7 @@ use crate::params::DESIGN_SIZE;
 
 pub const MIN_SCALE: f32 = 0.5;
 pub const MAX_SCALE: f32 = 1.6;
-pub const DEFAULT_SCALE: f32 = 0.75; // 960 × 720
+pub const DEFAULT_SCALE: f32 = 0.625; // 800 × 600 (matching Bluebox)
 const GRIP: f32 = 22.0;
 
 #[must_use]

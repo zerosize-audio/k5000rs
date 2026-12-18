@@ -315,10 +315,13 @@ fn main() {
         .map(PathBuf::from)
         .expect("Set K5000_FW_PATH=/path/to/STMATE.SYS to render live plugin screenshots");
 
+    // Import into the current HOME's data folder so SETUP displays a clean `~/Library/Application Support/k5000rs/STMATE.SYS` path
+    let imported_fw = k5000rs_plugin::os_files::import_firmware_file(&fw_path).unwrap_or(fw_path);
+
     let params = Arc::new(K5000Params::new());
     {
         let mut s = params.settings.write().unwrap();
-        s.firmware_path = Some(fw_path.clone());
+        s.firmware_path = Some(imported_fw);
         s.rom_mode = RomMode::Cc0Default;
         s.enable_fx = true;
     }
@@ -356,17 +359,17 @@ fn main() {
     snap.set_source(0);
 
     let pages = [
-        (Page::Home, "01_home.png"),
-        (Page::Programs, "02_programs.png"),
-        (Page::Source, "03_source.png"),
-        (Page::Harmonics, "04_harmonics.png"),
-        (Page::Formant, "05_formant.png"),
-        (Page::Filter, "06_filter.png"),
-        (Page::Amp, "07_amp.png"),
-        (Page::Mod, "08_mod.png"),
-        (Page::Fx, "09_fx.png"),
-        (Page::Rom, "10_rom.png"),
-        (Page::Setup, "11_setup.png"),
+        (Page::Home, "home.png"),
+        (Page::Programs, "programs.png"),
+        (Page::Source, "source.png"),
+        (Page::Harmonics, "harmonics.png"),
+        (Page::Formant, "formant.png"),
+        (Page::Filter, "filter.png"),
+        (Page::Amp, "amp.png"),
+        (Page::Mod, "mod.png"),
+        (Page::Fx, "fx.png"),
+        (Page::Rom, "rom.png"),
+        (Page::Setup, "setup.png"),
     ];
 
     for (idx, (page, name)) in pages.iter().enumerate() {

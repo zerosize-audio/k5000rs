@@ -345,11 +345,17 @@ where
         }
 
         let now = Instant::now();
-        let do_repaint_now = if let Some(t) = self.repaint_after {
-            now >= t || viewport_output.repaint_delay.is_zero()
-        } else {
-            viewport_output.repaint_delay.is_zero()
-        };
+        // Never drop `full_output.textures_delta` (e.g. font-atlas rebuilds on zoom changes or
+        // newly rasterized glyphs): `egui` drains its delta queue inside `end_pass()`, so
+        // skipping `renderer.render()` when `textures_delta` is non-empty would leave the GL
+        // font atlas permanently out of sync with egui's glyph UVs.
+        let has_texture_updates = !full_output.textures_delta.is_empty();
+        let do_repaint_now = has_texture_updates
+            || if let Some(t) = self.repaint_after {
+                now >= t || viewport_output.repaint_delay.is_zero()
+            } else {
+                viewport_output.repaint_delay.is_zero()
+            };
 
         if do_repaint_now {
             self.renderer.render(

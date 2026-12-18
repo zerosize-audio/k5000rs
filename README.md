@@ -1,175 +1,125 @@
-# k5000-rs (`k5000rs`)
+# k5000rs
 
-A Rust hardware emulator and native **CLAP + VST3 audio plugin (`k5000rs`)** for the **Kawai K5000W** Advanced Additive Synthesizer running the original unmodified **Fujitsu FR30 (MB91101) OS v4.03 firmware (`STMATE.SYS`)** headless (no LCD required) at **15.8×–22.0× realtime**.
+An emulator of the Kawai K5000W Advanced Additive Synthesizer, written in Rust, and **k5000rs**, an instrument plugin (VST3, CLAP) built on it.
 
-- **Zero engine substitution:** Every patch edit in the plugin sends genuine Kawai K5000 SysEx (`F0 40 00 10 00 0A ... F7`) directly into the running FR30 CPU, K018-FP additive ASIC, and K015-FP 32-voice tone generator.
-- **Silver & Black Swiss-Architectural UI + 3D CAD Background:** Scalable 11-tab interface (`nih-plug` + `egui`) in satin silver (`#D6DAE0`) and pitch black (`#0D0F14`) over a live OpenGL 3.2 Core hidden-line 3D Kawai K5000R wireframe with per-tab camera presets.
-- **Built-in CC0 1.0 ROM & Interactive ROM Builder:** Prompts you for your legally obtained `STMATE.SYS` (or `k5kw403.zip`) on first launch, compiles our **CC0 1.0 Public Domain PCM ROM** automatically as the default, and includes a dedicated **`ROM`** tab to inject your own `.wav` samples into any of the 464 PCM wave slots or load physical hardware ROM dumps.
+It emulates the hardware, not a modelled substitute. Kawai's own OS v4.03 firmware (`STMATE.SYS`) runs unmodified on emulated silicon:
 
----
+- the **Fujitsu MB91101 (FR30)** 32-bit RISC CPU that runs the OS, MIDI, SysEx, envelopes and patch management;
+- the **Kawai K018-FP** additive ASIC (128 KiB RAM, 256-point Radix-2 IFFT, 64 harmonics × 4-stage envelopes, hardware Morph Mode, 128-band Formant Filter);
+- the **Kawai K015-FP (×2)** 32-voice tone generator, resonant 12 dB/oct DCF, DCA and 16-bit PCM sample ROM reader;
+- the **Panasonic MN19412A (×3)** bit-banged I2C capture driving the effects, reverb and 7-band graphic EQ rack (bypassable for dry K018/K015 silicon output).
 
-## Hardware Silicon Architecture
+Every edit in the plugin sends real Kawai K5000 SysEx (`F0 40 00 10 00 0A … F7`) into the running FR30 OS. One instance runs at around 16–20× real time on a single Apple Silicon core.
 
-| K5000W Hardware IC | Module | Emulation Details |
-|---|---|---|
-| **Fujitsu MB91101 (FR30)** | [`src/fr30.rs`](src/fr30.rs) | Full 32-bit big-endian RISC ISA executing unmodified `STMATE.SYS` OS v4.03 (`0x00100410` entry, Reload Timer 0, UART0 MIDI RX, ExtIRQ1/2, Boot ROM flash-call traps, headless T6963C LCD ready stub). |
-| **Kawai K018-FP** (Additive ASIC) | [`src/synth.rs`](src/synth.rs) | 128 KiB ASIC RAM (`0x00800000..0x0081FFFF`), real 256-point Radix-2 IFFT wavetable synthesis, exact `0x001999FC` log-to-linear LUT, 64 harmonics × 4-stage hardware envelopes (`rate_blk * 0x200`: 6-bit target level + 9-bit `0x195AFC` rate + loop flag), hardware **Morph Mode** (`regs[0]=0xAAAA`, `regs[3]\|=0x0300`), and 128-band Formant Filter (Modes `0/1/2` + live CPU `reg[5]` bias). |
-| **Kawai K015-FP (×2)** (Tone Generator) | [`src/synth.rs`](src/synth.rs), [`src/bus.rs`](src/bus.rs) | 32-voice hardware register map (`0x00080000..0x000BFFFF`), live CPU-driven pitch, resonant 2-pole DCF (TPT SVF), DCA, active voice bitmask (`0x0900FC..0x0900FF`), ExtIRQ1/2, and linearly-interpolated 16-bit looped/one-shot PCM Sample ROM playback driven natively from `boot_rom` descriptors (`0x0C1914..0x0D5A9C`). |
-| **Panasonic MN19412A (×3)** (Effects DSPs) | [`src/bus.rs`](src/bus.rs), [`src/fx.rs`](src/fx.rs) | Bit-exact 3-channel I2C capture on MB91101 Port `0x0015` (slave addr `0x30`, 8-bit + 9th ACK clock) capturing all 512×32-bit PRAM instructions, 256×16-bit CRAM coefficients, and `0x507D/0x507C/0x507E` control states. Because the MN19412A 32-bit VLIW instruction set is undocumented proprietary silicon, `src/fx.rs` provides a firmware-driven FX/Reverb/7-Band EQ rack (bypassable via `--dry` for pure dry K018/K015 silicon output). |
-| **CC0 K5000W ROM Builder** | [`src/rom_builder.rs`](src/rom_builder.rs) | Generates genuine hardware-format `boot_rom.bin` (256 KiB) + `pcm_rom.bin` (16-bit PCM ROM) from **100% CC0 waveforms built by us** and/or **user-supplied custom `.wav` files**, read natively by the unmodified FR30 firmware and K015-FP silicon reader. |
+![k5000rs, home screen](docs/screenshots/home.png)
 
----
+> k5000rs ships without Kawai's operating system or factory sample ROMs. On first launch it asks for your `STMATE.SYS` (or `k5kw403.zip`), and builds our open CC0 1.0 PCM ROM automatically as the default so all 64 Bank A patches play right away. See [Getting the OS](#getting-the-os) and [PCM ROMs](#pcm-roms).
 
-## Firmware & CC0 Open PCM ROMs
+## Screens
 
-> **Copyright & License Notice:**
-> - **No Kawai firmware or copyrighted ROMs are distributed in this repository** (`roms/`, `*.SYS`, `*.rom`, `*.bin`, `*.zip`, and `*.wav` are all excluded by `.gitignore`). You must supply your own legally obtained `STMATE.SYS` OS update.
-> - **Our Open PCM ROM (`boot_rom.bin` + `pcm_rom.bin`) is CC0 1.0 (Public Domain) and built by us** via [`src/rom_builder.rs`](src/rom_builder.rs) (`--build-rom`). It contains zero copyrighted Kawai sample data—instead it compiles original CC0 waveforms (and optional user-supplied `.wav` files) into authentic K5000W hardware binary tables (`0x0C1914..0x0D2C51` keymap descriptors + `0x0D2C6C`/`0x0D5A9C` 8-byte K015-FP sample headers) so the **unmodified FR30 OS and real K015-FP silicon PCM reader** play all 64/64 patches with zero engine substitution.
-> - If you own physical K5000W hardware and dump the factory Boot/Wave-Table and PCM Mask ROM chips, you can drop your own `boot_rom.bin` + `pcm_rom.bin` into `roms/` and the emulator will play them unchanged.
+| | |
+|---|---|
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: all 64 Bank A factory patches read live from `STMATE.SYS`; load, init, revert, rename, import/export `.syx` | ![Source](docs/screenshots/source.png) **SOURCE**: per-source K018 additive or 464-wave K015 PCM selection, 6-stage pitch envelope, key zones, poly/portamento, AM ring |
+| ![Harmonics](docs/screenshots/harmonics.png) **HARMONICS**: 64-harmonic Soft & Loud drawpads, waveform generators, per-harmonic 4-stage envelopes for all 64 partials, Morph Mode | ![Formant](docs/screenshots/formant.png) **FORMANT**: 128-band spectral formant filter drawpad (1 band per semitone), vowel/comb presets, formant envelope and LFO |
+| ![Filter](docs/screenshots/filter.png) **FILTER**: K015-FP 12 dB/oct LP/HP curve, cutoff, resonance, velocity/key scaling and 6-stage DCF envelope | ![Amp](docs/screenshots/amp.png) **AMP**: 6-stage DCA envelope, source level and pan, velocity curve and key-scaling rate/level modulation |
+| ![Modulation](docs/screenshots/mod.png) **MOD**: per-source LFO (vibrato, growl, tremolo), controller matrix (aftertouch, mod wheel, expression, assignable 1–2) and K5000 macros 1–4 | ![Effects](docs/screenshots/fx.png) **FX**: routing algorithms 1–4, four EFX slots (37 algorithms), reverb (11 algorithms), 7-band graphic EQ and realtime FX control |
+| ![ROM Builder](docs/screenshots/rom.png) **ROM**: switch between the built-in CC0 1.0 ROM, build a custom ROM from your own `.wav` samples, or load external hardware ROM dumps | ![Setup](docs/screenshots/setup.png) **SETUP**: OS firmware selector, ROM mode, FX rack bypass, 3D K5000R background toggle, window scale and live FR30/K018/K015 telemetry |
 
-### Directory Layout
+[`examples/screenshots.rs`](crates/k5000rs-plugin/examples/screenshots.rs) renders these from the real plugin editor while the emulator is running, using an offscreen OpenGL 3.2 Core framebuffer so the 3D K5000R wireframe background appears as it does in a DAW.
 
-```text
-k5000-rs/
-└── roms/
-    ├── STMATE.SYS     # Required: Kawai K5000W OS v4.03 Flash firmware (1,048,576 bytes, user-supplied)
-    ├── boot_rom.bin   # Generated by `--build-rom` (CC0, 256 KiB) OR physical K5000W Boot ROM dump
-    ├── pcm_rom.bin    # Generated by `--build-rom` (CC0, 16-bit PCM) OR physical K5000W PCM Mask ROM dump
-    └── custom_wavs/   # Optional: drop your own 16-bit WAVs named `<wave_id>.wav` (0..463) for `--custom-wavs`
-```
+## Getting the OS
 
-### What to Download & Where to Put It
+k5000rs runs the Kawai K5000W OS v4.03 update (`STMATE.SYS`, 1,048,576 bytes). Kawai still hosts the update archive on its legacy support pages:
 
-| File | Required? | Size & Address | Where to Obtain | Destination |
-|---|---|---|---|---|
-| **`STMATE.SYS`** (inside `k5kw403.zip`) | **Required** | `1,048,576` bytes (`0x00100000..0x001FFFFF`) | Official Kawai legacy downloads:<br>• [Kawai UK Support Downloads](https://www.kawai.co.uk/support/downloads/) (search `K5000W` → `K5KW403.zip`)<br>• [Kawai US Software & Legacy Downloads](https://kawaius.com/software) / [K5000 FAQ](https://kawaius.com/faq/what-software-sound-banks-and-os-updates-are-available-for-the-kawai-k5000-synthesizer-series)<br>Extract `STMATE.SYS` from `k5kw403.zip`. | `roms/STMATE.SYS` |
-| **`boot_rom.bin`** + **`pcm_rom.bin`** *(CC0 ROM built by us)* | Recommended (enables all 64/64 patches) | `262,144` bytes (`0x000C0000..0x000FFFFF`) + ~10 MB 16-bit PCM ROM | **Built locally in ~132 ms** with `--build-rom` (100% CC0 public-domain waveforms generated by [`src/rom_builder.rs`](src/rom_builder.rs), with optional `--custom-wavs <dir>` to inject your own PCM `.wav` files into slots `0..463`). | `roms/boot_rom.bin`<br>`roms/pcm_rom.bin` |
-| *Alternative: Physical Factory Mask ROM Dumps* | Optional | `256 KiB` Boot ROM + External PCM Mask ROMs | Not included in `k5kw403.zip` and not publicly mirrored on EPROM archives (such as [DBWBP](http://dbwbp.com/index.php/9-misc/37-synth-eprom-dumps)). Must be read directly off a physical K5000W PCB using an EPROM/Mask-ROM reader (see Service Manual schematics below). | `roms/boot_rom.bin`<br>`roms/pcm_rom.bin` |
+| File | What it is | Where |
+|------|------------|-------|
+| `STMATE.SYS` (inside `k5kw403.zip`) | K5000W OS v4.03 firmware, **required** | [Kawai UK Downloads](https://www.kawai.co.uk/support/downloads/) (search `K5000W` → `K5KW403.zip`) or [Kawai US K5000 FAQ](https://kawaius.com/faq/what-software-sound-banks-and-os-updates-are-available-for-the-kawai-k5000-synthesizer-series) |
 
-### How the Open CC0 ROM Is Built & What Samples Are Used
+### Loading it into k5000rs
 
-Because the physical K5000W Boot/Wave-Table and PCM Mask ROM chips are copyrighted and not included in Kawai's OS updates, [`src/rom_builder.rs`](src/rom_builder.rs) compiles an original, hardware-accurate replacement ROM pair (`roms/boot_rom.bin` + `roms/pcm_rom.bin`) directly from `STMATE.SYS`:
+1. Download `k5kw403.zip` (you don't even have to unzip it).
+2. Insert **k5000rs** on an instrument track. Without an OS it prompts to load `STMATE.SYS`.
+3. Click **CHOOSE STMATE.SYS / K5KW403.ZIP…** and pick either the zip or the extracted `STMATE.SYS`.
+4. The plugin copies `STMATE.SYS` into its data folder, compiles the default CC0 ROM (~132 ms), boots the FR30 CPU (~57 ms), and is ready to play.
 
-1. **Hardware Table Compilation (`boot_rom.bin`, 256 KiB):**
-   - Reads the unmodified firmware's 718-entry Boot ROM descriptor pointer table (`STMATE.SYS @ 0x0017B3F8`) and computes exact available byte space per slot so nothing collides.
-   - Populates all **464** K5000W PCM wave descriptors (`0..340` GM Bank B + `341..463` K5000 S/R/W Additive-Bank PCM waves) plus **254** drum/kit expansion descriptors (`464..717`). Multi-zone tonal waves write authentic **7-zone octave-bandlimited hardware keymaps** (`split_mode = 0x01`, 92 bytes), while single-zone attacks write 14-byte descriptors (`split_mode = 0x00`).
-   - Writes all **1,478** 8-byte K015-FP sample headers at `0x000D2C6C` (including explicit wiring for Flash-patched `wave[397]` / `#398 MMBass Loop` @ `0x0017D628` → `sample_id 1183/1184`) and **224** drum/kit headers at `0x000D5A9C`, pitch-calibrated (`0x28, 0xC3`) to exact unison with K018-FP additive voices.
-2. **Samples Used (`pcm_rom.bin`, ~9.95 MB, 16-bit BE PCM):**
-   - **100% original procedural waveforms synthesized from scratch in Rust** — no third-party sample packs and zero copyrighted Kawai PCM data:
-     - **Looped tonal & cyclic waves** (`#1..#341`, `#394..#424`): exact integer-cycle C4 (`261.6256 Hz @ 44.1 kHz`, 32-cycle `5,394`-sample or 64-cycle `10,788`-sample, click-free wrap) bandlimited additive/Fourier waveforms (detuned saws, squares, pulses, animated PWM, `MMBass`/`Mini Max`, bowed `Texture` strings, choral formant pads, organs, EPs, harpsichord, brass, reeds, bells), generated in 3 octave mip-map tiers (`<=28`, `<=11`, `<=5` harmonics) for alias-free high-register playback on the K015-FP linear interpolator.
-     - **Spectral, breath & rhythmic loops** (`#350..#361`, `#454..#464`): tuned modal harmonic resonators (`Tabla`, `Enhancer`, `Cave`, `Omnibus`) and soft equal-power crossfaded filtered air/FX loops.
-     - **One-shot attacks & percussion** (`#342..#349`, `#362..#391`, `#425..#453`, + 224 kit slots): crisp `5,120`-sample pitched/percussive transients with smooth fade-outs.
-     - **Custom user samples (optional):** `--custom-wavs <dir>` overrides any slot (`0..463`) with your own 16-bit PCM `.wav` files (named `<wave_id>.wav` or `<wave_id>_*.wav`).
-3. **Sample & ROM License:**
-   - All built-in procedural waveforms and generated ROM binaries produced by [`src/rom_builder.rs`](src/rom_builder.rs) are released under **[CC0 1.0 Universal (Public Domain)](https://creativecommons.org/publicdomain/zero/1.0/)**. Any custom `.wav` samples you supply via `--custom-wavs` retain their own license.
+Every instance and DAW project shares the same saved OS file:
 
-### Hardware Reference & Community Links
+| OS | Data folder |
+|----|-------------|
+| macOS | `~/Library/Application Support/k5000rs` |
+| Windows | `%APPDATA%\k5000rs` |
+| Linux | `$XDG_DATA_HOME/k5000rs` (`~/.local/share/k5000rs`) |
 
-- **Kawai K5000 W/S/R Service Manual & Schematics (58-page PDF, PCB IC map & block diagrams):**
-  - [SynthXL — Kawai K5000 W/S/R Service Manual](https://www.synthxl.com/kawai-k5000-w-s-r/)
-  - [Elektrotanya — `KAWAI K5000-S-R-W SM.pdf`](https://elektrotanya.com/kawai_k5000-s-r-w_sm.pdf/download.html)
-- **Synthesizer EPROM / Mask ROM Preservation Archive:**
-  - [DBWBP Synthesizer EPROM Dumps](http://dbwbp.com/index.php/9-misc/37-synth-eprom-dumps)
-- **Open-Source K5000 SysEx & Patch Format References:**
-  - [Edisyn (`KawaiK5000.java`)](https://github.com/eclab/edisyn) — K5000 SysEx, Bank Select (`CC 0 = 100, CC 32 = 0`), and wave catalog
-  - [coniferprod/k5ktools](https://github.com/coniferprod/k5ktools) — `.KAA` / `.KA1` / `.KC1` ↔ `.syx` converters
-  - [coniferprod/ksynth-rs](https://github.com/coniferprod/ksynth-rs) — Rust K5000 SysEx parser/encoder
+## PCM ROMs
 
----
+Kawai's OS updates do not include the physical K5000W Boot/Wave-Table and PCM Mask ROM chips, and those dumps are copyrighted hardware data. Because the FR30 OS and K015-FP silicon read standard binary wave descriptors and 16-bit PCM tables, k5000rs gives you three ways to supply them:
 
-## `k5000rs` CLAP & VST3 Audio Plugin
+1. **Use the built-in CC0 1.0 ROM (default).** Built automatically by [`src/rom_builder.rs`](src/rom_builder.rs) whenever an OS is loaded, with no extra downloads. It reads the firmware's 718-entry Boot ROM pointer table (`0x0017B3F8`) and compiles all 464 K5000W PCM wave slots (341 GM Bank B + 123 S/R/W waves, plus 254 drum/kit slots) into authentic 7-zone octave-bandlimited hardware keymaps (`boot_rom.bin`, 256 KiB) and pitch-calibrated 16-bit PCM (`pcm_rom.bin`, ~9.95 MB). Every built-in waveform is synthesized from scratch in Rust — exact integer-cycle bandlimited Fourier loops (saws, pulses, PWM, basses, strings, choirs, organs, EPs, brass, bells), modal harmonic resonators (`Tabla`, `Cave`, `Enhancer`), filtered breath loops and crisp one-shot attack transients — with zero third-party packs and zero Kawai sample data. All built-in waveforms and generated ROMs are released under **[CC0 1.0 Public Domain](https://creativecommons.org/publicdomain/zero/1.0/)**.
+2. **Build your own ROM from WAV samples.** Open the **ROM** tab, browse or search any of the 464 slots, preview waveforms, and load your own 16-bit `.wav` files one slot at a time or in bulk from a folder (`<id>.wav` or `<id>_name.wav`). Click **BUILD & HOT-LOAD ROM** to compile and swap it live into K015-FP, or **EXPORT .BIN ROMS…** to save `boot_rom.bin` + `pcm_rom.bin` to disk. Your custom samples keep their own licenses.
+3. **Use your own physical hardware ROM dump.** If you own a K5000W and have dumped its Boot and PCM Mask ROM chips yourself, switch to **EXTERNAL DUMP** on the **ROM** tab and pick your `boot_rom.bin` and `pcm_rom.bin`. The emulator plays them directly with zero conversion.
 
-### Building & Installing the Plugin
+## The plugin
 
-```bash
-# Build & bundle release CLAP and VST3 plugins
+- **Formats:** VST3 and CLAP (`k5000rs.vst3`, `k5000rs.clap`).
+- **Window:** resizable from the bottom-right corner grip or via `50% / 75% / 100% / 125%` presets on SETUP; size persists with the project.
+- **Settings vs project state:** firmware path, ROM mode, custom WAV slot mappings, FX toggle and 3D background toggle live in `settings.json` in the data folder. DAW projects save your edited patch and window size.
+- **Audition & Panic:** hold or toggle **AUDITION** in the top bar to play C4 directly into the FR30 MIDI UART; **PANIC** sends All Notes Off and resets K015 voices.
+- **Latency & resampling:** ~11.6 ms ring lead (512 frames @ 44.1 kHz) reported for host PDC, with cubic-Hermite stereo resampling at non-44.1 kHz DAW sample rates and sample-accurate MIDI.
+
+## Building
+
+Requires Rust 1.85 or newer.
+
+```sh
+# Bundle CLAP and VST3 plugins (target/bundled/k5000rs.{clap,vst3})
 cargo xtask bundle k5000rs-plugin --release
 
-# Output bundles:
-#   target/bundled/k5000rs.clap
-#   target/bundled/k5000rs.vst3
-
-# macOS install:
-cp -R target/bundled/k5000rs.clap ~/Library/Audio/Plug-Ins/CLAP/
+# Install on macOS
 cp -R target/bundled/k5000rs.vst3 ~/Library/Audio/Plug-Ins/VST3/
+cp -R target/bundled/k5000rs.clap ~/Library/Audio/Plug-Ins/CLAP/
 ```
 
-On first launch in your DAW, **`k5000rs`** prompts you to select your Kawai K5000W OS v4.03 file (`STMATE.SYS` or `k5kw403.zip` — extracted automatically into `~/Library/Application Support/k5000rs` on macOS). Once loaded, our **CC0 1.0 Public Domain PCM ROM** is built automatically (~132 ms) as the default so all 64/64 Bank A patches play immediately.
+The core emulator also builds as a standalone zero-dependency CLI for batch rendering and offline ROM compilation:
 
-### Full 11-Tab Editing Architecture
-
-| Tab | Capabilities |
-|---|---|
-| **`HOME`** | Bank A patch selector (`A01–A64`), live interactive signal chain (`SRC 1–6 → FORMANT → DCF → DCA → FX+EQ → OUT`), scoped patch randomizer + undo, and 8 performance encoders (`E1–E8`) |
-| **`PROGRAMS`** | 64-patch Bank A browser parsed live from `STMATE.SYS`, Init, Revert, Rename, and standard `.syx` Single Patch import/export |
-| **`SOURCE`** | Per-source Additive (`K018`) / PCM (`K015`) switching, 464-wave searchable picker, Pitch Envelope (6-stage), Key Zones, Poly/Solo/Portamento, AM Ring Mod, and 6-Source Overview Map |
-| **`HARMONICS`** | Click/drag 64-harmonic Soft & Loud drawpads, waveform generators (`SAW`, `SQUARE`, `ODD`, `EVEN`, `ORGAN`, `BELL`, `SMOOTH`, `CLEAR`, `RAND`), per-harmonic 4-stage envelopes for all 64 partials (`Apply to All 64`), and Hardware Morph Mode (`T1–T4`) |
-| **`FORMANT`** | Interactive 128-band Formant Filter drawpad (1 band/semitone), spectral presets (`VOWEL AAH/OOH`, `STRINGS`, `BRASS`, `COMB`, `BANDPASS`), Formant Envelope, and Formant LFO |
-| **`FILTER`** | Live K015-FP 12 dB/oct LP/HP curve visualizer, Cutoff/Reso/Env/Vel/KS dials, and interactive 6-stage DCF Envelope |
-| **`AMP`** | Interactive 6-stage DCA Envelope, Source Level/Pan, Velocity Curve, and full Key-Scaling + Velocity rate/level modulation |
-| **`MOD`** | Per-source LFO (Triangle/Saw/Random + Vibrato/Growl/Tremolo + KS), full Controller Modulation Matrix (Aftertouch 1–2, Mod Wheel 1–2, Expression 1–2, Assignable 1–2), and K5000 Macro Controllers 1–4 |
-| **`FX`** | Interactive FX routing signal chain (Algorithms 1–4), EFX Slots 1–4 (37 algorithms), Reverb (11 algorithms), interactive 7-Band Graphic EQ (`-6` to `+6 dB`), and Real-time Effect Control 1–2 |
-| **`ROM`** | **Interactive K5000W ROM Builder**: switch between **CC0 1.0 Default**, **Custom WAV Builder** (browse/search all 464 slots, preview waveforms, assign per-slot `.wav` or bulk-import `<id>_name.wav` folders, hot-reload live into K015-FP, or export `boot_rom.bin` + `pcm_rom.bin`), or **External Dump** (physical hardware ROMs) |
-| **`SETUP`** | OS v4.03 firmware selector/reloader, ROM source & FX rack toggles, 3D K5000R background toggle, UI window scale (`50%–125%` + drag-resize grip), and live FR30/K018/K015/MN19412A telemetry |
-
----
-
-## Building & Running (CLI Core)
-
-Requires Rust 1.85+ (`k5000-rs` core binary has zero external crate dependencies; `k5000rs-plugin` uses `nih-plug` + `egui`).
-
-```bash
-# 1. Build optimized release binary (LTO enabled)
+```sh
 cargo build --release
-
-# 2. Build our CC0 K5000W PCM ROM set (roms/boot_rom.bin + roms/pcm_rom.bin)
 ./target/release/k5000-rs --build-rom roms/STMATE.SYS roms/
-
-#    Optional: override any PCM slots (0..463) with your own 16-bit WAV files
-#    (named e.g. 000.wav, 396_MyTexture.wav, 412_WarmSaw.wav):
 ./target/release/k5000-rs --build-rom roms/STMATE.SYS roms/ --custom-wavs roms/custom_wavs/
-
-# 3. Render ALL 64/64 Bank A factory patches + showcase_k5000w.wav
 ./target/release/k5000-rs --render-all roms/STMATE.SYS renders/ \
-  --boot-rom roms/boot_rom.bin \
-  --pcm-rom roms/pcm_rom.bin
-
-# 4. Render any single Bank A patch (0..63), optionally dry (no HLE FX)
-./target/release/k5000-rs roms/STMATE.SYS power_k5k.wav 0 \
   --boot-rom roms/boot_rom.bin --pcm-rom roms/pcm_rom.bin
-./target/release/k5000-rs roms/STMATE.SYS warm_bass.wav 30 --dry \
-  --boot-rom roms/boot_rom.bin --pcm-rom roms/pcm_rom.bin
-
-# 5. Benchmark CPU + ASIC + FX performance
-./target/release/k5000-rs --bench roms/STMATE.SYS \
-  --boot-rom roms/boot_rom.bin --pcm-rom roms/pcm_rom.bin
-
-# 6. Run silicon verification test suite
-K5000_FW_PATH=roms/STMATE.SYS cargo test --release -- --nocapture
 ```
 
----
+Tests that exercise the live FR30 OS read `$K5000_FW_PATH` (and skip if unset):
 
-## Performance
+```sh
+K5000_FW_PATH=/path/to/STMATE.SYS cargo test --workspace --release
+```
 
-Measured on Apple Silicon (`cargo build --release`, `opt-level = 3`, `lto = "fat"`):
+To regenerate the README screenshots on macOS (OpenGL 3.2 Core offscreen FBO):
 
-| Workload | Wall Time | Speed |
-|---|---:|---:|
-| CC0 ROM build (`464` waves + 7-zone mip-maps + `1,478` headers + `224` kit slots) | ~132 ms | — |
-| OS v4.03 full cold boot (25M FR30 cycles) | ~57 ms | — |
-| 10.5s polyphonic `PowerK5K` (Additive + PCM + FX Rack) | 0.66 s | **15.8× realtime** (`~355 M cycles/s`) |
-| All 64/64 Bank A patches (`288s` 44.1 kHz stereo WAV, zero overloads) | 14.78 s | **19.5× realtime average** (`16.5×–22.0×`) |
+```sh
+cargo build --release -p k5000rs-plugin --example screenshots
+HOME=$(mktemp -d) K5000_FW_PATH=/path/to/STMATE.SYS \
+  ./target/release/examples/screenshots docs/screenshots
+```
 
----
+## Repository layout
 
-## Roadmap
+| Path | What it does |
+|------|--------------|
+| [`src/`](src) | Standalone zero-dependency emulator core: `fr30.rs` (MB91101 CPU), `bus.rs` (memory map & I2C), `synth.rs` (K018-FP + K015-FP), `fx.rs` (FX/EQ rack), `rom_builder.rs` (CC0 + custom WAV ROM compiler) |
+| [`crates/k5000rs-plugin`](crates/k5000rs-plugin) | CLAP/VST3 plugin: lock-free worker engine, Kawai SysEx patch codec, OS/ROM manager, 11-tab Silver & Black `egui` editor and OpenGL 3.2 Core 3D K5000R wireframe renderer |
+| [`xtask`](xtask) | `nih-plug` plugin bundler (`cargo xtask bundle`) |
+| [`vendor/`](vendor) | Patched `nih_plug`, `nih_plug_egui` and `egui-baseview` for HiDPI scaling and corner-grip resizing |
 
-- [x] Fujitsu FR30 (MB91101) cycle-accurate RISC CPU core booting real `STMATE.SYS` v4.03
-- [x] K018-FP 256-pt Radix-2 IFFT ASIC, 4-stage harmonic envelopes, Morph Mode, 128-band Formant Filter
-- [x] K015-FP 32-voice TG registers, live DCF/DCA, active voice mask, hardware looped/one-shot PCM ROM reader
-- [x] CC0 Open PCM ROM Builder (`src/rom_builder.rs`) with custom user `.wav` slot overrides (`64/64` Bank A patches audible, zero overloads)
-- [x] 3× Panasonic MN19412A bit-banged I2C PRAM/CRAM capture + firmware-driven FX/EQ rack
-- [x] Wrap core into a `nih-plug` CLAP + VST3 plugin (`k5000rs`) with a Silver & Black 11-tab UI and live OpenGL 3.2 Core 3D Kawai K5000R background
-- [x] Embed the **Custom PCM ROM Builder** directly inside the plugin's `ROM` tab so users can build/hot-reload/export custom K5000W ROMs from their own `.wav` samples or load physical dumps
-- [ ] Reverse-engineer Panasonic MN19412A 32-bit VLIW microcode VM from captured PRAM/CRAM
+## Reference links
+
+- **Service Manual & Schematics:** [SynthXL — Kawai K5000 W/S/R](https://www.synthxl.com/kawai-k5000-w-s-r/) · [Elektrotanya SM PDF](https://elektrotanya.com/kawai_k5000-s-r-w_sm.pdf/download.html)
+- **EPROM Archive:** [DBWBP Synthesizer EPROM Dumps](http://dbwbp.com/index.php/9-misc/37-synth-eprom-dumps)
+- **Open-Source K5000 SysEx References:** [Edisyn (`KawaiK5000.java`)](https://github.com/eclab/edisyn) · [coniferprod/k5ktools](https://github.com/coniferprod/k5ktools) · [coniferprod/ksynth-rs](https://github.com/coniferprod/ksynth-rs)
+
+## Legal
+
+k5000rs is an independent open-source project and is not affiliated with or endorsed by Kawai Musical Instruments Mfg. Co., Ltd. No Kawai firmware, factory ROMs, or schematics are included in this repository or in the plugin binaries — you supply your own `STMATE.SYS`.
+
+Our procedural PCM waveforms and generated CC0 ROMs ([`src/rom_builder.rs`](src/rom_builder.rs)) are dedicated to the public domain under **CC0 1.0 Universal**. The Geist fonts in `crates/k5000rs-plugin/assets/fonts` are licensed under the SIL Open Font License 1.1.

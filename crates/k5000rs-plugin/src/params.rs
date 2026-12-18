@@ -10,8 +10,8 @@ use crate::patch::SinglePatch;
 
 /// Native design canvas size (identical 4:3 Swiss grid proportions to Bluebox).
 pub const DESIGN_SIZE: (u32, u32) = (1280, 960);
-/// Default logical window size when opened in a DAW (960 × 720, crisp & roomy for K5000's 64 harmonics + 128 formants).
-pub const EDITOR_SIZE: (u32, u32) = (960, 720);
+/// Default logical window size when opened in a DAW (800 × 600, matching Bluebox so it fits comfortably in REAPER/Logic/Ableton without clipping; resizable via grip or SETUP).
+pub const EDITOR_SIZE: (u32, u32) = (800, 600);
 
 #[derive(Params)]
 pub struct K5000Params {

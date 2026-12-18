@@ -1410,6 +1410,7 @@ pub fn create(params: Arc<K5000Params>, shared: Arc<Shared>) -> Option<Box<dyn E
         |ctx, gui| {
             gui.bg3d.reset_gl_context();
             setup_context(ctx);
+            scale::apply_zoom(ctx, &gui.params.editor_state);
         },
         |ctx, setter, gui| gui.frame(ctx, Some(setter)),
     )
