@@ -243,6 +243,7 @@ pub(crate) struct Gui {
     pub(crate) patch: SinglePatch,
     pub(crate) reference: SinglePatch,
     pub(crate) last_patch_rev: u64,
+    pub(crate) last_program_rev: u64,
 
     // Active sub-selections
     pub(crate) src: usize,         // 0..5
@@ -297,6 +298,7 @@ impl Gui {
             .map(|p| p.clone())
             .unwrap_or_default();
         let rev = shared.patch_rev.load(Ordering::Acquire);
+        let prog_rev = shared.program_rev.load(Ordering::Acquire);
         Self {
             params,
             shared,
@@ -304,6 +306,7 @@ impl Gui {
             reference: patch.clone(),
             patch,
             last_patch_rev: rev,
+            last_program_rev: prog_rev,
             src: 0,
             harm_loud: true,
             sel_harm: 0,
@@ -696,12 +699,18 @@ impl Gui {
 
     fn sync_from_engine(&mut self) {
         let rev = self.shared.patch_rev.load(Ordering::Acquire);
-        if rev != self.last_patch_rev {
+        let prog_rev = self.shared.program_rev.load(Ordering::Acquire);
+        if rev != self.last_patch_rev || prog_rev != self.last_program_rev {
+            let new_program = prog_rev != self.last_program_rev;
             self.last_patch_rev = rev;
+            self.last_program_rev = prog_rev;
             if let Ok(p) = self.shared.active_patch.read() {
                 self.patch = p.clone();
-                self.reference = p.clone();
-                self.prog_sel = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                if new_program {
+                    self.reference = p.clone();
+                    self.undo_stack.clear();
+                    self.prog_sel = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                }
                 // Ensure active source index points to an existing source
                 let n = self.patch.common.num_sources() as usize;
                 if self.src >= n {

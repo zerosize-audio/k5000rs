@@ -715,6 +715,88 @@ impl SinglePatch {
         Some(p)
     }
 
+    /// Generate only the 14-byte Kawai K5000 Single Parameter Change SysEx messages for
+    /// parameters that actually differ from `prev` (fast & glitch-free for Randomize / Undo).
+    pub fn diff_sysex_stream(&self, prev: &SinglePatch) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2048);
+        if self.fx.algorithm != prev.fx.algorithm {
+            out.extend_from_slice(&sysex_fx_alg(self.fx.algorithm));
+        }
+        if self.fx.reverb_type != prev.fx.reverb_type {
+            out.extend_from_slice(&sysex_reverb(0, self.fx.reverb_type));
+        }
+        if self.fx.reverb_wet != prev.fx.reverb_wet {
+            out.extend_from_slice(&sysex_reverb(1, self.fx.reverb_wet));
+        }
+        for i in 0..4 {
+            if self.fx.reverb_p[i] != prev.fx.reverb_p[i] {
+                out.extend_from_slice(&sysex_reverb((i + 2) as u8, self.fx.reverb_p[i]));
+            }
+        }
+        for slot in 0..4 {
+            let e = self.fx.efx[slot];
+            let pe = prev.fx.efx[slot];
+            if e.fx_type != pe.fx_type {
+                out.extend_from_slice(&sysex_efx(slot as u8, 0, e.fx_type));
+            }
+            if e.depth != pe.depth {
+                out.extend_from_slice(&sysex_efx(slot as u8, 1, e.depth));
+            }
+            for p in 0..4 {
+                if e.p[p] != pe.p[p] {
+                    out.extend_from_slice(&sysex_efx(slot as u8, (p + 2) as u8, e.p[p]));
+                }
+            }
+        }
+        for b in 0..7 {
+            if self.fx.geq[b] != prev.fx.geq[b] {
+                out.extend_from_slice(&sysex_geq(b as u8, self.fx.geq[b]));
+            }
+        }
+        for i in 0..42 {
+            if self.common.raw[i] != prev.common.raw[i] {
+                out.extend_from_slice(&sysex_common(i as u8, self.common.raw[i]));
+            }
+        }
+        let n_src = self.common.num_sources() as usize;
+        for s in 0..n_src {
+            if self.sources[s].wave_id() != prev.sources[s].wave_id() {
+                out.extend_from_slice(&sysex_source_wave(s as u8, self.sources[s].wave_id()));
+            }
+            for idx in 0..86 {
+                if idx == src_idx::WAVE_MSB || idx == src_idx::WAVE_LSB {
+                    continue;
+                }
+                if self.sources[s].raw[idx] != prev.sources[s].raw[idx] {
+                    out.extend_from_slice(&sysex_source(s as u8, idx as u8, self.sources[s].raw[idx]));
+                }
+            }
+            if self.sources[s].is_additive() {
+                let kit = &self.add_kits[s];
+                let pkit = &prev.add_kits[s];
+                for i in 0..36 {
+                    if kit.params[i] != pkit.params[i] {
+                        out.extend_from_slice(&sysex_add_common(s as u8, i as u8, kit.params[i]));
+                    }
+                }
+                for h in 0..64 {
+                    if kit.soft_harm[h] != pkit.soft_harm[h] {
+                        out.extend_from_slice(&sysex_soft_harm(s as u8, h as u8, kit.soft_harm[h]));
+                    }
+                    if kit.loud_harm[h] != pkit.loud_harm[h] {
+                        out.extend_from_slice(&sysex_loud_harm(s as u8, h as u8, kit.loud_harm[h]));
+                    }
+                }
+                for b in 0..128 {
+                    if kit.formant[b] != pkit.formant[b] {
+                        out.extend_from_slice(&sysex_formant(s as u8, b as u8, kit.formant[b]));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Generate a sequence of real Kawai K5000 Single Parameter Change SysEx messages to push
     /// every editable parameter of this patch into the live FR30 `STMATE.SYS` engine.
     pub fn to_param_sysex_stream(&self) -> Vec<u8> {

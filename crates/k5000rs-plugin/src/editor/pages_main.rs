@@ -202,60 +202,112 @@ impl Gui {
         if self.undo_stack.len() > 24 {
             self.undo_stack.remove(0);
         }
-        let amt = self.rand_amt;
+        let amt = self.rand_amt.max(0.05);
         let sc = self.rand_scope;
-        let s = self.src.min(5);
+        let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
         let mut next = self.patch.clone();
         let nudge = |rng: &mut Rng, cur: u8, lo: i32, hi: i32| -> u8 {
-            let span = ((hi - lo) as f32 * amt).round() as i32;
+            let span = (((hi - lo) as f32 * amt).round() as i32).max(1);
             let d = rng.range(-span, span);
             (cur as i32 + d).clamp(lo, hi) as u8
         };
 
-        if sc == 0 || sc == 1 {
-            // Source pitch & wave
-            if !next.sources[s].is_additive() {
-                let w = self.rng.range(391, 423) as u16;
-                next.sources[s].set_wave_id(w);
+        // Randomize across ALL active sources so multi-source patches (like PowerK5K's 3 ADD + 2 PCM)
+        // transform musically across both Additive and PCM voices!
+        for s in 0..n_src {
+            let is_add = next.sources[s].is_additive();
+
+            if sc == 0 || sc == 1 {
+                // Source pitch, wave, level & pan
+                if !is_add {
+                    // Pick a musical wave from S/R/W tonal/cyclic waves (391..423) or full 0..463 at higher amounts
+                    let w = if amt > 0.55 {
+                        self.rng.range(0, 463) as u16
+                    } else {
+                        self.rng.range(391, 423) as u16
+                    };
+                    next.sources[s].set_wave_id(w);
+                }
+                next.sources[s].raw[src_idx::DCO_FINE] =
+                    nudge(&mut self.rng, next.sources[s].raw[src_idx::DCO_FINE], 44, 84);
+                next.sources[s].raw[src_idx::VOLUME] =
+                    nudge(&mut self.rng, next.sources[s].raw[src_idx::VOLUME], 60, 127);
+                next.sources[s].raw[src_idx::PAN_VALUE] =
+                    nudge(&mut self.rng, next.sources[s].raw[src_idx::PAN_VALUE], 16, 112);
             }
-            next.sources[s].raw[src_idx::DCO_FINE] = nudge(&mut self.rng, next.sources[s].raw[src_idx::DCO_FINE], 32, 96);
-        }
-        if sc == 0 || sc == 2 {
-            // Harmonics
-            for h in 0..64 {
-                next.add_kits[s].soft_harm[h] = nudge(&mut self.rng, next.add_kits[s].soft_harm[h], 0, 127);
-                next.add_kits[s].loud_harm[h] = nudge(&mut self.rng, next.add_kits[s].loud_harm[h], 0, 127);
+
+            if (sc == 0 || sc == 2) && is_add {
+                // Smooth spectral tilt + per-harmonic motion so K018 Additive voices sound musical
+                let tilt = self.rng.range(-40, 40) as f32 * amt;
+                let odd_boost = self.rng.range(-30, 30) as f32 * amt;
+                for h in 0..64 {
+                    let frac = h as f32 / 63.0;
+                    let bias = (tilt * frac + if h % 2 == 0 { odd_boost } else { -odd_boost * 0.5 }).round() as i32;
+                    let s_cur = (next.add_kits[s].soft_harm[h] as i32 + bias).clamp(0, 127) as u8;
+                    let l_cur = (next.add_kits[s].loud_harm[h] as i32 + bias).clamp(0, 127) as u8;
+                    next.add_kits[s].soft_harm[h] = nudge(&mut self.rng, s_cur, 0, 127);
+                    next.add_kits[s].loud_harm[h] = nudge(&mut self.rng, l_cur, 0, 127);
+                }
+                next.add_kits[s].params[add_idx::HARM_TOTAL_GAIN] =
+                    nudge(&mut self.rng, next.add_kits[s].params[add_idx::HARM_TOTAL_GAIN], 48, 127);
+            }
+
+            if (sc == 0 || sc == 3) && is_add {
+                // Smooth resonant Formant Filter curve + bias
+                let mut prev = next.add_kits[s].formant[0] as i32;
+                for b in 0..128 {
+                    let tgt = nudge(&mut self.rng, next.add_kits[s].formant[b], 8, 127) as i32;
+                    prev = (prev * 3 + tgt) / 4;
+                    next.add_kits[s].formant[b] = prev.clamp(0, 127) as u8;
+                }
+                next.add_kits[s].params[add_idx::FF_BIAS] =
+                    nudge(&mut self.rng, next.add_kits[s].params[add_idx::FF_BIAS], 20, 108);
+                next.add_kits[s].params[add_idx::FF_ENV_DEPTH] =
+                    nudge(&mut self.rng, next.add_kits[s].params[add_idx::FF_ENV_DEPTH], 20, 108);
+            }
+
+            if sc == 0 || sc == 4 {
+                for &idx in &[
+                    src_idx::DCF_CUTOFF,
+                    src_idx::DCF_ENV_DEPTH,
+                    src_idx::DCF_ATK_TIME,
+                    src_idx::DCF_D1_TIME,
+                    src_idx::DCF_D1_LVL,
+                ] {
+                    next.sources[s].raw[idx] = nudge(&mut self.rng, next.sources[s].raw[idx], 16, 127);
+                }
+                next.sources[s].raw[src_idx::DCF_RESONANCE] =
+                    nudge(&mut self.rng, next.sources[s].raw[src_idx::DCF_RESONANCE], 0, 7);
+            }
+
+            if sc == 0 || sc == 5 {
+                for &idx in &[
+                    src_idx::DCA_ATK_TIME,
+                    src_idx::DCA_D1_TIME,
+                    src_idx::DCA_D1_LVL,
+                    src_idx::DCA_REL_TIME,
+                ] {
+                    next.sources[s].raw[idx] = nudge(&mut self.rng, next.sources[s].raw[idx], 0, 120);
+                }
+            }
+
+            if sc == 0 || sc == 6 {
+                for &idx in &[
+                    src_idx::LFO_SPEED,
+                    src_idx::LFO_PITCH_DEP,
+                    src_idx::LFO_DCF_DEP,
+                    src_idx::LFO_DCA_DEP,
+                ] {
+                    next.sources[s].raw[idx] = nudge(&mut self.rng, next.sources[s].raw[idx], 0, 96);
+                }
             }
         }
-        if sc == 0 || sc == 3 {
-            // Formant Filter (smoothly randomized)
-            let mut prev = 64i32;
-            for b in 0..128 {
-                let tgt = nudge(&mut self.rng, next.add_kits[s].formant[b], 10, 120) as i32;
-                prev = (prev * 2 + tgt) / 3;
-                next.add_kits[s].formant[b] = prev.clamp(0, 127) as u8;
-            }
-            next.add_kits[s].params[add_idx::FF_BIAS] = nudge(&mut self.rng, next.add_kits[s].params[add_idx::FF_BIAS], 20, 110);
-        }
-        if sc == 0 || sc == 4 {
-            for &idx in &[src_idx::DCF_CUTOFF, src_idx::DCF_ENV_DEPTH, src_idx::DCF_ATK_TIME, src_idx::DCF_D1_TIME, src_idx::DCF_D1_LVL] {
-                next.sources[s].raw[idx] = nudge(&mut self.rng, next.sources[s].raw[idx], 0, 127);
-            }
-            next.sources[s].raw[src_idx::DCF_RESONANCE] = nudge(&mut self.rng, next.sources[s].raw[src_idx::DCF_RESONANCE], 0, 6);
-        }
-        if sc == 0 || sc == 5 {
-            for &idx in &[src_idx::DCA_ATK_TIME, src_idx::DCA_D1_TIME, src_idx::DCA_D1_LVL, src_idx::DCA_REL_TIME] {
-                next.sources[s].raw[idx] = nudge(&mut self.rng, next.sources[s].raw[idx], 0, 120);
-            }
-        }
-        if sc == 0 || sc == 6 {
-            for &idx in &[src_idx::LFO_SPEED, src_idx::LFO_PITCH_DEP, src_idx::LFO_DCF_DEP, src_idx::LFO_DCA_DEP] {
-                next.sources[s].raw[idx] = nudge(&mut self.rng, next.sources[s].raw[idx], 0, 96);
-            }
-        }
+
         if sc == 0 || sc == 7 {
-            next.fx.reverb_wet = nudge(&mut self.rng, next.fx.reverb_wet, 0, 80);
-            next.fx.efx[0].depth = nudge(&mut self.rng, next.fx.efx[0].depth, 0, 85);
+            next.fx.reverb_type = nudge(&mut self.rng, next.fx.reverb_type, 0, 10);
+            next.fx.reverb_wet = nudge(&mut self.rng, next.fx.reverb_wet, 10, 85);
+            next.fx.efx[0].depth = nudge(&mut self.rng, next.fx.efx[0].depth, 0, 90);
+            next.fx.efx[1].depth = nudge(&mut self.rng, next.fx.efx[1].depth, 0, 90);
             for b in 0..7 {
                 next.fx.geq[b] = nudge(&mut self.rng, next.fx.geq[b], 59, 69);
             }

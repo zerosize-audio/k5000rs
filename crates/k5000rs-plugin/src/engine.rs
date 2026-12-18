@@ -82,6 +82,8 @@ pub struct Shared {
     pub mn19412_tx: AtomicU64,
     pub offline: AtomicBool,
     pub patch_rev: AtomicU64,
+    /// Bumped ONLY when a new program is loaded / booted (resets the editor's "reference" baseline).
+    pub program_rev: AtomicU64,
     pub current_bank_a_idx: AtomicU32,
     pub daw_macro_dirty: AtomicBool,
     pub daw_macro_cutoff: AtomicI32,
@@ -118,6 +120,7 @@ impl Shared {
             mn19412_tx: AtomicU64::new(0),
             offline: AtomicBool::new(false),
             patch_rev: AtomicU64::new(1),
+            program_rev: AtomicU64::new(1),
             current_bank_a_idx: AtomicU32::new(0),
             daw_macro_dirty: AtomicBool::new(false),
             daw_macro_cutoff: AtomicI32::new(-1),
@@ -237,6 +240,26 @@ fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
     }
 }
 
+/// Feed a stream of 14-byte Kawai K5000 SysEx messages into UART0 in safe 4-message chunks,
+/// stepping the FR30 CPU until UART0 has drained every byte + processed the SysEx handler so
+/// `STMATE.SYS`'s internal RX ringbuffer never overflows.
+fn send_sysex_drained(cpu: &mut Fr30, bus: &mut K5000Bus, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    for chunk in bytes.chunks(14 * 4) {
+        bus.push_midi(chunk);
+        // 31,250 baud @ 20 MHz = 6,400 cycles/byte; drain queue + give main loop headroom
+        let mut guard = 0usize;
+        while !bus.midi_rx_queue.is_empty() && guard < 200 {
+            step_cpu_cycles(cpu, bus, 32_000);
+            guard += 1;
+        }
+        step_cpu_cycles(cpu, bus, 120_000);
+    }
+    bus.sync_fx();
+}
+
 fn boot_machine(
     shared: &Arc<Shared>,
     settings: &PluginSettings,
@@ -298,6 +321,7 @@ fn boot_machine(
         }
     }
     shared.current_bank_a_idx.store(0, Ordering::Relaxed);
+    shared.program_rev.fetch_add(1, Ordering::Release);
     shared.patch_rev.fetch_add(1, Ordering::Release);
     shared.mn19412_tx.store(
         bus.mn19412.iter().map(|d| d.i2c_transactions).sum(),
@@ -365,30 +389,31 @@ fn worker_main(
                             }
                         }
                         shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                        shared.program_rev.fetch_add(1, Ordering::Release);
                         shared.patch_rev.fetch_add(1, Ordering::Release);
                     }
                 }
                 Control::SendSysex(bytes) => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
-                        bus.push_midi(&bytes);
-                        // Give FR30 UART0 ISR enough cycles to process the SysEx cleanly
-                        let cyc = (bytes.len() as u64 * 12_000).clamp(150_000, 3_000_000);
-                        step_cpu_cycles(cpu, bus, cyc);
-                        bus.sync_fx();
+                        send_sysex_drained(cpu, bus, &bytes);
                     }
                 }
                 Control::ApplyFullPatch(patch) => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
-                        let stream = patch.to_param_sysex_stream();
-                        for chunk in stream.chunks(14 * 8) {
-                            bus.push_midi(chunk);
-                            step_cpu_cycles(cpu, bus, 400_000);
-                        }
-                        bus.sync_fx();
+                        let stream = shared
+                            .active_patch
+                            .read()
+                            .ok()
+                            .map(|prev| patch.diff_sysex_stream(&prev))
+                            .unwrap_or_else(|| patch.to_param_sysex_stream());
+                        send_sysex_drained(cpu, bus, &stream);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             *ap = *patch;
                         }
-                        shared.patch_rev.fetch_add(1, Ordering::Release);
+                        // Note: do NOT bump `program_rev` or `patch_rev` here — this change
+                        // originated from the UI (e.g. Randomize / Undo / Init / Import), so the
+                        // UI already has the authoritative patch and keeps `self.reference` intact
+                        // for accurate MODIFIED / UNCHANGED status!
                     }
                 }
                 Control::SetEnableFx(en) => {
