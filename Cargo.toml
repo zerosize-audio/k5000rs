@@ -1,0 +1,13 @@
+[package]
+name = "k5000-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Kawai K5000W hardware firmware emulator & additive synthesizer POC"
+
+[dependencies]
+# Zero external dependencies for the core emulator — pure Rust!
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

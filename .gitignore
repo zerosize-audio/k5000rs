@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+
+# Firmware, ROM dumps, and proprietary archives (never commit copyrighted ROMs)
+/roms/
+*.SYS
+*.sys
+*.rom
+*.ROM
+*.bin
+*.BIN
+*.zip
+
+# Rendered audio outputs
+/renders/
+*.wav
+
+# OS / editor noise
+.DS_Store
+*.swp
