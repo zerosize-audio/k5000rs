@@ -17,23 +17,41 @@ impl Gui {
     // ========================================================================= FILTER (DCF)
 
     pub(crate) fn page_filter(&mut self, cx: &mut Cx) {
-        let n_src = self.patch.common.num_sources() as usize;
+        let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
         if self.src >= n_src {
             self.src = 0;
         }
         let s = self.src;
-        let sr = &self.patch.sources[s];
+        let all = self.edit_all_sources;
 
         cx.text(pos2(48.0, 94.0), Align2::LEFT_CENTER, "SOURCE", 12.0, MUTED, true, 2.2);
-        let src_labels: Vec<&str> = ["1", "2", "3", "4", "5", "6"][..n_src].to_vec();
-        if let Some(p) = cx.selector(pos2(142.0, 94.0), &src_labels, s, 13.0, "flt-src-sel") {
-            self.src = p;
+        let mut src_labels: Vec<&str> = Vec::with_capacity(n_src + 1);
+        src_labels.push("ALL");
+        src_labels.extend_from_slice(&["1", "2", "3", "4", "5", "6"][..n_src]);
+        let sel_idx = if all { 0 } else { s + 1 };
+        if let Some(p) = cx.selector(pos2(142.0, 94.0), &src_labels, sel_idx, 13.0, "flt-src-sel") {
+            if p == 0 {
+                self.edit_all_sources = true;
+            } else {
+                self.edit_all_sources = false;
+                self.src = p - 1;
+            }
         }
+        let all = self.edit_all_sources;
+        let s = self.src;
 
-        let dcf_en = sr.get(src_idx::DCF_ENABLE) == 0;
-        let dcf_mode = sr.get(src_idx::DCF_MODE).min(1) as usize;
-        if let Some(m) = cx.selector(pos2(360.0, 94.0), &DCF_MODE_NAMES, dcf_mode, 12.0, "flt-mode") {
-            self.set_source_param(s, src_idx::DCF_MODE, m as u8);
+        let apply = |gui: &mut Gui, idx: usize, v: u8| {
+            if gui.edit_all_sources {
+                gui.set_source_param_all(idx, v);
+            } else {
+                gui.set_source_param(s, idx, v);
+            }
+        };
+
+        let dcf_en = self.patch.sources[s].get(src_idx::DCF_ENABLE) == 0;
+        let dcf_mode = self.patch.sources[s].get(src_idx::DCF_MODE).min(1) as usize;
+        if let Some(m) = cx.selector(pos2(450.0, 94.0), &DCF_MODE_NAMES, dcf_mode, 12.0, "flt-mode") {
+            apply(self, src_idx::DCF_MODE, m as u8);
         }
         if cx.capsule(
             Rect::from_min_size(pos2(1076.0, 77.0), vec2(156.0, BUTTON_H)),
@@ -41,17 +59,32 @@ impl Gui {
             dcf_en,
             "flt-en",
         ) {
-            self.set_source_param(s, src_idx::DCF_ENABLE, if dcf_en { 1 } else { 0 });
+            apply(self, src_idx::DCF_ENABLE, if dcf_en { 1 } else { 0 });
         }
 
-        let cut = self.patch.sources[s].get(src_idx::DCF_CUTOFF);
-        let reso = self.patch.sources[s].get(src_idx::DCF_RESONANCE);
+        let cut = if all {
+            let sum: u32 = (0..n_src).map(|i| self.patch.sources[i].get(src_idx::DCF_CUTOFF) as u32).sum();
+            (sum / n_src as u32) as u8
+        } else {
+            self.patch.sources[s].get(src_idx::DCF_CUTOFF)
+        };
+        let reso = if all {
+            let sum: u32 = (0..n_src).map(|i| self.patch.sources[i].get(src_idx::DCF_RESONANCE) as u32).sum();
+            (sum / n_src as u32) as u8
+        } else {
+            self.patch.sources[s].get(src_idx::DCF_RESONANCE)
+        };
+        let scope_lbl = if all {
+            format!("ALL {n_src} SOURCES")
+        } else {
+            format!("SOURCE {}", s + 1)
+        };
         let title = if dcf_mode == 0 { "LOW-PASS 12 DB/OCT" } else { "HIGH-PASS 12 DB/OCT" };
         cx.text(pos2(48.0, 128.0), Align2::LEFT_TOP, title, 34.0, INK, false, 1.0);
         cx.text(
             pos2(50.0, 172.0),
             Align2::LEFT_TOP,
-            &format!("K015-FP RESONANT DCF  ·  SOURCE {}  ·  CUTOFF {}  ·  RESO {}", s + 1, cut, reso),
+            &format!("K015-FP RESONANT DCF  ·  {scope_lbl}  ·  CUTOFF {cut}  ·  RESO {reso}"),
             11.5,
             MUTED,
             true,
@@ -72,37 +105,35 @@ impl Gui {
         let dr = 42.0;
         let xs = [110.0, 261.0, 412.0, 563.0, 714.0, 865.0, 1016.0, 1167.0];
 
-        let p_cut = self.patch.sources[s].get(src_idx::DCF_CUTOFF) as i32;
-        if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "CUTOFF", None, p_cut, 0, 127, 105, false, None, "flt-cut") {
-            self.set_source_param(s, src_idx::DCF_CUTOFF, v as u8);
+        if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "CUTOFF", None, cut as i32, 0, 127, 105, false, None, "flt-cut") {
+            apply(self, src_idx::DCF_CUTOFF, v as u8);
         }
-        let p_res = self.patch.sources[s].get(src_idx::DCF_RESONANCE) as i32;
-        if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "RESO", None, p_res, 0, 7, 0, false, None, "flt-res") {
-            self.set_source_param(s, src_idx::DCF_RESONANCE, v as u8);
+        if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "RESO", None, reso as i32, 0, 7, 0, false, None, "flt-res") {
+            apply(self, src_idx::DCF_RESONANCE, v as u8);
         }
         let p_ed = self.patch.sources[s].get(src_idx::DCF_ENV_DEPTH) as i32;
         if let Some(v) = cx.dial(pos2(xs[2], y1), dr, "ENV AMT", None, p_ed, 1, 127, 64, true, None, "flt-ed") {
-            self.set_source_param(s, src_idx::DCF_ENV_DEPTH, v as u8);
+            apply(self, src_idx::DCF_ENV_DEPTH, v as u8);
         }
         let p_vel = self.patch.sources[s].get(src_idx::DCF_VELO_DEPTH) as i32;
         if let Some(v) = cx.dial(pos2(xs[3], y1), dr, "VELO", None, p_vel, 1, 127, 64, true, None, "flt-vel") {
-            self.set_source_param(s, src_idx::DCF_VELO_DEPTH, v as u8);
+            apply(self, src_idx::DCF_VELO_DEPTH, v as u8);
         }
         let p_ks = self.patch.sources[s].get(src_idx::DCF_KS_DEPTH) as i32;
         if let Some(v) = cx.dial(pos2(xs[4], y1), dr, "KEY SCALE", None, p_ks, 1, 127, 64, true, None, "flt-ks") {
-            self.set_source_param(s, src_idx::DCF_KS_DEPTH, v as u8);
+            apply(self, src_idx::DCF_KS_DEPTH, v as u8);
         }
         let p_lvl = self.patch.sources[s].get(src_idx::DCF_LEVEL) as i32;
         if let Some(v) = cx.dial(pos2(xs[5], y1), dr, "DCF LEVEL", None, p_lvl, 0, 7, 7, false, None, "flt-lvl") {
-            self.set_source_param(s, src_idx::DCF_LEVEL, v as u8);
+            apply(self, src_idx::DCF_LEVEL, v as u8);
         }
         let p_vc = self.patch.sources[s].get(src_idx::DCF_VELO_CURVE) as i32;
         if let Some(v) = cx.dial(pos2(xs[6], y1), dr, "VEL CURVE", None, p_vc, 0, 11, 0, false, None, "flt-vc") {
-            self.set_source_param(s, src_idx::DCF_VELO_CURVE, v as u8);
+            apply(self, src_idx::DCF_VELO_CURVE, v as u8);
         }
         let p_bc = self.patch.sources[s].get(src_idx::BENDER_CUTOFF) as i32;
         if let Some(v) = cx.dial(pos2(xs[7], y1), dr, "BEND CUT", None, p_bc, 0, 31, 0, false, None, "flt-bc") {
-            self.set_source_param(s, src_idx::BENDER_CUTOFF, v as u8);
+            apply(self, src_idx::BENDER_CUTOFF, v as u8);
         }
 
         cx.hline(526.0);
@@ -125,56 +156,74 @@ impl Gui {
         let exs = [756.0, 872.0, 988.0, 1104.0, 1210.0];
         let sr = 35.0;
         if let Some(v) = cx.dial(pos2(exs[0], er1), sr, "ATTACK", None, a as i32, 0, 127, 0, false, None, "fe-a") {
-            self.set_source_param(s, src_idx::DCF_ATK_TIME, v as u8);
+            apply(self, src_idx::DCF_ATK_TIME, v as u8);
         }
         if let Some(v) = cx.dial(pos2(exs[1], er1), sr, "DECAY 1", None, d1 as i32, 0, 127, 40, false, None, "fe-d1") {
-            self.set_source_param(s, src_idx::DCF_D1_TIME, v as u8);
+            apply(self, src_idx::DCF_D1_TIME, v as u8);
         }
         if let Some(v) = cx.dial(pos2(exs[2], er1), sr, "LEVEL 1", None, l1 as i32, 0, 127, 96, false, None, "fe-l1") {
-            self.set_source_param(s, src_idx::DCF_D1_LVL, v as u8);
+            apply(self, src_idx::DCF_D1_LVL, v as u8);
         }
         if let Some(v) = cx.dial(pos2(exs[3], er1), sr, "DECAY 2", None, d2 as i32, 0, 127, 64, false, None, "fe-d2") {
-            self.set_source_param(s, src_idx::DCF_D2_TIME, v as u8);
+            apply(self, src_idx::DCF_D2_TIME, v as u8);
         }
         if let Some(v) = cx.dial(pos2(exs[4], er1), sr, "LEVEL 2", None, l2 as i32, 0, 127, 96, false, None, "fe-l2") {
-            self.set_source_param(s, src_idx::DCF_D2_LVL, v as u8);
+            apply(self, src_idx::DCF_D2_LVL, v as u8);
         }
 
         if let Some(v) = cx.dial(pos2(exs[0], er2), sr, "RELEASE", None, rel as i32, 0, 127, 40, false, None, "fe-rel") {
-            self.set_source_param(s, src_idx::DCF_REL_TIME, v as u8);
+            apply(self, src_idx::DCF_REL_TIME, v as u8);
         }
         let ks_a = self.patch.sources[s].get(src_idx::DCF_KS_ATK) as i32;
         if let Some(v) = cx.dial(pos2(exs[1], er2), sr, "KS ATK", None, ks_a, 1, 127, 64, true, None, "fe-ksa") {
-            self.set_source_param(s, src_idx::DCF_KS_ATK, v as u8);
+            apply(self, src_idx::DCF_KS_ATK, v as u8);
         }
         let ks_d1 = self.patch.sources[s].get(src_idx::DCF_KS_D1) as i32;
         if let Some(v) = cx.dial(pos2(exs[2], er2), sr, "KS D1", None, ks_d1, 1, 127, 64, true, None, "fe-ksd1") {
-            self.set_source_param(s, src_idx::DCF_KS_D1, v as u8);
+            apply(self, src_idx::DCF_KS_D1, v as u8);
         }
         let vl_l = self.patch.sources[s].get(src_idx::DCF_VELO_LVL) as i32;
         if let Some(v) = cx.dial(pos2(exs[3], er2), sr, "VEL LVL", None, vl_l, 1, 127, 64, true, None, "fe-vll") {
-            self.set_source_param(s, src_idx::DCF_VELO_LVL, v as u8);
+            apply(self, src_idx::DCF_VELO_LVL, v as u8);
         }
         let vl_a = self.patch.sources[s].get(src_idx::DCF_VELO_ATK) as i32;
         if let Some(v) = cx.dial(pos2(exs[4], er2), sr, "VEL ATK", None, vl_a, 1, 127, 64, true, None, "fe-vla") {
-            self.set_source_param(s, src_idx::DCF_VELO_ATK, v as u8);
+            apply(self, src_idx::DCF_VELO_ATK, v as u8);
         }
     }
 
     // ========================================================================= AMP (DCA)
 
     pub(crate) fn page_amp(&mut self, cx: &mut Cx) {
-        let n_src = self.patch.common.num_sources() as usize;
+        let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
         if self.src >= n_src {
             self.src = 0;
         }
         let s = self.src;
+        let all = self.edit_all_sources;
 
         cx.text(pos2(48.0, 94.0), Align2::LEFT_CENTER, "SOURCE", 12.0, MUTED, true, 2.2);
-        let src_labels: Vec<&str> = ["1", "2", "3", "4", "5", "6"][..n_src].to_vec();
-        if let Some(p) = cx.selector(pos2(142.0, 94.0), &src_labels, s, 13.0, "amp-src-sel") {
-            self.src = p;
+        let mut src_labels: Vec<&str> = Vec::with_capacity(n_src + 1);
+        src_labels.push("ALL");
+        src_labels.extend_from_slice(&["1", "2", "3", "4", "5", "6"][..n_src]);
+        let sel_idx = if all { 0 } else { s + 1 };
+        if let Some(p) = cx.selector(pos2(142.0, 94.0), &src_labels, sel_idx, 13.0, "amp-src-sel") {
+            if p == 0 {
+                self.edit_all_sources = true;
+            } else {
+                self.edit_all_sources = false;
+                self.src = p - 1;
+            }
         }
+        let all = self.edit_all_sources;
+        let s = self.src;
+        let apply = |gui: &mut Gui, idx: usize, v: u8| {
+            if gui.edit_all_sources {
+                gui.set_source_param_all(idx, v);
+            } else {
+                gui.set_source_param(s, idx, v);
+            }
+        };
 
         let a = self.patch.sources[s].get(src_idx::DCA_ATK_TIME);
         let d1 = self.patch.sources[s].get(src_idx::DCA_D1_TIME);
@@ -182,12 +231,17 @@ impl Gui {
         let d2 = self.patch.sources[s].get(src_idx::DCA_D2_TIME);
         let l2 = self.patch.sources[s].get(src_idx::DCA_D2_LVL);
         let rel = self.patch.sources[s].get(src_idx::DCA_REL_TIME);
+        let scope_lbl = if all {
+            format!("ALL {n_src} SOURCES")
+        } else {
+            format!("SOURCE {}", s + 1)
+        };
 
         cx.text(pos2(48.0, 128.0), Align2::LEFT_TOP, "AMPLIFIER & 6-STAGE DCA", 34.0, INK, false, 1.0);
         cx.text(
             pos2(50.0, 172.0),
             Align2::LEFT_TOP,
-            &format!("SOURCE {}  ·  ATK {}  ·  D1 {} / L1 {}  ·  D2 {} / L2 {}  ·  REL {}", s + 1, a, d1, l1, d2, l2, rel),
+            &format!("{scope_lbl}  ·  ATK {a}  ·  D1 {d1} / L1 {l1}  ·  D2 {d2} / L2 {l2}  ·  REL {rel}"),
             11.5,
             MUTED,
             true,
@@ -204,30 +258,30 @@ impl Gui {
         let xs = [110.0, 261.0, 412.0, 563.0, 714.0, 865.0, 1016.0, 1167.0];
 
         if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "ATTACK", None, a as i32, 0, 127, 0, false, None, "amp-a") {
-            self.set_source_param(s, src_idx::DCA_ATK_TIME, v as u8);
+            apply(self, src_idx::DCA_ATK_TIME, v as u8);
         }
         if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "DECAY 1", None, d1 as i32, 0, 127, 40, false, None, "amp-d1") {
-            self.set_source_param(s, src_idx::DCA_D1_TIME, v as u8);
+            apply(self, src_idx::DCA_D1_TIME, v as u8);
         }
         if let Some(v) = cx.dial(pos2(xs[2], y1), dr, "LEVEL 1", None, l1 as i32, 0, 127, 110, false, None, "amp-l1") {
-            self.set_source_param(s, src_idx::DCA_D1_LVL, v as u8);
+            apply(self, src_idx::DCA_D1_LVL, v as u8);
         }
         if let Some(v) = cx.dial(pos2(xs[3], y1), dr, "DECAY 2", None, d2 as i32, 0, 127, 64, false, None, "amp-d2") {
-            self.set_source_param(s, src_idx::DCA_D2_TIME, v as u8);
+            apply(self, src_idx::DCA_D2_TIME, v as u8);
         }
         if let Some(v) = cx.dial(pos2(xs[4], y1), dr, "LEVEL 2", None, l2 as i32, 0, 127, 100, false, None, "amp-l2") {
-            self.set_source_param(s, src_idx::DCA_D2_LVL, v as u8);
+            apply(self, src_idx::DCA_D2_LVL, v as u8);
         }
         if let Some(v) = cx.dial(pos2(xs[5], y1), dr, "RELEASE", None, rel as i32, 0, 127, 48, false, None, "amp-rel") {
-            self.set_source_param(s, src_idx::DCA_REL_TIME, v as u8);
+            apply(self, src_idx::DCA_REL_TIME, v as u8);
         }
         let vol = self.patch.sources[s].get(src_idx::VOLUME) as i32;
         if let Some(v) = cx.dial(pos2(xs[6], y1), dr, "SRC VOL", None, vol, 0, 127, 115, false, None, "amp-vol") {
-            self.set_source_param(s, src_idx::VOLUME, v as u8);
+            apply(self, src_idx::VOLUME, v as u8);
         }
         let pan = self.patch.sources[s].get(src_idx::PAN_VALUE) as i32;
         if let Some(v) = cx.dial(pos2(xs[7], y1), dr, "PAN", None, pan, 1, 127, 64, true, None, "amp-pan") {
-            self.set_source_param(s, src_idx::PAN_VALUE, v as u8);
+            apply(self, src_idx::PAN_VALUE, v as u8);
         }
 
         cx.hline(596.0);
@@ -251,7 +305,7 @@ impl Gui {
             let cur = self.patch.sources[s].get(idx) as i32;
             let (lo, hi, def) = if idx == src_idx::DCA_VELO_CURVE { (0, 11, 0) } else { (1, 127, 64) };
             if let Some(v) = cx.dial(pos2(xs2[i], y2), sr, lbl, None, cur, lo, hi, def, bip, None, &format!("amp-m-{i}")) {
-                self.set_source_param(s, idx, v as u8);
+                apply(self, idx, v as u8);
             }
         }
     }

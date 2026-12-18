@@ -127,17 +127,31 @@ impl Gui {
 
         // Right-side processing chain: FORMANT -> DCF -> DCA -> EFX/REV -> OUT
         let s = self.src.min(5);
-        let ff_bias = self.patch.add_kits[s].params[add_idx::FF_BIAS];
-        let cut = self.patch.sources[s].get(src_idx::DCF_CUTOFF);
-        let reso = self.patch.sources[s].get(src_idx::DCF_RESONANCE);
-        let dca_rel = self.patch.sources[s].get(src_idx::DCA_REL_TIME);
+        let first_add = (0..n_src)
+            .find(|&i| self.patch.sources[i].is_additive())
+            .unwrap_or(s);
+        let avg_u8 = |idx: usize| -> u8 {
+            let sum: u32 = (0..n_src)
+                .map(|i| self.patch.sources[i].get(idx) as u32)
+                .sum();
+            (sum / (n_src.max(1) as u32)) as u8
+        };
+        let ff_bias = self.patch.add_kits[first_add].params[add_idx::FF_BIAS];
+        let cut = avg_u8(src_idx::DCF_CUTOFF);
+        let reso = avg_u8(src_idx::DCF_RESONANCE);
+        let cur_atk = avg_u8(src_idx::DCA_ATK_TIME) as i32;
+        let cur_dec = avg_u8(src_idx::DCA_D1_TIME) as i32;
+        let dca_rel = avg_u8(src_idx::DCA_REL_TIME);
         let rev_wet = self.patch.fx.reverb_wet;
         let fx_en = self.settings_clone().enable_fx;
+        let has_add = (0..n_src).any(|i| self.patch.sources[i].is_additive());
+        let any_dcf_on = (0..n_src).any(|i| self.patch.sources[i].get(src_idx::DCF_ENABLE) == 0);
 
-        if cx.flow_node(pos2(664.0, flow_y_mid), 26.0, self.patch.sources[s].is_additive(), "FORMANT", &format!("128-BAND · B{ff_bias}"), true, "flow-ff") {
+        if cx.flow_node(pos2(664.0, flow_y_mid), 26.0, has_add, "FORMANT", &format!("128-BAND · B{ff_bias}"), true, "flow-ff") {
+            self.src = first_add;
             self.page = Page::Formant;
         }
-        if cx.flow_node(pos2(796.0, flow_y_mid), 26.0, self.patch.sources[s].get(src_idx::DCF_ENABLE) == 0, "DCF", &format!("CUT {cut} · Q {reso}"), true, "flow-dcf") {
+        if cx.flow_node(pos2(796.0, flow_y_mid), 26.0, any_dcf_on, "DCF", &format!("CUT {cut} · Q {reso}"), true, "flow-dcf") {
             self.page = Page::Filter;
         }
         if cx.flow_node(pos2(928.0, flow_y_mid), 26.0, true, "DCA", &format!("REL {dca_rel}"), true, "flow-dca") {
@@ -152,34 +166,28 @@ impl Gui {
 
         cx.hline(536.0);
 
-        // Bottom row: 8 large Bluebox-style Macro / Quick-Edit dials (E1..E8)
+        // Bottom row: 8 large Master Performance Encoders (E1..E6 drive ALL active sources + live MIDI CCs; E7=Reverb; E8=Master Vol)
         let dial_y = 694.0;
         let dial_r = 52.0;
         let xs = [110.0, 261.0, 412.0, 563.0, 714.0, 865.0, 1016.0, 1167.0];
 
-        let cur_cut = self.patch.sources[s].get(src_idx::DCF_CUTOFF) as i32;
-        if let Some(v) = cx.dial(pos2(xs[0], dial_y), dial_r, "CUTOFF", Some("E1"), cur_cut, 0, 127, 105, false, None, "home-e1") {
-            self.set_source_param(s, src_idx::DCF_CUTOFF, v as u8);
+        if let Some(v) = cx.dial(pos2(xs[0], dial_y), dial_r, "CUTOFF", Some("E1"), cut as i32, 0, 127, 105, false, None, "home-e1") {
+            self.set_source_param_all(src_idx::DCF_CUTOFF, v as u8);
         }
-        let cur_res = self.patch.sources[s].get(src_idx::DCF_RESONANCE) as i32;
-        if let Some(v) = cx.dial(pos2(xs[1], dial_y), dial_r, "RESONANCE", Some("E2"), cur_res, 0, 7, 0, false, None, "home-e2") {
-            self.set_source_param(s, src_idx::DCF_RESONANCE, v as u8);
+        if let Some(v) = cx.dial(pos2(xs[1], dial_y), dial_r, "RESONANCE", Some("E2"), reso as i32, 0, 7, 0, false, None, "home-e2") {
+            self.set_source_param_all(src_idx::DCF_RESONANCE, v as u8);
         }
-        let cur_ff = self.patch.add_kits[s].params[add_idx::FF_BIAS] as i32;
-        if let Some(v) = cx.dial(pos2(xs[2], dial_y), dial_r, "FF BIAS", Some("E3"), cur_ff, 0, 127, 64, true, None, "home-e3") {
-            self.set_add_common(s, add_idx::FF_BIAS, v as u8);
+        if let Some(v) = cx.dial(pos2(xs[2], dial_y), dial_r, "FF BIAS", Some("E3"), ff_bias as i32, 0, 127, 64, true, None, "home-e3") {
+            self.set_add_common_all(add_idx::FF_BIAS, v as u8);
         }
-        let cur_atk = self.patch.sources[s].get(src_idx::DCA_ATK_TIME) as i32;
         if let Some(v) = cx.dial(pos2(xs[3], dial_y), dial_r, "ATTACK", Some("E4"), cur_atk, 0, 127, 0, false, None, "home-e4") {
-            self.set_source_param(s, src_idx::DCA_ATK_TIME, v as u8);
+            self.set_source_param_all(src_idx::DCA_ATK_TIME, v as u8);
         }
-        let cur_dec = self.patch.sources[s].get(src_idx::DCA_D1_TIME) as i32;
         if let Some(v) = cx.dial(pos2(xs[4], dial_y), dial_r, "DECAY", Some("E5"), cur_dec, 0, 127, 40, false, None, "home-e5") {
-            self.set_source_param(s, src_idx::DCA_D1_TIME, v as u8);
+            self.set_source_param_all(src_idx::DCA_D1_TIME, v as u8);
         }
-        let cur_rel = self.patch.sources[s].get(src_idx::DCA_REL_TIME) as i32;
-        if let Some(v) = cx.dial(pos2(xs[5], dial_y), dial_r, "RELEASE", Some("E6"), cur_rel, 0, 127, 48, false, None, "home-e6") {
-            self.set_source_param(s, src_idx::DCA_REL_TIME, v as u8);
+        if let Some(v) = cx.dial(pos2(xs[5], dial_y), dial_r, "RELEASE", Some("E6"), dca_rel as i32, 0, 127, 48, false, None, "home-e6") {
+            self.set_source_param_all(src_idx::DCA_REL_TIME, v as u8);
         }
         let cur_rev = self.patch.fx.reverb_wet as i32;
         if let Some(v) = cx.dial(pos2(xs[6], dial_y), dial_r, "REVERB", Some("E7"), cur_rev, 0, 100, 28, false, None, "home-e7") {
@@ -193,7 +201,7 @@ impl Gui {
         // Active ROM badge subtly displayed above tab bar
         let rom_lbl = self.shared.rom_label.lock().map(|s| s.clone()).unwrap_or_default();
         cx.text(pos2(48.0, TAB_BAR_Y - 26.0), Align2::LEFT_CENTER, &format!("PCM ROM  ·  {rom_lbl}"), 11.0, MUTED, true, 1.8);
-        let active_src_lbl = format!("EDITING SOURCE {} OF {}", s + 1, n_src);
+        let active_src_lbl = format!("ENCODERS E1–E6  ·  ALL {n_src} SOURCES");
         cx.text(pos2(W - 48.0, TAB_BAR_Y - 26.0), Align2::RIGHT_CENTER, &active_src_lbl, 11.0, MUTED, true, 1.8);
     }
 

@@ -24,7 +24,7 @@ use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
 
 use crate::engine::{Engine, EngineStatus, MidiEvent, Shared, NATIVE_SAMPLE_RATE, TARGET_LEAD_FRAMES};
-use crate::params::K5000Params;
+use crate::params::{K5000Params, SavedProjectState};
 use crate::resampler::StereoResampler;
 
 const OFFLINE_WAIT_LIMIT: Duration = Duration::from_secs(2);
@@ -51,6 +51,7 @@ impl Default for K5000Plugin {
     fn default() -> Self {
         let params = Arc::new(K5000Params::new());
         let shared = Shared::new();
+        params.saved_project.attach_shared(shared.clone());
         Self {
             last_cutoff: params.macro_cutoff.value(),
             last_reso: params.macro_reso.value(),
@@ -231,10 +232,25 @@ impl Plugin for K5000Plugin {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let saved: SavedProjectState = self.params.saved_project.read_clone();
 
         if self.engine.is_none() {
-            self.engine = Some(Engine::spawn(self.shared.clone(), settings));
+            // Drain any RestoreProject queued by an earlier set_state() so ReloadFirmware runs first
+            while self.shared.control.pop().is_some() {}
+            self.engine = Some(Engine::spawn_with_state(
+                self.shared.clone(),
+                settings,
+                saved.bank_a_idx,
+                saved.patch,
+            ));
         } else if let Some(ref eng) = self.engine {
+            if let Some(p) = saved.patch {
+                self.shared
+                    .push_control(crate::engine::Control::RestoreProject {
+                        bank_a_idx: saved.bank_a_idx,
+                        patch: Box::new(p),
+                    });
+            }
             eng.wake();
         }
         self.wait_for_boot_if_offline();

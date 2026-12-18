@@ -246,8 +246,9 @@ pub(crate) struct Gui {
     pub(crate) last_program_rev: u64,
 
     // Active sub-selections
-    pub(crate) src: usize,         // 0..5
-    pub(crate) harm_loud: bool,    // false = Soft HC, true = Loud HC
+    pub(crate) src: usize,             // 0..5
+    pub(crate) edit_all_sources: bool, // true = ALL sources on FILTER & AMP (default!)
+    pub(crate) harm_loud: bool,        // false = Soft HC, true = Loud HC
     pub(crate) sel_harm: usize,    // 0..63 for per-harmonic envelope
     pub(crate) fx_slot: usize,     // 0..3 for EFX 1..4
     pub(crate) prog_page: usize,   // 0..2 for 64 Bank A patches
@@ -308,6 +309,7 @@ impl Gui {
             last_patch_rev: rev,
             last_program_rev: prog_rev,
             src: 0,
+            edit_all_sources: true,
             harm_loud: true,
             sel_harm: 0,
             fx_slot: 0,
@@ -372,6 +374,57 @@ impl Gui {
             self.patch.sources[src].raw[idx] = v;
             self.shared
                 .push_control(Control::SendSysex(sysex_source(src as u8, idx as u8, v).to_vec()));
+            self.persist_patch();
+        }
+    }
+
+    /// Update a source parameter across ALL active sources (`0..num_sources`), and emit the
+    /// matching real-time Kawai K5000 performance MIDI CC (`CC 74/71/73/75/72`) so currently held
+    /// voices sweep immediately in addition to updating the FR30 Edit Buffer!
+    pub(crate) fn set_source_param_all(&mut self, idx: usize, val: u8) {
+        let v = val & 0x7F;
+        let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
+        let mut syx = Vec::with_capacity(n_src * 14);
+        for s in 0..n_src {
+            if idx < 86 && self.patch.sources[s].raw[idx] != v {
+                self.patch.sources[s].raw[idx] = v;
+                syx.extend_from_slice(&sysex_source(s as u8, idx as u8, v));
+            }
+        }
+        if !syx.is_empty() {
+            self.shared.push_control(Control::SendSysex(syx));
+            // Real-time K5000 MIDI CCs sweep already-held voices immediately:
+            let live_cc = match idx {
+                src_idx::DCF_CUTOFF => Some((74u8, v)),
+                src_idx::DCF_RESONANCE => Some((71u8, ((v as u16 * 127) / 7).min(127) as u8)),
+                src_idx::DCA_ATK_TIME => Some((73u8, v)),
+                src_idx::DCA_D1_TIME => Some((75u8, v)),
+                src_idx::DCA_REL_TIME => Some((72u8, v)),
+                _ => None,
+            };
+            if let Some((cc, cc_val)) = live_cc {
+                self.shared.push_control(Control::SendMidi([0xB0, cc, cc_val]));
+            }
+            self.persist_patch();
+        }
+    }
+
+    /// Update an Additive Kit common parameter (e.g. Formant Bias) across ALL active Additive sources.
+    pub(crate) fn set_add_common_all(&mut self, idx: usize, val: u8) {
+        let v = val & 0x7F;
+        let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
+        let mut syx = Vec::with_capacity(n_src * 14);
+        for s in 0..n_src {
+            if self.patch.sources[s].is_additive()
+                && idx < 36
+                && self.patch.add_kits[s].params[idx] != v
+            {
+                self.patch.add_kits[s].params[idx] = v;
+                syx.extend_from_slice(&sysex_add_common(s as u8, idx as u8, v));
+            }
+        }
+        if !syx.is_empty() {
+            self.shared.push_control(Control::SendSysex(syx));
             self.persist_patch();
         }
     }
@@ -554,9 +607,13 @@ impl Gui {
         }
     }
 
-    pub(crate) fn persist_patch(&self) {
-        if let Ok(mut g) = self.params.saved_patch.write() {
-            *g = self.patch.clone();
+    pub fn persist_patch(&self) {
+        let bank_a_idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as u8;
+        self.params
+            .saved_project
+            .write_patch(bank_a_idx, self.patch.clone());
+        if let Ok(mut ap) = self.shared.active_patch.write() {
+            *ap = self.patch.clone();
         }
     }
 
@@ -710,6 +767,9 @@ impl Gui {
                     self.reference = p.clone();
                     self.undo_stack.clear();
                     self.prog_sel = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                    self.params
+                        .saved_project
+                        .write_patch(self.prog_sel as u8, p.clone());
                 }
                 // Ensure active source index points to an existing source
                 let n = self.patch.common.num_sources() as usize;
@@ -813,6 +873,16 @@ impl Gui {
         if page_changed {
             self.bg3d.set_view(self.page.bg_view());
             self.wave_picker_open = false;
+            // When navigating to HARMONICS or FORMANT, automatically focus an active Additive
+            // source if the currently selected source is PCM so edits are immediately audible!
+            if matches!(self.page, Page::Harmonics | Page::Formant) {
+                let n = (self.patch.common.num_sources() as usize).clamp(1, 6);
+                if self.src >= n || !self.patch.sources[self.src].is_additive() {
+                    if let Some(add_s) = (0..n).find(|&i| self.patch.sources[i].is_additive()) {
+                        self.src = add_s;
+                    }
+                }
+            }
         }
         let active = self.detect_active_interaction(ctx, page_changed);
         if self.bg3d.is_visible() {

@@ -60,7 +60,12 @@ pub enum Control {
     ReloadFirmware(PluginSettings),
     RebuildRom(PluginSettings),
     LoadBankAPatch(u8),
+    RestoreProject {
+        bank_a_idx: u8,
+        patch: Box<SinglePatch>,
+    },
     SendSysex(Vec<u8>),
+    SendMidi([u8; 3]),
     ApplyFullPatch(Box<SinglePatch>),
     SetEnableFx(bool),
     AuditionNote { note: u8, velocity: u8 },
@@ -193,10 +198,25 @@ pub struct Engine {
 
 impl Engine {
     pub fn spawn(shared: Arc<Shared>, initial_settings: PluginSettings) -> Self {
+        Self::spawn_with_state(shared, initial_settings, 0, None)
+    }
+
+    pub fn spawn_with_state(
+        shared: Arc<Shared>,
+        initial_settings: PluginSettings,
+        saved_bank_a_idx: u8,
+        saved_patch: Option<SinglePatch>,
+    ) -> Self {
         let (audio_prod, audio_cons) = RingBuffer::<(f32, f32)>::new(AUDIO_RING_CAP);
         let (midi_prod, midi_cons) = RingBuffer::<MidiEvent>::new(MIDI_RING_CAP);
 
         shared.push_control(Control::ReloadFirmware(initial_settings));
+        if let Some(patch) = saved_patch {
+            shared.push_control(Control::RestoreProject {
+                bank_a_idx: saved_bank_a_idx,
+                patch: Box::new(patch),
+            });
+        }
 
         let s_clone = shared.clone();
         let handle = thread::Builder::new()
@@ -376,8 +396,18 @@ fn worker_main(
                 Control::LoadBankAPatch(idx) => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
                         let idx = idx.min(63);
-                        // Real MIDI All Notes Off + Bank Select A (CC0=100, CC32=0) + Program Change
-                        bus.push_midi(&[0xB0, 123, 0, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, idx]);
+                        // Real MIDI All Notes Off + reset performance CCs + Bank Select A + Program Change
+                        bus.push_midi(&[
+                            0xB0, 123, 0,
+                            0xB0, 74, 64,
+                            0xB0, 71, 64,
+                            0xB0, 73, 64,
+                            0xB0, 75, 64,
+                            0xB0, 72, 64,
+                            0xB0, 0, 100,
+                            0xB0, 32, 0,
+                            0xC0, idx,
+                        ]);
                         step_cpu_cycles(cpu, bus, 3_000_000);
                         bus.synth.reset_voices();
                         bus.sync_fx();
@@ -395,9 +425,54 @@ fn worker_main(
                         shared.patch_rev.fetch_add(1, Ordering::Release);
                     }
                 }
+                Control::RestoreProject { bank_a_idx, patch } => {
+                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                        let idx = bank_a_idx.min(63);
+                        // First load the base Bank A program so all K018/K015 kit pointers & source counts match
+                        bus.push_midi(&[
+                            0xB0, 123, 0,
+                            0xB0, 74, 64,
+                            0xB0, 71, 64,
+                            0xB0, 73, 64,
+                            0xB0, 75, 64,
+                            0xB0, 72, 64,
+                            0xB0, 0, 100,
+                            0xB0, 32, 0,
+                            0xC0, idx,
+                        ]);
+                        step_cpu_cycles(cpu, bus, 3_000_000);
+                        bus.synth.reset_voices();
+
+                        // Then apply only the SysEx delta between the base Bank A patch and the saved project patch!
+                        let base_patch = shared
+                            .bank_a
+                            .read()
+                            .ok()
+                            .and_then(|b| b.get(idx as usize).map(|e| e.patch.clone()));
+                        let stream = match base_patch {
+                            Some(mut base) => {
+                                base.sync_from_work_ram(&*bus.work_ram);
+                                patch.diff_sysex_stream(&base)
+                            }
+                            None => patch.to_param_sysex_stream(),
+                        };
+                        send_sysex_drained(cpu, bus, &stream);
+                        bus.sync_fx();
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            *ap = *patch;
+                        }
+                        shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                        shared.patch_rev.fetch_add(1, Ordering::Release);
+                    }
+                }
                 Control::SendSysex(bytes) => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
                         send_sysex_drained(cpu, bus, &bytes);
+                    }
+                }
+                Control::SendMidi(msg) => {
+                    if let Some((_, ref mut bus, _)) = machine {
+                        bus.push_midi(&msg);
                     }
                 }
                 Control::ApplyFullPatch(patch) => {
@@ -456,9 +531,12 @@ fn worker_main(
                 let cut = shared.daw_macro_cutoff.swap(-1, Ordering::AcqRel);
                 if cut >= 0 {
                     let v = (cut as u8).min(127);
+                    let mut syx = Vec::with_capacity(num_src as usize * 14);
                     for s in 0..num_src {
-                        bus.push_midi(&sysex_source(s, src_idx::DCF_CUTOFF as u8, v));
+                        syx.extend_from_slice(&sysex_source(s, src_idx::DCF_CUTOFF as u8, v));
                     }
+                    send_sysex_drained(cpu, bus, &syx);
+                    bus.push_midi(&[0xB0, 74, v]);
                     if let Ok(mut ap) = shared.active_patch.write() {
                         for s in 0..num_src as usize {
                             ap.sources[s].set(src_idx::DCF_CUTOFF, v);
@@ -469,9 +547,12 @@ fn worker_main(
                 let reso = shared.daw_macro_reso.swap(-1, Ordering::AcqRel);
                 if reso >= 0 {
                     let v = (reso as u8).min(7);
+                    let mut syx = Vec::with_capacity(num_src as usize * 14);
                     for s in 0..num_src {
-                        bus.push_midi(&sysex_source(s, src_idx::DCF_RESONANCE as u8, v));
+                        syx.extend_from_slice(&sysex_source(s, src_idx::DCF_RESONANCE as u8, v));
                     }
+                    send_sysex_drained(cpu, bus, &syx);
+                    bus.push_midi(&[0xB0, 71, (v as u16 * 127 / 7) as u8]);
                     if let Ok(mut ap) = shared.active_patch.write() {
                         for s in 0..num_src as usize {
                             ap.sources[s].set(src_idx::DCF_RESONANCE, v);

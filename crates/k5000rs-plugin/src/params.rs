@@ -2,9 +2,12 @@
 
 use std::sync::{Arc, RwLock};
 
+use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
+use serde::{Deserialize, Serialize};
 
+use crate::engine::{Control, Shared};
 use crate::os_files::{load_settings, PluginSettings};
 use crate::patch::SinglePatch;
 
@@ -12,6 +15,77 @@ use crate::patch::SinglePatch;
 pub const DESIGN_SIZE: (u32, u32) = (1280, 960);
 /// Default logical window size when opened in a DAW (800 × 600, matching Bluebox so it fits comfortably in REAPER/Logic/Ableton without clipping; resizable via grip or SETUP).
 pub const EDITOR_SIZE: (u32, u32) = (800, 600);
+
+/// DAW project-persisted patch state: remembers both the Bank A program slot and every
+/// manual edit or randomization so saving & reopening a project restores the exact sound.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedProjectState {
+    pub bank_a_idx: u8,
+    pub patch: Option<SinglePatch>,
+}
+
+/// Custom `PersistentField` wrapper that immediately notifies the running FR30 emulator
+/// whenever the DAW restores project state (whether before or after `initialize()`).
+pub struct SavedProjectField {
+    inner: RwLock<SavedProjectState>,
+    shared: RwLock<Option<Arc<Shared>>>,
+}
+
+impl SavedProjectField {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(SavedProjectState::default()),
+            shared: RwLock::new(None),
+        }
+    }
+
+    pub fn attach_shared(&self, shared: Arc<Shared>) {
+        if let Ok(mut g) = self.shared.write() {
+            *g = Some(shared);
+        }
+    }
+
+    pub fn read_clone(&self) -> SavedProjectState {
+        self.inner.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn write_patch(&self, bank_a_idx: u8, patch: SinglePatch) {
+        if let Ok(mut g) = self.inner.write() {
+            g.bank_a_idx = bank_a_idx;
+            g.patch = Some(patch);
+        }
+    }
+}
+
+impl<'a> PersistentField<'a, SavedProjectState> for SavedProjectField {
+    fn set(&self, new_value: SavedProjectState) {
+        let to_restore = new_value.patch.clone().map(|p| (new_value.bank_a_idx, p));
+        if let Ok(mut g) = self.inner.write() {
+            *g = new_value;
+        }
+        if let Some((bank_a_idx, patch)) = to_restore {
+            if let Ok(sg) = self.shared.read() {
+                if let Some(ref shared) = *sg {
+                    shared.push_control(Control::RestoreProject {
+                        bank_a_idx,
+                        patch: Box::new(patch),
+                    });
+                }
+            }
+        }
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&SavedProjectState) -> R,
+    {
+        let g = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&g)
+    }
+}
 
 #[derive(Params)]
 pub struct K5000Params {
@@ -21,8 +95,8 @@ pub struct K5000Params {
     #[persist = "settings"]
     pub settings: RwLock<PluginSettings>,
 
-    #[persist = "saved-patch"]
-    pub saved_patch: RwLock<SinglePatch>,
+    #[persist = "saved-project"]
+    pub saved_project: SavedProjectField,
 
     #[id = "master_gain"]
     pub master_gain: FloatParam,
@@ -59,7 +133,7 @@ impl K5000Params {
         Self {
             editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
             settings: RwLock::new(settings),
-            saved_patch: RwLock::new(SinglePatch::default()),
+            saved_project: SavedProjectField::new(),
             master_gain: FloatParam::new(
                 "Master Gain",
                 util::db_to_gain(0.0),

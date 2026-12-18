@@ -202,10 +202,12 @@ pub struct AdditiveVoice {
     pub dcf_cutoff_hz: f32,
     pub dcf_target_hz: f32,
     pub dcf_q: f32,
+    pub dcf_highpass: bool,
     // Precomputed SVF coefficients (updated every 16 samples to cut tan() cost 16x!)
     svf_a1: f32,
     svf_a2: f32,
     svf_a3: f32,
+    svf_k: f32,
     pub svf_ic1: f32,
     pub svf_ic2: f32,
     pub pan_l: f32,
@@ -276,9 +278,11 @@ impl Default for AdditiveVoice {
             dcf_cutoff_hz: 12000.0,
             dcf_target_hz: 12000.0,
             dcf_q: 0.707,
+            dcf_highpass: false,
             svf_a1: 0.0,
             svf_a2: 0.0,
             svf_a3: 0.0,
+            svf_k: 1.414,
             svf_ic1: 0.0,
             svf_ic2: 0.0,
             pan_l: 0.707,
@@ -327,7 +331,7 @@ impl AdditiveVoice {
     #[inline]
     fn update_svf_coeffs(&mut self, sr: f32) {
         let fc = self.dcf_cutoff_hz.clamp(35.0, sr * 0.42);
-        let q = self.dcf_q.clamp(0.707, 6.0);
+        let q = self.dcf_q.clamp(0.707, 7.5);
         let g = (PI * fc / sr).tan();
         let k = 1.0 / q;
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -336,6 +340,7 @@ impl AdditiveVoice {
         self.svf_a1 = a1;
         self.svf_a2 = a2;
         self.svf_a3 = a3;
+        self.svf_k = k;
     }
 
     #[inline]
@@ -346,11 +351,15 @@ impl AdditiveVoice {
         self.freq_hz = 440.0 * 2.0f64.powf((pitch_fp - 74.23828125) / 12.0);
         self.phase_inc = (self.freq_hz / sr) * (IFFT_SIZE as f64);
 
-        // K015-FP DCF Cutoff (vbytes[3]: 0x00..0xFF) & Resonance (vbytes[2]: 0..31)
+        // K015-FP DCF Cutoff (vbytes[3]: 0x00..0xFF), Highpass mode (keyon[9] bit 7),
+        // & Resonance (keyon[9..10] bits 0..1 summed 0..6, or live vbytes[2] bits 0..4)
         let cut_norm = (self.k015_voice[3] as f32) / 255.0;
         self.dcf_target_hz = 50.0 * (18000.0f32 / 50.0).powf(cut_norm);
-        let res_norm = ((self.k015_voice[2] & 0x1F) as f32) / 31.0;
-        self.dcf_q = 0.707 + res_norm * res_norm * 5.8;
+        self.dcf_highpass = (self.k015_keyon[9] & 0x80) != 0;
+        let keyon_res = ((self.k015_keyon[9] & 0x03) + (self.k015_keyon[10] & 0x03)) as f32 / 6.0;
+        let voice_res = ((self.k015_voice[2] & 0x1F) as f32) / 31.0;
+        let res_norm = keyon_res.max(voice_res);
+        self.dcf_q = 0.707 + res_norm * res_norm * 6.5;
 
         // K015-FP DCA Level (vbytes[5]: 0x00..0x7F -> exponential dB gain)
         let dca = self.k015_voice[5] & 0x7F;
@@ -1015,6 +1024,8 @@ impl K5000Synth {
                 let a1 = voice.svf_a1;
                 let a2 = voice.svf_a2;
                 let a3 = voice.svf_a3;
+                let svf_k = voice.svf_k;
+                let is_hp = voice.dcf_highpass;
                 // Resonant passband gain compensation so high-Q DCF sweeps never overload the summing bus
                 let svf_in_gain = 1.0 / (1.0 + (voice.dcf_q - 0.707).max(0.0) * 0.45);
                 let mut ic1 = voice.svf_ic1;
@@ -1054,16 +1065,17 @@ impl K5000Synth {
 
                         let raw_sample = (s_prev + (s_curr - s_prev) * xfade) * svf_in_gain;
 
-                        // K015-FP 2-pole Resonant TPT SVF (DCF)
+                        // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
                         let v3 = raw_sample - ic2;
                         let v1 = a1 * ic1 + a2 * v3;
                         let v2 = ic2 + a2 * ic1 + a3 * v3;
                         ic1 = 2.0 * v1 - ic1;
                         ic2 = 2.0 * v2 - ic2;
+                        let filt = if is_hp { raw_sample - svf_k * v1 - v2 } else { v2 };
 
                         // K015-FP DCA & stereo pan
                         dca += (dca_tgt - dca) * 0.015;
-                        let s = v2 * dca;
+                        let s = filt * dca;
                         last_l = s * pan_l;
                         last_r = s * pan_r;
                         buf_l[i] += last_l;
@@ -1111,9 +1123,10 @@ impl K5000Synth {
                         let v2 = ic2 + a2 * ic1 + a3 * v3;
                         ic1 = 2.0 * v1 - ic1;
                         ic2 = 2.0 * v2 - ic2;
+                        let filt = if is_hp { raw_sample - svf_k * v1 - v2 } else { v2 };
 
                         dca += (dca_tgt - dca) * 0.015;
-                        let s = v2 * dca;
+                        let s = filt * dca;
                         last_l = s * pan_l;
                         last_r = s * pan_r;
                         buf_l[i] += last_l;

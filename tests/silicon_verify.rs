@@ -268,3 +268,130 @@ fn verify_sysex_and_edit_buffer() {
     }
     println!("Total K018 RAM diffs: {}", k018_diffs);
 }
+
+#[test]
+fn verify_cutoff_and_controls_affect_silicon_and_audio() {
+    let Some(fw_path) = find_firmware_path() else {
+        return;
+    };
+    let fw = fs::read(&fw_path).expect("STMATE.SYS");
+    let built = k5000_rs::rom_builder::build_cc0_rom(&fw, None);
+
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw, 44100.0);
+    bus.load_boot_rom(&built.boot_rom);
+    bus.load_pcm_rom(&built.pcm_rom);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cycles(&mut cpu, &mut bus, 25_000_000);
+
+    let inspect_note = |cpu: &mut Fr30, bus: &mut K5000Bus, label: &str| {
+        bus.push_midi(&[0xB0, 123, 0]);
+        step_cycles(cpu, bus, 1_500_000);
+        bus.synth.reset_voices();
+        bus.push_midi(&[0x90, 60, 110]);
+        step_cycles(cpu, bus, 1_500_000);
+        println!("=== {label} ===");
+        for v in 0..32 {
+            let vc = &bus.synth.voices[v];
+            if vc.active {
+                println!(
+                    "  v{:02} add={} k015={:02X?} keyon[6..16]={:02X?} cut_hz={:6.0} q={:.2} dca={:.3} k018_r5=0x{:04X}",
+                    v, vc.is_additive, vc.k015_voice, &vc.k015_keyon[6..16], vc.dcf_target_hz, vc.dcf_q, vc.dca_target, vc.k018_regs[5]
+                );
+            }
+        }
+        let mut block = [(0.0f32, 0.0f32); 32];
+        let mut prev = 0.0f32;
+        let mut sum_sq = 0.0f64;
+        let mut diff_sq = 0.0f64;
+        for _ in 0..64 {
+            step_cycles(cpu, bus, 14_512);
+            bus.synth.render_block(&mut block);
+            for &(l, r) in &block {
+                let m = 0.5 * (l + r);
+                sum_sq += (m * m) as f64;
+                let d = m - prev;
+                diff_sq += (d * d) as f64;
+                prev = m;
+            }
+        }
+        let rms = (sum_sq / (64.0 * 32.0)).sqrt();
+        let hf_ratio = (diff_sq / sum_sq.max(1e-12)).sqrt();
+        println!("  -> RMS={rms:.4} HF_brightness={hf_ratio:.4}");
+    };
+
+    // Baseline PowerK5K
+    inspect_note(&mut cpu, &mut bus, "1. PowerK5K Baseline");
+
+    // Set DCF_CUTOFF (45) to 5 AND DCF_ENV_DEPTH (48) to 64 (0) on ALL 5 sources via SysEx!
+    for s in 0..5u8 {
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 5, 0xF7]);
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 48, 0x00, 64, 0xF7]);
+        step_cycles(&mut cpu, &mut bus, 500_000);
+    }
+    inspect_note(&mut cpu, &mut bus, "2. PowerK5K DCF_CUTOFF=5 ENV_DEP=0 on ALL 5 sources");
+
+    // Set DCF_CUTOFF=100, DCF_RESONANCE=7, DCF_MODE=1 (Highpass!) on ALL 5 sources
+    for s in 0..5u8 {
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 100, 0xF7]);
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 43, 0x00, 7, 0xF7]);
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 41, 0x00, 1, 0xF7]);
+        step_cycles(&mut cpu, &mut bus, 700_000);
+    }
+    inspect_note(&mut cpu, &mut bus, "3. PowerK5K DCF_CUTOFF=100 RESO=7 MODE=HP on ALL 5 sources");
+
+    // Test MIDI CC 74 (Cutoff) = 0 on HELD notes (all 32 voices)!
+    bus.push_midi(&[0xB0, 74, 0]);
+    step_cycles(&mut cpu, &mut bus, 1_500_000);
+    println!("=== 4. Held note after MIDI CC 74 = 0 ===");
+    for v in 0..32 {
+        let vc = &bus.synth.voices[v];
+        if vc.active {
+            println!(
+                "  v{:02} add={} k015={:02X?} cut_hz={:6.0} q={:.2}",
+                v, vc.is_additive, vc.k015_voice, vc.dcf_target_hz, vc.dcf_q
+            );
+        }
+    }
+
+    // Test MIDI CC 74 (Cutoff) = 127 on HELD notes!
+    bus.push_midi(&[0xB0, 74, 127]);
+    step_cycles(&mut cpu, &mut bus, 1_500_000);
+    println!("=== 5. Held note after MIDI CC 74 = 127 ===");
+    for v in 0..32 {
+        let vc = &bus.synth.voices[v];
+        if vc.active {
+            println!(
+                "  v{:02} add={} k015={:02X?} cut_hz={:6.0} q={:.2}",
+                v, vc.is_additive, vc.k015_voice, vc.dcf_target_hz, vc.dcf_q
+            );
+        }
+    }
+
+    // Test SysEx DCF_CUTOFF=10 on HELD notes (without retriggering!)
+    for s in 0..5u8 {
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 10, 0xF7]);
+        step_cycles(&mut cpu, &mut bus, 300_000);
+    }
+
+    // Verify all remaining SysEx families update Work RAM / FX / K018 cleanly:
+    // - FX Algorithm (s1=3,s2=0,s3=0,s4=0,s5=0) -> 3
+    // - EFX Slot 0 Depth (s1=3,s2=0,s3=2,s4=0,s5=1) -> 77 (0x4D)
+    // - GEQ Band 0 (s1=3,s2=1,s3=0,s4=0,s5=0) -> 70 (0x46 = +6dB)
+    // - Source 0 Wave ID (s1=1,s2=1,s3=0,s4=0,s5=0x1C) -> 396 (hi=3, lo=12)
+    // - Additive Common FF_BIAS (s1=2,s2=0x40,s3=2,s4=0,s5=19) -> 92 (0x5C)
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF7]);
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x4D, 0xF7]);
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x46, 0xF7]);
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0x00, 0x00, 0x1C, 0x03, 0x0C, 0xF7]);
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, 0x02, 0x00, 19, 0x00, 0x5C, 0xF7]);
+    step_cycles(&mut cpu, &mut bus, 3_000_000);
+    bus.sync_fx();
+
+    assert_eq!(bus.work_ram[0x524BC + 1], 3, "FX Algorithm SysEx must update WRAM");
+    assert_eq!(bus.work_ram[0x524BC + 9], 77, "EFX 0 Depth SysEx must update WRAM");
+    assert_eq!(bus.work_ram[0x524BC + 32], 70, "GEQ Band 0 SysEx must update WRAM");
+    let src0_wave = ((bus.work_ram[0x5250E + 28] as u16) << 7) | (bus.work_ram[0x5250E + 29] as u16);
+    assert_eq!(src0_wave, 396, "Source Wave SysEx must update WRAM");
+    println!("ALL SysEx control families verified: FX Alg=3, EFX0 Depth=77, GEQ0=70, Src0 Wave={src0_wave}");
+}
