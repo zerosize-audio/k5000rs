@@ -37,15 +37,15 @@ impl Gui {
         );
 
         if cx.button(
-            Rect::from_min_size(pos2(x, card.min.y + 278.0), vec2(320.0, BUTTON_H)),
-            "CHOOSE STMATE.SYS / K5KW403.ZIP...",
+            Rect::from_min_size(pos2(x, card.min.y + 278.0), vec2(268.0, BUTTON_H)),
+            "CHOOSE OS FILE...",
             true,
             "onboard-pick",
         ) {
             self.trigger_firmware_dialog();
         }
         if cx.button(
-            Rect::from_min_size(pos2(x + 336.0, card.min.y + 278.0), vec2(174.0, BUTTON_H)),
+            Rect::from_min_size(pos2(x + 284.0, card.min.y + 278.0), vec2(212.0, BUTTON_H)),
             "OPEN ROM BUILDER",
             false,
             "onboard-rom",
@@ -53,7 +53,7 @@ impl Gui {
             self.page = Page::Rom;
         }
         if cx.button(
-            Rect::from_min_size(pos2(x + 524.0, card.min.y + 278.0), vec2(166.0, BUTTON_H)),
+            Rect::from_min_size(pos2(x + 512.0, card.min.y + 278.0), vec2(180.0, BUTTON_H)),
             "OPEN SETUP",
             false,
             "onboard-setup",
@@ -418,7 +418,7 @@ impl Gui {
             .unwrap_or_else(|| format!("AUTO-SEARCH: {} / roms/STMATE.SYS", shown_path(&data_dir())));
         cx.text(pos2(fw_box.min.x + 12.0, fw_box.center().y), Align2::LEFT_CENTER, &fw_path_disp, 12.5, INK, true, 0.8);
 
-        if cx.button(Rect::from_min_size(pos2(844.0, 184.0), vec2(264.0, BUTTON_H)), "CHOOSE STMATE.SYS / ZIP...", true, "set-pick-fw") {
+        if cx.button(Rect::from_min_size(pos2(844.0, 184.0), vec2(264.0, BUTTON_H)), "CHOOSE OS FILE...", true, "set-pick-fw") {
             self.trigger_firmware_dialog();
         }
         if cx.button(Rect::from_min_size(pos2(1120.0, 184.0), vec2(112.0, BUTTON_H)), "REBOOT", false, "set-reboot") {
