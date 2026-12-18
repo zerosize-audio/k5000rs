@@ -181,7 +181,7 @@ pub(crate) enum PickKind {
     ExportRomDir,
 }
 
-type PickFuture = Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>>;
+pub(crate) type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn open_dialog(
@@ -190,6 +190,11 @@ pub(crate) fn open_dialog(
     make: impl FnOnce() -> PickFuture + Send + 'static,
 ) {
     let slot = Arc::clone(slot);
+    // On macOS, `rfd::AsyncFileDialog::pick_file()` / `pick_folder()` / `save_file()` MUST be
+    // called eagerly on the main queue AFTER baseview's `on_frame` returns (dropping its
+    // RefCell borrow). Otherwise opening the NSOpenPanel inside `poll_pick` synchronously triggers
+    // `-[NSWindow resignKeyWindow]` -> `baseview::macos::view::handle_notification` -> RefCell
+    // re-entrancy panic (SIGABRT). Never wrap `pick_file()` in a lazy `async {}` block!
     dispatch2::DispatchQueue::main().exec_async(move || {
         let future = make();
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((kind, future));
@@ -575,7 +580,8 @@ impl Gui {
             Poll::Ready(picked) => {
                 *slot = None;
                 drop(slot);
-                let Some(path) = picked else { return };
+                let Some(handle) = picked else { return };
+                let path = handle.path().to_path_buf();
                 match kind {
                     PickKind::Firmware => match import_firmware_file(&path) {
                         Ok(dst) => {

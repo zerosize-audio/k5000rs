@@ -382,28 +382,24 @@ impl Gui {
         }
         if cx.button(Rect::from_min_size(pos2(rx + 184.0, 376.0), vec2(170.0, BUTTON_H)), "IMPORT .SYX", false, "prog-imp-syx") {
             open_dialog(&self.pick, PickKind::ImportSysex, || {
-                Box::pin(async {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Import Kawai K5000 Single Patch (.syx)")
                         .add_filter("K5000 SysEx", &["syx", "SYX"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .pick_file(),
+                )
             });
         }
         if cx.button(Rect::from_min_size(pos2(rx, 426.0), vec2(170.0, BUTTON_H)), "EXPORT .SYX", false, "prog-exp-syx") {
             let def_name = format!("{}.syx", self.patch.name().replace(' ', "_"));
             open_dialog(&self.pick, PickKind::ExportSysex, move || {
-                Box::pin(async move {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Export Kawai K5000 Single Patch (.syx)")
                         .set_file_name(&def_name)
                         .add_filter("K5000 SysEx", &["syx"])
-                        .save_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .save_file(),
+                )
             });
         }
 

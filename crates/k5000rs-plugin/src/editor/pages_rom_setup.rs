@@ -70,14 +70,12 @@ impl Gui {
 
     pub(crate) fn trigger_firmware_dialog(&self) {
         open_dialog(&self.pick, PickKind::Firmware, || {
-            Box::pin(async {
+            Box::pin(
                 rfd::AsyncFileDialog::new()
                     .set_title("Choose Kawai K5000W OS (STMATE.SYS or k5kw403.zip)")
                     .add_filter("K5000W OS Firmware", &["sys", "SYS", "zip", "ZIP"])
-                    .pick_file()
-                    .await
-                    .map(|h| h.path().to_path_buf())
-            })
+                    .pick_file(),
+            )
         });
     }
 
@@ -290,14 +288,12 @@ impl Gui {
         // Per-slot WAV assignment buttons
         if cx.button(Rect::from_min_size(pos2(rx, 360.0), vec2(202.0, BUTTON_H)), "LOAD .WAV FOR SLOT...", true, "rom-load-wav") {
             open_dialog(&self.pick, PickKind::CustomWavSlot(w), move || {
-                Box::pin(async {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Choose 16-bit PCM WAV sample for this K5000W slot")
                         .add_filter("WAV Audio", &["wav", "WAV"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .pick_file(),
+                )
             });
         }
         if cx.button(Rect::from_min_size(pos2(rx + 214.0, 360.0), vec2(202.0, BUTTON_H)), "RESET SLOT TO CC0", false, "rom-clr-slot") {
@@ -317,13 +313,11 @@ impl Gui {
 
         if cx.button(Rect::from_min_size(pos2(rx, 456.0), vec2(rw, BUTTON_H)), "IMPORT WAV FOLDER (<ID>_NAME.WAV)...", false, "rom-imp-dir") {
             open_dialog(&self.pick, PickKind::CustomWavFolder, || {
-                Box::pin(async {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Choose folder containing <000..463>_*.wav samples")
-                        .pick_folder()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .pick_folder(),
+                )
             });
         }
         if cx.button(Rect::from_min_size(pos2(rx, 502.0), vec2(202.0, BUTTON_H)), "BUILD & HOT-LOAD ROM", true, "rom-build-now") {
@@ -337,13 +331,11 @@ impl Gui {
         }
         if cx.button(Rect::from_min_size(pos2(rx + 214.0, 502.0), vec2(202.0, BUTTON_H)), "EXPORT .BIN ROMS...", false, "rom-export") {
             open_dialog(&self.pick, PickKind::ExportRomDir, || {
-                Box::pin(async {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Choose folder to export boot_rom.bin + pcm_rom.bin")
-                        .pick_folder()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .pick_folder(),
+                )
             });
         }
 
@@ -367,26 +359,22 @@ impl Gui {
 
         if cx.button(Rect::from_min_size(pos2(rx, 654.0), vec2(202.0, BUTTON_H)), "CHOOSE BOOT ROM...", false, "rom-ext-boot") {
             open_dialog(&self.pick, PickKind::ExternalBootRom, || {
-                Box::pin(async {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Choose K5000W Boot ROM (256 KiB .bin/.rom)")
                         .add_filter("ROM Binary", &["bin", "BIN", "rom", "ROM"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .pick_file(),
+                )
             });
         }
         if cx.button(Rect::from_min_size(pos2(rx + 214.0, 654.0), vec2(202.0, BUTTON_H)), "CHOOSE PCM ROM...", false, "rom-ext-pcm") {
             open_dialog(&self.pick, PickKind::ExternalPcmRom, || {
-                Box::pin(async {
+                Box::pin(
                     rfd::AsyncFileDialog::new()
                         .set_title("Choose K5000W PCM Mask ROM (.bin/.rom)")
                         .add_filter("ROM Binary", &["bin", "BIN", "rom", "ROM"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                })
+                        .pick_file(),
+                )
             });
         }
 
