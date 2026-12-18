@@ -665,4 +665,16 @@ fn verify_multiple_pcm_wave_changes_on_silicon() {
         seen_addrs.insert(pcm_addr);
     }
     assert_eq!(seen_addrs.len(), 6, "All 6 consecutive S/R/W PCM wave changes must switch to distinct PCM ROM addresses");
+
+    // Verify disabling sources via common[12] bitmask actually reduces triggered hardware voices!
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 12, 0x00, 0x01, 0xF7]);
+    step_cycles(&mut cpu, &mut bus, 1_500_000);
+    bus.push_midi(&[0xB0, 123, 0]);
+    step_cycles(&mut cpu, &mut bus, 800_000);
+    bus.synth.reset_voices();
+    bus.push_midi(&[0x90, 60, 100]);
+    step_cycles(&mut cpu, &mut bus, 1_500_000);
+    let active_1 = bus.synth.voices.iter().filter(|v| v.active).count();
+    println!("After common[12]=0x01: WRAM[12]=0x{:02X}, active_voices={active_1}", bus.work_ram[0x524E4 + 12]);
+    assert_eq!(active_1, 1, "common[12]=0x01 must enable only Source 1");
 }

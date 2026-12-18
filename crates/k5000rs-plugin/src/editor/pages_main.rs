@@ -687,49 +687,115 @@ impl Gui {
         }
 
         cx.hline(648.0);
-        // Bottom summary strip of all 6 sources
-        cx.caption(pos2(48.0, 672.0), "PATCH SOURCE MAP", MUTED);
+        // Bottom summary strip of all 6 sources (click any card to enable/disable!)
+        cx.caption(pos2(48.0, 672.0), "PATCH SOURCE MAP  ·  CLICK CARD TO ENABLE / DISABLE", MUTED);
         for i in 0..6 {
             let x = 48.0 + (i as f32) * 198.0;
             let rect = Rect::from_min_size(pos2(x, 706.0), vec2(184.0, 124.0));
             let exists = i < n_src;
+            let enabled = exists && self.patch.common.is_src_enabled(i);
             let active_s = i == s;
             let r = cx.ui.interact(rect, egui::Id::new(("src-card", i)), Sense::click());
             if active_s {
                 cx.painter().rect_filled(rect, CornerRadius::same(4), black_alpha(0.06));
+            } else if r.hovered() {
+                cx.painter().rect_filled(rect, CornerRadius::same(4), black_alpha(0.03));
             }
             cx.painter().rect_stroke(
                 rect,
                 CornerRadius::same(4),
-                st(if active_s { 1.6 } else { 1.0 }, if active_s { INK } else { line_ink(0.32) }),
+                st(
+                    if active_s { 1.6 } else { 1.0 },
+                    if active_s {
+                        INK
+                    } else if enabled {
+                        line_ink(0.45)
+                    } else {
+                        line_ink(0.24)
+                    },
+                ),
                 StrokeKind::Inside,
             );
-            cx.text(pos2(x + 12.0, rect.min.y + 18.0), Align2::LEFT_CENTER, &format!("SOURCE {}", i + 1), 11.5, if active_s { ACCENT } else { MUTED }, true, 1.8);
+            // Status dot in top-right corner of card
+            let dot_c = pos2(rect.max.x - 16.0, rect.min.y + 18.0);
+            if enabled {
+                cx.painter().circle_filled(dot_c, 4.0, ACCENT);
+            } else {
+                cx.painter().circle_stroke(dot_c, 4.0, st(1.0, MUTED));
+            }
+
+            cx.text(
+                pos2(x + 12.0, rect.min.y + 18.0),
+                Align2::LEFT_CENTER,
+                &format!("SOURCE {}", i + 1),
+                11.5,
+                if active_s { ACCENT } else if enabled { INK } else { MUTED },
+                true,
+                1.8,
+            );
+
             if exists {
                 let w = self.patch.sources[i].wave_id();
                 let wn = if w == 512 { "ADDITIVE K018" } else { wave_name(w as usize) };
-                cx.text(pos2(x + 12.0, rect.min.y + 46.0), Align2::LEFT_CENTER, &wn.chars().take(15).collect::<String>().to_uppercase(), 12.5, INK, true, 0.8);
+                cx.text(
+                    pos2(x + 12.0, rect.min.y + 46.0),
+                    Align2::LEFT_CENTER,
+                    &wn.chars().take(15).collect::<String>().to_uppercase(),
+                    12.5,
+                    if enabled { INK } else { MUTED },
+                    true,
+                    0.8,
+                );
                 let c_st = self.patch.sources[i].get(src_idx::DCO_COARSE) as i32 - 64;
-                cx.text(pos2(x + 12.0, rect.min.y + 72.0), Align2::LEFT_CENTER, &format!("LVL {} · {:+} ST", self.patch.sources[i].get(src_idx::VOLUME), c_st), 11.0, INK2, true, 0.8);
-                cx.text(pos2(x + 12.0, rect.min.y + 98.0), Align2::LEFT_CENTER, if self.patch.common.is_src_enabled(i) { "ACTIVE" } else { "MUTED" }, 10.5, if self.patch.common.is_src_enabled(i) { INK } else { MUTED }, true, 1.5);
-                if r.clicked() {
-                    self.src = i;
-                }
+                cx.text(
+                    pos2(x + 12.0, rect.min.y + 72.0),
+                    Align2::LEFT_CENTER,
+                    &format!("LVL {} · {:+} ST", self.patch.sources[i].get(src_idx::VOLUME), c_st),
+                    11.0,
+                    if enabled { INK2 } else { MUTED },
+                    true,
+                    0.8,
+                );
+                let footer = if enabled {
+                    if r.hovered() { "CLICK TO DISABLE" } else { "ACTIVE" }
+                } else if r.hovered() {
+                    "+ CLICK TO ENABLE"
+                } else {
+                    "INACTIVE"
+                };
+                let footer_col = if r.hovered() {
+                    ACCENT
+                } else if enabled {
+                    INK
+                } else {
+                    MUTED
+                };
+                cx.text(pos2(x + 12.0, rect.min.y + 98.0), Align2::LEFT_CENTER, footer, 10.5, footer_col, true, 1.4);
             } else {
                 cx.text(pos2(x + 12.0, rect.min.y + 52.0), Align2::LEFT_CENTER, "INACTIVE", 11.5, MUTED, true, 1.5);
                 cx.text(
                     pos2(x + 12.0, rect.min.y + 82.0),
                     Align2::LEFT_CENTER,
-                    if r.hovered() { "+ ACTIVATE SOURCE" } else { "CLICK TO ADD" },
+                    if r.hovered() { "+ CLICK TO ENABLE" } else { "CLICK TO ENABLE" },
                     10.5,
                     if r.hovered() { ACCENT } else { MUTED },
                     true,
                     1.2,
                 );
-                if r.clicked() {
-                    let next_count = (i + 1).clamp(1, 6) as u8;
-                    self.set_common(11, next_count);
-                    let mask = self.patch.common.src_enable_mask() | ((1u8 << next_count) - 1);
+            }
+
+            if r.clicked() {
+                if enabled {
+                    // Disable this source via common[12] enable bitmask (preserves its settings!)
+                    let mask = self.patch.common.src_enable_mask() & !(1u8 << i);
+                    self.set_common(12, mask);
+                } else {
+                    // Enable this source (expanding COUNT only as far as needed, without enabling skipped slots)
+                    if !exists {
+                        let next_count = (i + 1).clamp(1, 6) as u8;
+                        self.set_common(11, next_count);
+                    }
+                    let mask = self.patch.common.src_enable_mask() | (1u8 << i);
                     self.set_common(12, mask);
                     self.src = i;
                 }
