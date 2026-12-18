@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use nih_plug::prelude::{Editor, ParamSetter};
+use nih_plug::prelude::{BoolParam, Editor, IntParam, ParamSetter};
 use nih_plug_egui::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
     Sense, Shape, Stroke, StrokeKind, pos2, text::LayoutJob, vec2,
@@ -38,8 +38,8 @@ use nih_plug_egui::{create_egui_editor, EguiState};
 use crate::bg3d::{Bg3d, BgParams, BgView};
 use crate::engine::{Control, EngineStatus, Shared};
 use crate::os_files::{
-    import_firmware_file, save_settings, scan_wav_folder, wav_preview_peaks, PluginSettings,
-    RomMode,
+    import_custom_wav, import_firmware_file, save_settings, scan_wav_folder, wav_preview_peaks,
+    PluginSettings, RomMode,
 };
 use crate::params::K5000Params;
 use crate::patch::{
@@ -273,6 +273,7 @@ pub(crate) struct Gui {
     pub(crate) rom_selected_slot: usize,
     pub(crate) rom_scroll_page: usize,
     pub(crate) rom_preview_cache: Option<(PathBuf, Vec<(f32, f32)>)>,
+    pub(crate) rom_cc0_preview_cache: Option<(usize, Vec<(f32, f32)>)>,
     pub(crate) rom_msg: Option<String>,
 
     // Setup / Firmware state
@@ -327,6 +328,7 @@ impl Gui {
             rom_selected_slot: 396, // Texture Loop
             rom_scroll_page: 0,
             rom_preview_cache: None,
+            rom_cc0_preview_cache: None,
             rom_msg: None,
             fw_msg: None,
             pick: Arc::default(),
@@ -657,38 +659,57 @@ impl Gui {
                             self.fw_msg = Some(format!("ERROR: {}", err.to_uppercase()));
                         }
                     },
-                    PickKind::CustomWavSlot(w) => {
-                        let preview = wav_preview_peaks(&path, 160);
-                        if let Some(p) = preview {
-                            self.rom_preview_cache = Some((path.clone(), p));
+                    PickKind::CustomWavSlot(w) => match import_custom_wav(w, &path) {
+                        Ok((stored, info)) => {
+                            if let Some(p) = wav_preview_peaks(&stored, 160) {
+                                self.rom_preview_cache = Some((stored.clone(), p));
+                            }
+                            self.update_settings(|st| {
+                                st.custom_wav_slots.insert(w, stored.clone());
+                                st.rom_mode = RomMode::CustomBuilt;
+                            });
+                            self.rom_msg = Some(format!(
+                                "ASSIGNED {} -> WAVE #{:03} ({info}) · CLICK BUILD & LOAD",
+                                path.file_name().and_then(|n| n.to_str()).unwrap_or("WAV"),
+                                w + 1
+                            ));
                         }
-                        self.update_settings(|st| {
-                            st.custom_wav_slots.insert(w, path.clone());
-                            st.rom_mode = RomMode::CustomBuilt;
-                        });
-                        self.rom_msg = Some(format!(
-                            "ASSIGNED {} -> WAVE #{:03} (CLICK BUILD & LOAD)",
-                            path.file_name().and_then(|n| n.to_str()).unwrap_or("WAV"),
-                            w + 1
-                        ));
-                    }
+                        Err(err) => {
+                            self.rom_msg = Some(format!("WAV ERROR: {}", err.to_uppercase()));
+                        }
+                    },
                     PickKind::CustomWavFolder => {
                         let scanned = scan_wav_folder(&path);
-                        let count = scanned.len();
-                        if count == 0 {
-                            self.rom_msg = Some(
-                                "NO <ID>.WAV OR <ID>_NAME.WAV FILES FOUND IN FOLDER".into(),
-                            );
+                        let mut imported = 0usize;
+                        let mut skipped = 0usize;
+                        let mut pairs = Vec::new();
+                        for (k, v) in scanned {
+                            match import_custom_wav(k, &v) {
+                                Ok((stored, _)) => {
+                                    pairs.push((k, stored));
+                                    imported += 1;
+                                }
+                                Err(_) => skipped += 1,
+                            }
+                        }
+                        if imported == 0 {
+                            self.rom_msg = Some(if skipped > 0 {
+                                format!("SKIPPED {skipped} UNSUPPORTED WAV FILES IN FOLDER")
+                            } else {
+                                "NO <ID>.WAV OR <ID>_NAME.WAV FILES FOUND IN FOLDER".into()
+                            });
                         } else {
                             let s = self.update_settings(|st| {
-                                for (k, v) in scanned {
+                                for (k, v) in pairs {
                                     st.custom_wav_slots.insert(k, v);
                                 }
                                 st.rom_mode = RomMode::CustomBuilt;
                             });
-                            self.rom_msg = Some(format!(
-                                "IMPORTED {count} WAV SLOTS — REBUILDING ROM..."
-                            ));
+                            self.rom_msg = Some(if skipped > 0 {
+                                format!("IMPORTED {imported} WAVS ({skipped} SKIPPED) — REBUILDING ROM...")
+                            } else {
+                                format!("IMPORTED {imported} WAV SLOTS — REBUILDING ROM...")
+                            });
                             self.shared.push_control(Control::RebuildRom(s));
                         }
                     }
@@ -916,7 +937,7 @@ impl Gui {
         cx.text(
             pos2(r.max.x + 10.0, y),
             Align2::LEFT_CENTER,
-            &format!("{voices:02}/32"),
+            &format!("{voices:02}/64"),
             16.0,
             INK,
             true,
@@ -955,10 +976,11 @@ impl Gui {
             }
         }
 
-        let fx_on = self.settings_clone().enable_fx;
+        let fx_on = self.params.fx_enable.value();
         if cx.capsule(Rect::from_min_size(pos2(1044.0, top), vec2(112.0, BUTTON_H)), if fx_on { "FX RACK" } else { "DRY ASIC" }, fx_on, "hdr-fx") {
             let next = !fx_on;
             self.update_settings(|s| s.enable_fx = next);
+            cx.sync_bool_param(&self.params.fx_enable, next);
             self.shared.push_control(Control::SetEnableFx(next));
         }
 
@@ -1051,6 +1073,26 @@ pub(crate) struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    pub(crate) fn sync_int_param(&self, param: &IntParam, val: i32) {
+        if let Some(setter) = self.setter {
+            if param.value() != val {
+                setter.begin_set_parameter(param);
+                setter.set_parameter(param, val);
+                setter.end_set_parameter(param);
+            }
+        }
+    }
+
+    pub(crate) fn sync_bool_param(&self, param: &BoolParam, val: bool) {
+        if let Some(setter) = self.setter {
+            if param.value() != val {
+                setter.begin_set_parameter(param);
+                setter.set_parameter(param, val);
+                setter.end_set_parameter(param);
+            }
+        }
+    }
+
     pub(crate) fn painter(&self) -> &egui::Painter {
         self.ui.painter()
     }

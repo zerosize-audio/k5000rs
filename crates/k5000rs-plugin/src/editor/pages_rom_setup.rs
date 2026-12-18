@@ -259,6 +259,11 @@ impl Gui {
         cx.painter().line_segment([pos2(wf_r.min.x + 6.0, mid_y), pos2(wf_r.max.x - 6.0, mid_y)], st(1.0, line_ink(0.24)));
 
         if let Some(custom_p) = settings.custom_wav_slots.get(&w) {
+            if self.rom_preview_cache.as_ref().map(|c| &c.0) != Some(custom_p) {
+                if let Some(peaks) = wav_preview_peaks(custom_p, 160) {
+                    self.rom_preview_cache = Some((custom_p.clone(), peaks));
+                }
+            }
             if let Some((ref cp, ref peaks)) = self.rom_preview_cache {
                 if cp == custom_p && !peaks.is_empty() {
                     let bw = (wf_r.width() - 16.0) / peaks.len() as f32;
@@ -272,33 +277,65 @@ impl Gui {
             }
             cx.text(pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0), Align2::LEFT_CENTER, &shown_path(custom_p), 10.0, ACCENT, true, 0.6);
         } else {
-            // Draw procedural CC0 harmonic preview curve
-            let n = 140usize;
-            let mut pts = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / (n - 1) as f32;
-                let ang = t * std::f32::consts::TAU * 3.0;
-                let s_val = 0.62 * ang.sin() + 0.25 * (ang * 2.0 + w as f32 * 0.3).sin() + 0.12 * (ang * 3.0).sin();
-                pts.push(pos2(wf_r.min.x + 8.0 + t * (wf_r.width() - 16.0), mid_y - s_val * (wf_r.height() * 0.36)));
+            // Draw real CC0 1.0 procedural waveform preview for this slot
+            if self.rom_cc0_preview_cache.as_ref().map(|c| c.0) != Some(w) {
+                let peaks = k5000_rs::rom_builder::cc0_wave_preview_peaks(w, 160);
+                self.rom_cc0_preview_cache = Some((w, peaks));
             }
-            cx.painter().add(egui::Shape::line(pts, st(1.8, INK)));
+            if let Some((_, ref peaks)) = self.rom_cc0_preview_cache {
+                if !peaks.is_empty() {
+                    let bw = (wf_r.width() - 16.0) / peaks.len() as f32;
+                    for (i, &(lo, hi)) in peaks.iter().enumerate() {
+                        let x = wf_r.min.x + 8.0 + (i as f32 + 0.5) * bw;
+                        let y0 = mid_y - hi * (wf_r.height() * 0.40);
+                        let y1 = mid_y - lo * (wf_r.height() * 0.40);
+                        cx.painter().line_segment([pos2(x, y0), pos2(x, y1)], st(bw.max(1.2), INK));
+                    }
+                }
+            }
             cx.text(pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0), Align2::LEFT_CENTER, "CC0 1.0 PROCEDURAL WAVEFORM (BUILT BY US)", 10.0, MUTED, true, 1.0);
         }
 
-        // Per-slot WAV assignment buttons
-        if cx.button(Rect::from_min_size(pos2(rx, 360.0), vec2(202.0, BUTTON_H)), "LOAD .WAV FOR SLOT...", true, "rom-load-wav") {
+        // Per-slot WAV assignment, loop mode toggle & reset buttons
+        let has_custom = settings.custom_wav_slots.contains_key(&w);
+        if cx.button(Rect::from_min_size(pos2(rx, 360.0), vec2(158.0, BUTTON_H)), "LOAD .WAV...", true, "rom-load-wav") {
             open_dialog(&self.pick, PickKind::CustomWavSlot(w), move || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
-                        .set_title("Choose 16-bit PCM WAV sample for this K5000W slot")
+                        .set_title("Choose WAV sample (8/16/24/32-bit PCM or Float, auto-resampled to 44.1 kHz)")
                         .add_filter("WAV Audio", &["wav", "WAV"])
                         .pick_file(),
                 )
             });
         }
-        if cx.button(Rect::from_min_size(pos2(rx + 214.0, 360.0), vec2(202.0, BUTTON_H)), "RESET SLOT TO CC0", false, "rom-clr-slot") {
+        let is_looped = settings
+            .custom_wav_loops
+            .get(&w)
+            .copied()
+            .unwrap_or_else(|| k5000_rs::rom_builder::default_wave_looped(w));
+        if cx.capsule(
+            Rect::from_min_size(pos2(rx + 168.0, 360.0), vec2(118.0, BUTTON_H)),
+            if is_looped { "LOOPED" } else { "ONE-SHOT" },
+            is_looped,
+            "rom-loop-tog",
+        ) {
+            let next_lp = !is_looped;
+            let s = self.update_settings(|st| {
+                st.custom_wav_loops.insert(w, next_lp);
+            });
+            self.rom_msg = Some(format!(
+                "SLOT #{:03} SET TO {}",
+                w + 1,
+                if next_lp { "LOOPED" } else { "ONE-SHOT" }
+            ));
+            if has_custom {
+                self.shared.push_control(Control::RebuildRom(s));
+            }
+        }
+        if cx.button(Rect::from_min_size(pos2(rx + 296.0, 360.0), vec2(120.0, BUTTON_H)), "RESET CC0", has_custom, "rom-clr-slot") {
             let s = self.update_settings(|st| {
                 st.custom_wav_slots.remove(&w);
+                st.custom_wav_loops.remove(&w);
                 if st.custom_wav_slots.is_empty() && st.rom_mode == RomMode::CustomBuilt {
                     st.rom_mode = RomMode::Cc0Default;
                 }
@@ -387,8 +424,11 @@ impl Gui {
             false,
             0.2,
         );
+        let eng_warn = self.shared.last_error.lock().ok().and_then(|g| g.clone());
         if let Some(ref msg) = self.rom_msg {
-            cx.text(pos2(rx, 808.0), Align2::LEFT_TOP, msg, 11.5, ACCENT, true, 1.2);
+            cx.text(pos2(rx, 804.0), Align2::LEFT_TOP, msg, 11.0, ACCENT, true, 1.0);
+        } else if let Some(ref warn) = eng_warn {
+            cx.text(pos2(rx, 804.0), Align2::LEFT_TOP, &warn.to_uppercase(), 11.0, ACCENT, true, 1.0);
         }
     }
 
@@ -455,9 +495,11 @@ impl Gui {
         }
 
         cx.text(pos2(48.0, 416.0), Align2::LEFT_CENTER, "EFFECTS RACK (FX + EQ)", 12.0, INK2, true, 1.8);
-        if let Some(m) = cx.selector(pos2(opt_x, 416.0), &["BYPASS (DRY SILICON)", "ENABLED"], if settings.enable_fx { 1 } else { 0 }, 12.0, "set-fx-m") {
+        let fx_on = self.params.fx_enable.value();
+        if let Some(m) = cx.selector(pos2(opt_x, 416.0), &["BYPASS (DRY SILICON)", "ENABLED"], if fx_on { 1 } else { 0 }, 12.0, "set-fx-m") {
             let en = m == 1;
             self.update_settings(|st| st.enable_fx = en);
+            cx.sync_bool_param(&self.params.fx_enable, en);
             self.shared.push_control(Control::SetEnableFx(en));
         }
 
@@ -509,7 +551,7 @@ impl Gui {
         let rows = [
             ("STATUS", status.to_string()),
             ("SPEED", format!("{rt:.2}× REAL TIME  (FR30 @ 20 MHZ)")),
-            ("ACTIVE VOICES", format!("{voices} / 32  ({add_v} K018 ADDITIVE · {pcm_v} K015 PCM)")),
+            ("ACTIVE VOICES", format!("{voices} / 64  ({add_v} K018 ADDITIVE · {pcm_v} K015 PCM)")),
             ("ACTIVE PCM ROM", rom_lbl),
             ("MN19412A I2C", format!("{i2c_tx} CAPTURED TRANSACTIONS (3× DSPs)")),
             ("RING UNDERRUNS", format!("{underruns}  (LATENCY: 11.6 MS @ 44.1 KHZ)")),

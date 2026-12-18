@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 const CPU_HZ: f64 = 20_000_000.0;
 const SAMPLE_RATE: u32 = 44100;
-const PERIPH_BATCH_CYCLES: u32 = 256;
+const PERIPH_BATCH_CYCLES: u32 = 4096;
 
 struct MidiEvent {
     time_sec: f64,
@@ -67,8 +67,9 @@ fn write_wav_stereo_16(path: &Path, sample_rate: u32, samples: &[(f32, f32)]) ->
 fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
     let target = cpu.cycles + run_cyc;
     while cpu.cycles < target {
-        let rem = (target - cpu.cycles).min(PERIPH_BATCH_CYCLES as u64) as u32;
-        let elapsed = cpu.run_batch(bus, rem);
+        let cap = (target - cpu.cycles).min(PERIPH_BATCH_CYCLES as u64) as u32;
+        let batch = bus.max_safe_batch_cycles(cap);
+        let elapsed = cpu.run_batch(bus, batch);
         bus.tick_peripherals(cpu, elapsed);
     }
     if bus.fx_dirty {

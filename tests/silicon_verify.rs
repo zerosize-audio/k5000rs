@@ -395,3 +395,232 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
     assert_eq!(src0_wave, 396, "Source Wave SysEx must update WRAM");
     println!("ALL SysEx control families verified: FX Alg=3, EFX0 Depth=77, GEQ0=70, Src0 Wave={src0_wave}");
 }
+
+#[test]
+fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
+    use k5000_rs::synth::{AmRole, FfModMode, HarmLoop};
+
+    let Some(fw_path) = find_firmware_path() else {
+        return;
+    };
+    let fw = fs::read(&fw_path).expect("STMATE.SYS");
+    let built = k5000_rs::rom_builder::build_cc0_rom(&fw, None);
+
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw, 44100.0);
+    bus.load_boot_rom(&built.boot_rom);
+    bus.load_pcm_rom(&built.pcm_rom);
+    bus.synth.enable_fx = false; // dry silicon check for pure stereo pan & AM!
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cycles(&mut cpu, &mut bus, 25_000_000);
+
+    let trigger_and_measure = |cpu: &mut Fr30, bus: &mut K5000Bus| -> (f32, f32) {
+        bus.push_midi(&[0xB0, 123, 0]);
+        step_cycles(cpu, bus, 1_000_000);
+        bus.synth.reset_voices();
+        bus.push_midi(&[0x90, 60, 100]);
+        step_cycles(cpu, bus, 1_500_000);
+        let mut block = [(0.0f32, 0.0f32); 32];
+        let mut el = 0.0f64;
+        let mut er = 0.0f64;
+        for _ in 0..32 {
+            step_cycles(cpu, bus, 14_512);
+            bus.synth.render_block(&mut block);
+            for &(l, r) in &block {
+                el += (l * l) as f64;
+                er += (r * r) as f64;
+            }
+        }
+        (el.sqrt() as f32, er.sqrt() as f32)
+    };
+
+    // 1. Verify hard Left (PAN=1) and hard Right (PAN=127) via real K015-FP keyon[0x1A]
+    for s in 0..5u8 {
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 26, 0x00, 0, 0xF7]);
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 27, 0x00, 1, 0xF7]);
+        step_cycles(&mut cpu, &mut bus, 600_000);
+    }
+    let (l_left, r_left) = trigger_and_measure(&mut cpu, &mut bus);
+    assert!(l_left > 0.05 && r_left < l_left * 0.05, "PAN=1 must pan hard left: L={l_left} R={r_left}");
+
+    for s in 0..5u8 {
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 27, 0x00, 127, 0xF7]);
+        step_cycles(&mut cpu, &mut bus, 600_000);
+    }
+    let (l_right, r_right) = trigger_and_measure(&mut cpu, &mut bus);
+    assert!(r_right > 0.05 && l_right < r_right * 0.05, "PAN=127 must pan hard right: L={l_right} R={r_right}");
+
+    // 2. Verify AM Ring Modulation (`common[13] = 1` = 1+2) assigns paired Modulator/Carrier roles
+    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 13, 0x00, 1, 0xF7]);
+    step_cycles(&mut cpu, &mut bus, 800_000);
+    let _ = trigger_and_measure(&mut cpu, &mut bus);
+    let has_mod = bus.synth.voices.iter().any(|v| v.active && v.am_role == AmRole::Modulator);
+    let has_car = bus.synth.voices.iter().any(|v| v.active && v.am_role == AmRole::Carrier);
+    assert!(has_mod && has_car, "AM=1 must pair even Modulator and odd Carrier voices");
+
+    // 3. Verify K018-FP Formant Filter Modes (Env, LFO Tri, LFO Saw, LFO Rand/CPU) & Loop 1 / Loop 2
+    for &(sel, shp, expected) in &[
+        (0u8, 0u8, FfModMode::Env),
+        (1, 0, FfModMode::LfoTri),
+        (1, 1, FfModMode::LfoSaw),
+        (1, 2, FfModMode::CpuDriven),
+    ] {
+        for s in 2..=4u8 {
+            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 20, 0x00, sel, 0xF7]);
+            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 21, 0x00, 110, 0xF7]);
+            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 34, 0x00, shp, 0xF7]);
+            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 35, 0x00, 80, 0xF7]);
+            step_cycles(&mut cpu, &mut bus, 1_500_000);
+        }
+        let _ = trigger_and_measure(&mut cpu, &mut bus);
+        assert!(
+            bus.synth.voices.iter().any(|v| v.active && v.is_additive && v.ff_mod_mode == expected),
+            "Expected K018 FF mode {expected:?} for sel={sel}, shp={shp}"
+        );
+    }
+
+    // 4. Verify K018-FP Harmonic Env Loop 0 / Loop 1 / Loop 2 decoding
+    for &(lp, expected) in &[(0u8, HarmLoop::Off), (1, HarmLoop::Loop1), (2, HarmLoop::Loop2)] {
+        for s in 2..=4u8 {
+            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x44, s, 0x00, 8, 0x00, lp, 0xF7]);
+            step_cycles(&mut cpu, &mut bus, 600_000);
+        }
+        let _ = trigger_and_measure(&mut cpu, &mut bus);
+        assert!(
+            bus.synth.voices.iter().any(|v| v.active && v.is_additive && v.harm_loop[0] == expected),
+            "Expected K018 harmonic loop {expected:?} for loop_mode={lp}"
+        );
+    }
+}
+
+#[test]
+fn verify_wav_decoder_formats_resampling_and_smpl_loop() {
+    use k5000_rs::rom_builder::{cc0_wave_preview_peaks, decode_wav_to_mono_44k, default_wave_looped};
+
+    fn make_wav(fmt_tag: u16, channels: u16, sr: u32, bits: u16, data: &[u8], with_smpl: bool) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        // fmt chunk
+        let fmt_body_len: u32 = if fmt_tag == 0xFFFE { 40 } else { 16 };
+        chunks.extend_from_slice(b"fmt ");
+        chunks.extend_from_slice(&fmt_body_len.to_le_bytes());
+        chunks.extend_from_slice(&fmt_tag.to_le_bytes());
+        chunks.extend_from_slice(&channels.to_le_bytes());
+        chunks.extend_from_slice(&sr.to_le_bytes());
+        let byte_rate = sr * (channels as u32) * ((bits / 8) as u32);
+        let block_align = channels * (bits / 8);
+        chunks.extend_from_slice(&byte_rate.to_le_bytes());
+        chunks.extend_from_slice(&block_align.to_le_bytes());
+        chunks.extend_from_slice(&bits.to_le_bytes());
+        if fmt_tag == 0xFFFE {
+            chunks.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+            chunks.extend_from_slice(&bits.to_le_bytes()); // valid bits
+            chunks.extend_from_slice(&0u32.to_le_bytes()); // channel mask
+            // SubFormat GUID for PCM (0x0001)
+            chunks.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+        }
+        if with_smpl {
+            chunks.extend_from_slice(b"smpl");
+            chunks.extend_from_slice(&60u32.to_le_bytes());
+            let mut smpl = vec![0u8; 60];
+            smpl[28..32].copy_from_slice(&1u32.to_le_bytes()); // 1 loop
+            smpl[44..48].copy_from_slice(&10u32.to_le_bytes()); // start
+            smpl[48..52].copy_from_slice(&400u32.to_le_bytes()); // end
+            chunks.extend_from_slice(&smpl);
+        }
+        chunks.extend_from_slice(b"data");
+        chunks.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        chunks.extend_from_slice(data);
+
+        let mut wav = Vec::with_capacity(12 + chunks.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(&chunks);
+        wav
+    }
+
+    // 1. 48 kHz 24-bit stereo PCM WAV (4800 frames = 0.1s -> must resample to ~4410 frames at 44.1 kHz!)
+    let mut pcm24 = Vec::new();
+    for i in 0..4800usize {
+        let s = ((i as f32) * std::f32::consts::TAU * 440.0 / 48_000.0).sin();
+        let v = (s * 8_388_607.0) as i32;
+        let b = v.to_le_bytes();
+        pcm24.extend_from_slice(&b[0..3]); // L
+        pcm24.extend_from_slice(&b[0..3]); // R
+    }
+    let wav24 = make_wav(1, 2, 48_000, 24, &pcm24, true);
+    let dec24 = decode_wav_to_mono_44k(&wav24).expect("24-bit 48kHz WAV must decode");
+    assert_eq!(dec24.orig_sample_rate, 48_000);
+    assert_eq!(dec24.orig_bits, 24);
+    assert!(dec24.smpl_has_loop);
+    assert!((dec24.samples_f32.len() as i32 - 4410).abs() <= 2, "Expected ~4410 resampled frames, got {}", dec24.samples_f32.len());
+
+    // 2. 96 kHz 32-bit IEEE float mono WAV (9600 frames = 0.1s -> ~4410 frames at 44.1 kHz!)
+    let mut f32_data = Vec::new();
+    for i in 0..9600usize {
+        let s = ((i as f32) * std::f32::consts::TAU * 440.0 / 96_000.0).sin();
+        f32_data.extend_from_slice(&s.to_le_bytes());
+    }
+    let wav32 = make_wav(3, 1, 96_000, 32, &f32_data, false);
+    let dec32 = decode_wav_to_mono_44k(&wav32).expect("32-bit float 96kHz WAV must decode");
+    assert!(!dec32.smpl_has_loop);
+    assert!((dec32.samples_f32.len() as i32 - 4410).abs() <= 2);
+
+    // 3. WAVE_FORMAT_EXTENSIBLE (0xFFFE) 24-bit PCM WAV
+    let wav_ext = make_wav(0xFFFE, 2, 48_000, 24, &pcm24, false);
+    assert!(decode_wav_to_mono_44k(&wav_ext).is_ok(), "WAVE_FORMAT_EXTENSIBLE 24-bit PCM must decode");
+
+    // 4. Default loop categories & CC0 preview peaks
+    assert!(!default_wave_looped(424), "PercAttack slot 424 must default to one-shot");
+    assert!(default_wave_looped(396), "TextureStrings slot 396 must default to looped");
+    let peaks = cc0_wave_preview_peaks(396, 64);
+    assert_eq!(peaks.len(), 64);
+    assert!(peaks.iter().any(|&(lo, hi)| hi - lo > 0.2));
+}
+
+#[test]
+fn verify_reverb_hicut_and_reverse_reverb() {
+    use k5000_rs::fx::{K5000EffectsRack, ACTIVE_PATCH_RAM_OFFSET};
+
+    let mut wram = vec![0u8; 0x10_0000];
+    let base = ACTIVE_PATCH_RAM_OFFSET;
+    // Hall 1, wet=100, time=70, damp=10, predelay=5, hicut=0 vs hicut=100
+    wram[base + 2] = 0; // Hall 1
+    wram[base + 3] = 100; // wet
+    wram[base + 4] = 70; // time
+    wram[base + 5] = 10; // damp
+    wram[base + 6] = 5; // predelay
+    wram[base + 7] = 0; // hicut=0 (open)
+
+    let measure_hf = |wram: &[u8]| -> (f64, f64) {
+        let mut rack = K5000EffectsRack::new(44_100.0);
+        rack.sync_from_work_ram(wram);
+        let mut prev = 0.0f32;
+        let mut e = 0.0f64;
+        let mut diff = 0.0f64;
+        for i in 0..16384 {
+            // Feed broadband impulse (equal energy at all frequencies)
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let (l, r) = rack.process(x, x);
+            if i >= 1800 {
+                let m = 0.5 * (l + r);
+                e += (m * m) as f64;
+                diff += ((m - prev) * (m - prev)) as f64;
+                prev = m;
+            }
+        }
+        (e.sqrt(), (diff / e.max(1e-12)).sqrt())
+    };
+
+    let (e_open, hf_open) = measure_hf(&wram);
+    wram[base + 7] = 100; // hicut=100 (warm)
+    let (e_dark, hf_dark) = measure_hf(&wram);
+    assert!(e_open > 0.01 && e_dark > 0.005);
+    assert!(hf_dark < hf_open * 0.65, "reverb_hicut=100 must attenuate wet HF: open={hf_open:.3} dark={hf_dark:.3}");
+
+    // Reverse reverb (type 9)
+    wram[base + 2] = 9;
+    wram[base + 7] = 0;
+    let (e_rev, _) = measure_hf(&wram);
+    assert!(e_rev > 0.01, "Reverse reverb (type 9) must produce multi-tap output: e={e_rev}");
+}

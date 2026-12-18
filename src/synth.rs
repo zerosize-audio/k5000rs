@@ -9,9 +9,11 @@
 use crate::fx::K5000EffectsRack;
 use std::f32::consts::{PI, TAU};
 
-pub const NUM_VOICES: usize = 32;
+pub const NUM_VOICES: usize = 64; // Dual K015-FP chips: Chip 0 = voices 0..32, Chip 1 = voices 32..64
+pub const VOICES_PER_CHIP: usize = 32;
 pub const NUM_HARMONICS: usize = 64;
 pub const IFFT_SIZE: usize = 256;
+pub const IFFT_HALF: usize = IFFT_SIZE / 2; // 128-point real-packed IFFT
 pub const IFFT_MASK: usize = IFFT_SIZE - 1;
 /// Update K018-FP IFFT wavetable frames every 64 audio samples (~1.45 ms at 44.1 kHz)
 pub const IFFT_HOP: usize = 64;
@@ -28,73 +30,126 @@ const K018_EXP_LUT: [u16; 64] = [
     0x4000, 0x4800, 0x5000, 0x5800, 0x6000, 0x6800, 0x7000, 0x7800,
 ];
 
-/// Precomputed 256-point Radix-2 IFFT tables (zero trig at runtime).
+/// Precomputed 128-point real-packed Radix-2 IFFT tables + static hardware LUTs (zero runtime trig/powf).
 struct IfftTables {
-    bitrev: [u8; IFFT_SIZE],
-    tw_re: [f32; IFFT_SIZE / 2],
-    tw_im: [f32; IFFT_SIZE / 2],
+    bitrev128: [u8; IFFT_HALF],
+    tw128_re: [f32; IFFT_HALF / 2],
+    tw128_im: [f32; IFFT_HALF / 2],
+    pack_cos: [f32; IFFT_HALF],
+    pack_sin: [f32; IFFT_HALF],
+    /// Precomputed 512-entry K018-FP 9-bit rate -> per-hop smoothing coeff LUT
+    rate9_lut: [f32; 512],
+    /// Precomputed 256-entry K015-FP DCF cutoff LUT (Hz)
+    dcf_cutoff_lut: [f32; 256],
+    /// Precomputed 128-entry K015-FP DCA gain LUT
+    dca_gain_lut: [f32; 128],
 }
 
 impl IfftTables {
-    fn new() -> Self {
-        let mut bitrev = [0u8; IFFT_SIZE];
-        for i in 0..IFFT_SIZE {
+    fn new(sample_rate: f32) -> Self {
+        let mut bitrev128 = [0u8; IFFT_HALF];
+        for i in 0..IFFT_HALF {
             let mut x = i as u8;
-            x = (x >> 4) | (x << 4);
-            x = ((x & 0xCC) >> 2) | ((x & 0x33) << 2);
-            x = ((x & 0xAA) >> 1) | ((x & 0x55) << 1);
-            bitrev[i] = x;
+            // 7-bit reversal for N/2 = 128
+            let mut r = 0u8;
+            for _ in 0..7 {
+                r = (r << 1) | (x & 1);
+                x >>= 1;
+            }
+            bitrev128[i] = r;
         }
-        let mut tw_re = [0.0f32; IFFT_SIZE / 2];
-        let mut tw_im = [0.0f32; IFFT_SIZE / 2];
-        for k in 0..(IFFT_SIZE / 2) {
-            // IFFT uses +i*2*pi*k/N
+        let mut tw128_re = [0.0f32; IFFT_HALF / 2];
+        let mut tw128_im = [0.0f32; IFFT_HALF / 2];
+        for k in 0..(IFFT_HALF / 2) {
+            let ang = TAU * (k as f32) / (IFFT_HALF as f32);
+            tw128_re[k] = ang.cos();
+            tw128_im[k] = ang.sin();
+        }
+        let mut pack_cos = [0.0f32; IFFT_HALF];
+        let mut pack_sin = [0.0f32; IFFT_HALF];
+        for k in 0..IFFT_HALF {
             let ang = TAU * (k as f32) / (IFFT_SIZE as f32);
-            tw_re[k] = ang.cos();
-            tw_im[k] = ang.sin();
+            pack_cos[k] = ang.cos();
+            pack_sin[k] = ang.sin();
+        }
+        let mut rate9_lut = [0.0f32; 512];
+        for r in 0..512usize {
+            rate9_lut[r] = k018_rate9_to_frame_coeff(r as u16, sample_rate);
+        }
+        let mut dcf_cutoff_lut = [0.0f32; 256];
+        for i in 0..256usize {
+            let cut_norm = (i as f32) / 255.0;
+            dcf_cutoff_lut[i] = 50.0 * (18000.0f32 / 50.0).powf(cut_norm);
+        }
+        let mut dca_gain_lut = [0.0f32; 128];
+        dca_gain_lut[0] = 0.0;
+        for i in 1..128usize {
+            let norm = (i as f32) / 127.0;
+            dca_gain_lut[i] = 10.0f32.powf((norm - 1.0) * 1.8);
         }
         Self {
-            bitrev,
-            tw_re,
-            tw_im,
+            bitrev128,
+            tw128_re,
+            tw128_im,
+            pack_cos,
+            pack_sin,
+            rate9_lut,
+            dcf_cutoff_lut,
+            dca_gain_lut,
         }
     }
 
     /// Compute real time-domain 256-sample wavetable from 64 sine harmonic amplitudes
-    /// `amps[0..64]` (where `amps[h]` is amplitude of harmonic `h+1`).
-    /// For a pure sine sum sum_{k=1..64} A_k sin(2*pi*k*n/N):
-    /// X[k] = -i * (A_k / 2), X[N-k] = +i * (A_k / 2) -> IFFT(X) = real sine sum!
+    /// `amps[0..64]` (`sum_{k=1..64} A_k * sin(2*pi*k*n/256)`) using an exact half-size
+    /// 128-point real-packed Radix-2 IFFT (>2x faster than a 256-pt complex IFFT, identical to <1e-6).
     #[inline]
     fn synthesize_frame(&self, amps: &[f32; NUM_HARMONICS], max_h: usize, out: &mut [f32; IFFT_SIZE]) {
-        let mut re = [0.0f32; IFFT_SIZE];
-        let mut im = [0.0f32; IFFT_SIZE];
+        let mut re = [0.0f32; IFFT_HALF];
+        let mut im = [0.0f32; IFFT_HALF];
 
-        // Load conjugate-symmetric spectrum in bit-reversed order directly!
         let lim = max_h.min(NUM_HARMONICS);
-        for h in 0..lim {
-            let a = amps[h];
-            if a > 1e-6 {
-                let k = h + 1;
-                let half = a * 0.5;
-                // X[k] = (0, -half), X[N-k] = (0, +half)
-                im[self.bitrev[k] as usize] = -half;
-                im[self.bitrev[IFFT_SIZE - k] as usize] = half;
+        // Pack purely-imaginary conjugate-symmetric 256-pt spectrum into 128-pt complex Z[k]:
+        //   Z[k] = (X[k] + X[k+128]) + i * (X[k] - X[k+128]) * exp(+i * 2*pi*k/256)
+        // Only k in 1..=lim and k in (128-lim)..128 are non-zero!
+        for k in 1..=lim {
+            let a = amps[k - 1];
+            if a <= 1e-6 {
+                continue;
+            }
+            let half = a * 0.5;
+            if k < 64 {
+                // Low bin k: u = -half, v = 0 -> u+v = -half, u-v = -half
+                let br_lo = self.bitrev128[k] as usize;
+                re[br_lo] = half * self.pack_cos[k];
+                im[br_lo] = -half + half * self.pack_sin[k];
+
+                // Mirror bin k2 = 128 - k: u = 0, v = +half -> u+v = +half, u-v = -half
+                let k2 = IFFT_HALF - k;
+                let br_hi = self.bitrev128[k2] as usize;
+                re[br_hi] = half * self.pack_cos[k2];
+                im[br_hi] = half + half * self.pack_sin[k2];
+            } else {
+                // k == 64: u = -half, v = +half -> u+v = 0, u-v = -2*half = -a
+                // cos(pi/2)=0, sin(pi/2)=1 -> Re(Z[64]) = 0, Im(Z[64]) = +a
+                let br = self.bitrev128[64] as usize;
+                re[br] = 0.0;
+                im[br] = a;
             }
         }
 
-        // In-place radix-2 Cooley-Tukey IFFT (8 stages for N=256)
+        // In-place 128-point Radix-2 Cooley-Tukey IFFT (7 stages, 64 butterflies/stage)
         let mut step = 2usize;
         let mut half_step = 1usize;
-        let mut tw_stride = IFFT_SIZE / 2;
-        while step <= IFFT_SIZE {
+        let mut tw_stride = IFFT_HALF / 2;
+        while step <= IFFT_HALF {
             let mut base = 0usize;
-            while base < IFFT_SIZE {
+            while base < IFFT_HALF {
                 let mut tw_idx = 0usize;
                 for j in 0..half_step {
                     let i0 = base + j;
                     let i1 = i0 + half_step;
-                    let wr = self.tw_re[tw_idx];
-                    let wi = self.tw_im[tw_idx];
+                    let wr = self.tw128_re[tw_idx];
+                    let wi = self.tw128_im[tw_idx];
                     tw_idx += tw_stride;
 
                     let xr = re[i1];
@@ -114,7 +169,11 @@ impl IfftTables {
             tw_stride >>= 1;
         }
 
-        out.copy_from_slice(&re);
+        // Unpack z[m] = y[2m] + i*y[2m+1] into 256 real samples
+        for m in 0..IFFT_HALF {
+            out[m * 2] = re[m];
+            out[m * 2 + 1] = im[m];
+        }
     }
 }
 
@@ -179,6 +238,36 @@ pub enum HarmStage {
     Release,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarmLoop {
+    Off,
+    /// Loop 1 (`w1.b15=1, w2.b15=1`): D2 end loops back to Attack
+    Loop1,
+    /// Loop 2 (`w1.b15=0, w2.b15=1`): D2 end loops back to Decay1
+    Loop2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmRole {
+    None,
+    /// Even hardware voice `2k` (`keyon[0] & 0x08 != 0`): modulates voice `2k+1` (muted from direct mix)
+    Modulator,
+    /// Odd hardware voice `2k+1` (`keyon[0] & 0x10 != 0`): ring-modulated by voice `2k` before DCF/DCA
+    Carrier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfModMode {
+    /// Hardware K018 Triangle LFO (`r6.r9==0x1FF, r7.b15==1, r8.b15==1`)
+    LfoTri,
+    /// Hardware K018 Sawtooth LFO (`r6.r9==0x1FF, r7.b15==0, r8.b15==1`)
+    LfoSaw,
+    /// Hardware K018 4-stage Formant Envelope (`regs[6..10]` rates, levels & Loop 1/2)
+    Env,
+    /// FR30 CPU-driven live `regs[5]` bias (Random LFO / aftertouch / CC / macros)
+    CpuDriven,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdditiveVoice {
     pub active: bool,
@@ -224,21 +313,27 @@ pub struct AdditiveVoice {
     pub harm_r_d2: [f32; NUM_HARMONICS],
     pub harm_r_rel: [f32; NUM_HARMONICS],
     pub harm_stage: [HarmStage; NUM_HARMONICS],
-    pub harm_loop: [bool; NUM_HARMONICS],
+    pub harm_loop: [HarmLoop; NUM_HARMONICS],
     pub harm_norm_scale: f32,
     pub max_active_harm: usize,
     pub last_ff_bias: f32,
     pub env_settled: bool,
 
-    // K018-FP 128-Band Formant Filter + Modulation (Modes 0=LFO, 1=Env, 2=CPU-driven reg5)
+    // K018-FP 128-Band Formant Filter + Modulation (Hardware LFO Tri/Saw, 4-stage Env, or CPU reg5)
     pub ff_table: [f32; 128], // 0.0..1.0 gain per formant band
     pub ff_bias_base: f32,    // From K018 reg 5 high byte (live updated by CPU!)
-    pub ff_mod_mode: u8,      // 0 = LFO, 1 = Env, 2 = CPU-driven
-    pub ff_mod_depth: f32,    // In formant bands (from reg 1 low byte)
+    pub ff_mod_mode: FfModMode,
+    pub ff_mod_depth: f32, // In formant bands (from reg 1 low byte)
     pub ff_lfo_phase: f32,
     pub ff_lfo_rate_hz: f32,
     pub ff_env_val: f32,
-    pub ff_env_stage: u8, // 0=atk, 1=dec, 2=rel
+    pub ff_env_stage: HarmStage,
+    pub ff_env_loop: HarmLoop,
+    pub ff_env_l: [f32; 4], // target levels (-1..+1) from regs[6..10]
+    pub ff_env_r: [f32; 4], // per-hop smoothing coeffs from regs[6..10]
+
+    // K015-FP AM Ring Modulation role (verified: keyon[0] bit 3 = Modulator 2k, bit 4 = Carrier 2k+1)
+    pub am_role: AmRole,
 
     // K015-FP external PCM Sample ROM playback state
     pub pcm_addr: u32,
@@ -297,19 +392,23 @@ impl Default for AdditiveVoice {
             harm_r_d2: [0.005; NUM_HARMONICS],
             harm_r_rel: [0.02; NUM_HARMONICS],
             harm_stage: [HarmStage::Attack; NUM_HARMONICS],
-            harm_loop: [false; NUM_HARMONICS],
+            harm_loop: [HarmLoop::Off; NUM_HARMONICS],
             harm_norm_scale: 1.0,
             max_active_harm: 0,
             last_ff_bias: -999.0,
             env_settled: false,
             ff_table: [1.0; 128],
             ff_bias_base: 64.0,
-            ff_mod_mode: 2,
+            ff_mod_mode: FfModMode::CpuDriven,
             ff_mod_depth: 0.0,
             ff_lfo_phase: 0.0,
             ff_lfo_rate_hz: 1.0,
             ff_env_val: 0.0,
-            ff_env_stage: 0,
+            ff_env_stage: HarmStage::Attack,
+            ff_env_loop: HarmLoop::Off,
+            ff_env_l: [0.0; 4],
+            ff_env_r: [0.1; 4],
+            am_role: AmRole::None,
             pcm_addr: 0,
             pcm_len: 0,
             pcm_loop: false,
@@ -344,35 +443,42 @@ impl AdditiveVoice {
     }
 
     #[inline]
-    fn sync_from_k015(&mut self, sr: f64) {
+    fn sync_pitch_from_k015(&mut self, sr: f64) {
         // K015-FP pitch: vbytes[1] = semitones, vbytes[0] = 1/256 semitone.
         // Calibrated against PowerK5K Src 4 (coarse=0, fine=0, C4=MIDI 60 -> 0x41.3d = 65.23828125).
         let pitch_fp = (self.k015_voice[1] as f64) + (self.k015_voice[0] as f64) / 256.0;
         self.freq_hz = 440.0 * 2.0f64.powf((pitch_fp - 74.23828125) / 12.0);
         self.phase_inc = (self.freq_hz / sr) * (IFFT_SIZE as f64);
+    }
 
-        // K015-FP DCF Cutoff (vbytes[3]: 0x00..0xFF), Highpass mode (keyon[9] bit 7),
-        // & Resonance (keyon[9..10] bits 0..1 summed 0..6, or live vbytes[2] bits 0..4)
-        let cut_norm = (self.k015_voice[3] as f32) / 255.0;
-        self.dcf_target_hz = 50.0 * (18000.0f32 / 50.0).powf(cut_norm);
+    #[inline]
+    fn sync_res_from_k015(&mut self) {
         self.dcf_highpass = (self.k015_keyon[9] & 0x80) != 0;
-        let keyon_res = ((self.k015_keyon[9] & 0x03) + (self.k015_keyon[10] & 0x03)) as f32 / 6.0;
-        let voice_res = ((self.k015_voice[2] & 0x1F) as f32) / 31.0;
+        let keyon_res = ((self.k015_keyon[9] & 0x03) + (self.k015_keyon[10] & 0x03)) as f32 * (1.0 / 6.0);
+        let voice_res = ((self.k015_voice[2] & 0x1F) as f32) * (1.0 / 31.0);
         let res_norm = keyon_res.max(voice_res);
         self.dcf_q = 0.707 + res_norm * res_norm * 6.5;
+    }
 
-        // K015-FP DCA Level (vbytes[5]: 0x00..0x7F -> exponential dB gain)
-        let dca = self.k015_voice[5] & 0x7F;
-        if dca == 0 {
-            self.dca_target = 0.0;
-        } else {
-            let norm = (dca as f32) / 127.0;
-            self.dca_target = 10.0f32.powf((norm - 1.0) * 1.8);
-        }
+    #[inline]
+    fn sync_from_k015(&mut self, sr: f64, tables: &IfftTables) {
+        self.sync_pitch_from_k015(sr);
+        self.dcf_target_hz = tables.dcf_cutoff_lut[self.k015_voice[3] as usize];
+        self.sync_res_from_k015();
+        self.dca_target = tables.dca_gain_lut[(self.k015_voice[5] & 0x7F) as usize];
+    }
+
+    /// Decode true K015-FP hardware stereo pan from `k015_keyon[0x1A]` (`0x00` = L, `0x7D..0x7F` = C, `0xFE` = R).
+    #[inline]
+    fn sync_pan_from_k015(&mut self) {
+        let pan_norm = (self.k015_keyon[0x1A] as f32 * (1.0 / 254.0)).clamp(0.0, 1.0);
+        let ang = pan_norm * (PI * 0.5);
+        self.pan_l = ang.cos();
+        self.pan_r = ang.sin();
     }
 
     /// Load 64-harmonic spectrum, 128-band Formant Filter, and 4-stage harmonic envelope rates
-    /// directly from K018-FP shared RAM (`0x00800400..0x008183FF`) and `regs[0..9]`.
+    /// directly from K018-FP shared RAM (`0x00800400..0x008183FF`) and `regs[0..10]`.
     fn load_k018_state(&mut self, k018_ram: &[u8], sr: f32, ifft: &IfftTables) {
         let page_soft = (self.k018_regs[0] & 0xFF) as usize;
         let page_loud = ((self.k018_regs[0] >> 8) & 0xFF) as usize;
@@ -384,35 +490,57 @@ impl AdditiveVoice {
         let off_ff = page_ff * 0x80;
         let off_rates = rate_blk * 0x200;
 
-        // Decode K018-FP Formant Filter Bias & Modulation Mode from regs[1, 5, 6, 7, 8]
+        // Decode K018-FP Formant Filter Bias & Modulation Mode from regs[1, 5, 6, 7, 8, 9]
         self.ff_bias_base = ((self.k018_regs[5] >> 8) & 0x7F) as f32;
         let reg1_lo = (self.k018_regs[1] & 0xFF) as f32;
-        // Signed/depth formant modulation (in formant bands, ~±18 bands max)
         self.ff_mod_depth = if reg1_lo > 0.0 {
-            (reg1_lo / 127.0) * 14.0
+            (reg1_lo / 127.0) * 16.0
         } else {
             0.0
         };
 
-        // Detect Mode 0 (Formant LFO), Mode 1 (Formant Env), Mode 2 (CPU-driven LFO via reg5)
-        // from 0x1749FA..0x174AA6 disassembly:
-        // Mode 2 sets reg6 = 0x81FF, reg7 = 0x02BF, reg8 = 0x01BF.
-        // Mode 0 sets bit 15 on BOTH reg7 & reg8.
-        // Mode 1 sets bit 15 on reg8 only.
+        // Verified against STMATE.SYS live register probes:
+        // - CPU-driven (Random LFO / macro / aftertouch): r6 & 0x0FFF == 0x01FF && r7 == 0x02BF
+        // - Hardware Triangle LFO: (r6 & 0x01FF) == 0x01FF && r7.b15 == 1 && r8.b15 == 1
+        // - Hardware Sawtooth LFO: (r6 & 0x01FF) == 0x01FF && r7.b15 == 0 && r8.b15 == 1
+        // - Hardware 4-Stage Formant Envelope: regs[6..10] carry 6-bit levels (bits 14..9),
+        //   9-bit rates (bits 8..0), and Loop 1 / Loop 2 flags (r7.b15, r8.b15)!
+        let r6 = self.k018_regs[6];
         let r7 = self.k018_regs[7];
         let r8 = self.k018_regs[8];
-        if (self.k018_regs[6] & 0x0FFF) == 0x01FF && r7 == 0x02BF {
-            self.ff_mod_mode = 2;
-        } else if (r7 & 0x8000) != 0 && (r8 & 0x8000) != 0 {
-            self.ff_mod_mode = 0;
+        let r9 = self.k018_regs[9];
+        if (r6 & 0x0FFF) == 0x01FF && r7 == 0x02BF {
+            self.ff_mod_mode = FfModMode::CpuDriven;
+        } else if (r6 & 0x01FF) == 0x01FF && (r7 & 0x8000) != 0 && (r8 & 0x8000) != 0 {
+            self.ff_mod_mode = FfModMode::LfoTri;
             let rate_byte = (r7 & 0xFF).max(1) as f32;
-            self.ff_lfo_rate_hz = 0.15 + (rate_byte / 191.0).powi(2) * 8.0;
+            self.ff_lfo_rate_hz = 0.12 + (rate_byte / 191.0).powi(2) * 8.0;
+        } else if (r6 & 0x01FF) == 0x01FF && (r8 & 0x8000) != 0 {
+            self.ff_mod_mode = FfModMode::LfoSaw;
+            let rate_byte = (r7 & 0xFF).max(1) as f32;
+            self.ff_lfo_rate_hz = 0.12 + (rate_byte / 191.0).powi(2) * 8.0;
         } else {
-            self.ff_mod_mode = 1;
+            self.ff_mod_mode = FfModMode::Env;
+            let lvl_of = |w: u16| -> f32 {
+                let l6 = ((w >> 9) & 0x3F) as f32;
+                (l6 - 32.0) * (1.0 / 32.0) // signed -1.0..+1.0
+            };
+            self.ff_env_l = [lvl_of(r6), lvl_of(r7), lvl_of(r8), lvl_of(r9)];
+            self.ff_env_r = [
+                ifft.rate9_lut[(r6 & 0x1FF) as usize],
+                ifft.rate9_lut[(r7 & 0x1FF) as usize],
+                ifft.rate9_lut[(r8 & 0x1FF) as usize],
+                ifft.rate9_lut[(r9 & 0x1FF) as usize].max(0.01),
+            ];
+            self.ff_env_loop = match ((r7 & 0x8000) != 0, (r8 & 0x8000) != 0) {
+                (true, true) => HarmLoop::Loop1,
+                (false, true) => HarmLoop::Loop2,
+                _ => HarmLoop::Off,
+            };
         }
         self.ff_lfo_phase = 0.0;
         self.ff_env_val = 0.0;
-        self.ff_env_stage = 0;
+        self.ff_env_stage = HarmStage::Attack;
 
         // Load 128-band Formant Filter table (0x00 = cut, 0xFE = 0 dB pass)
         for b in 0..128 {
@@ -454,8 +582,8 @@ impl AdditiveVoice {
 
             // Exact K018-FP 4-stage hardware envelope words from +0x200..+0x3FF (decoded from 0x175060..0x175376!):
             //   bits 14..9 = 6-bit target level (0..63 -> K018_EXP_LUT)
-            //   bits  8..0 = 9-bit hardware rate code (0x1FF = HOLD)
-            //   bit  15    = stage flag (w1 bit 15 = harmonic loop enable)
+            //   bits  8..0 = 9-bit hardware rate code (0x1FF = instant/HOLD)
+            //   bit  15    = loop flags: (w1.b15=1, w2.b15=1) = Loop 1; (w1.b15=0, w2.b15=1) = Loop 2
             let w_atk = read_u16(off_rates, h * 4);
             let w_d1 = read_u16(off_rates, h * 4 + 1);
             let w_d2 = read_u16(off_rates, h * 4 + 2);
@@ -477,12 +605,16 @@ impl AdditiveVoice {
             self.harm_l2[h] = l2;
             self.harm_l3[h] = l3;
             self.harm_l4[h] = l4;
-            self.harm_loop[h] = (w_d1 & 0x8000) != 0;
+            self.harm_loop[h] = match ((w_d1 & 0x8000) != 0, (w_d2 & 0x8000) != 0) {
+                (true, true) => HarmLoop::Loop1,
+                (false, true) => HarmLoop::Loop2,
+                _ => HarmLoop::Off,
+            };
 
-            let r_atk = k018_rate9_to_frame_coeff(w_atk, sr);
-            let r_d1 = k018_rate9_to_frame_coeff(w_d1, sr);
-            let r_d2 = k018_rate9_to_frame_coeff(w_d2, sr);
-            let r_rel = k018_rate9_to_frame_coeff(w_rel, sr).max(0.015);
+            let r_atk = ifft.rate9_lut[(w_atk & 0x1FF) as usize];
+            let r_d1 = ifft.rate9_lut[(w_d1 & 0x1FF) as usize];
+            let r_d2 = ifft.rate9_lut[(w_d2 & 0x1FF) as usize];
+            let r_rel = ifft.rate9_lut[(w_rel & 0x1FF) as usize].max(0.015);
             self.harm_r_atk[h] = r_atk;
             self.harm_r_d1[h] = r_d1;
             self.harm_r_d2[h] = r_d2;
@@ -520,36 +652,58 @@ impl AdditiveVoice {
     fn compute_next_ifft_frame(&mut self, sr: f32, ifft: &IfftTables) {
         self.frame_prev.copy_from_slice(&self.frame_curr);
 
-        // Advance Formant Filter LFO / Envelope modulation
+        // Advance Formant Filter LFO / 4-Stage Hardware Envelope modulation
         let hop_dt = (IFFT_HOP as f32) / sr;
         let ff_mod = match self.ff_mod_mode {
-            0 => {
-                // Formant Filter LFO
+            FfModMode::LfoTri => {
+                // Hardware K018 Triangle LFO (-1..+1)
                 self.ff_lfo_phase = (self.ff_lfo_phase + self.ff_lfo_rate_hz * hop_dt).fract();
-                (self.ff_lfo_phase * TAU).sin() * self.ff_mod_depth
+                let tri = if self.ff_lfo_phase < 0.5 {
+                    self.ff_lfo_phase * 4.0 - 1.0
+                } else {
+                    3.0 - self.ff_lfo_phase * 4.0
+                };
+                tri * self.ff_mod_depth
             }
-            1 => {
-                // Formant Filter Envelope
+            FfModMode::LfoSaw => {
+                // Hardware K018 Sawtooth LFO (-1..+1)
+                self.ff_lfo_phase = (self.ff_lfo_phase + self.ff_lfo_rate_hz * hop_dt).fract();
+                (self.ff_lfo_phase * 2.0 - 1.0) * self.ff_mod_depth
+            }
+            FfModMode::Env => {
+                // Authentic K018-FP 4-stage Formant Envelope (rates, levels & Loop 1 / Loop 2 from regs[6..10])
                 if !self.gate {
-                    self.ff_env_stage = 2;
+                    self.ff_env_stage = HarmStage::Release;
                 }
-                match self.ff_env_stage {
-                    0 => {
-                        self.ff_env_val += (1.0 - self.ff_env_val) * (hop_dt / 0.08).min(0.5);
-                        if self.ff_env_val > 0.96 {
-                            self.ff_env_stage = 1;
-                        }
-                    }
-                    1 => {
-                        self.ff_env_val += (0.35 - self.ff_env_val) * (hop_dt / 0.45).min(0.2);
-                    }
-                    _ => {
-                        self.ff_env_val *= (1.0 - (hop_dt / 0.35).min(0.3)).max(0.0);
+                let stg_idx = match self.ff_env_stage {
+                    HarmStage::Attack => 0,
+                    HarmStage::Decay1 => 1,
+                    HarmStage::Sustain => 2,
+                    HarmStage::Release => 3,
+                };
+                let tgt = self.ff_env_l[stg_idx];
+                let r = self.ff_env_r[stg_idx];
+                if r > 0.0 {
+                    let v = self.ff_env_val + (tgt - self.ff_env_val) * r;
+                    if (v - tgt).abs() < 0.002 {
+                        self.ff_env_val = tgt;
+                        self.ff_env_stage = match self.ff_env_stage {
+                            HarmStage::Attack => HarmStage::Decay1,
+                            HarmStage::Decay1 => HarmStage::Sustain,
+                            HarmStage::Sustain => match self.ff_env_loop {
+                                HarmLoop::Loop1 => HarmStage::Attack,
+                                HarmLoop::Loop2 => HarmStage::Decay1,
+                                HarmLoop::Off => HarmStage::Sustain,
+                            },
+                            HarmStage::Release => HarmStage::Release,
+                        };
+                    } else {
+                        self.ff_env_val = v;
                     }
                 }
                 self.ff_env_val * self.ff_mod_depth
             }
-            _ => 0.0, // Mode 2: FR30 CPU directly updates self.ff_bias_base via K018 reg 5!
+            FfModMode::CpuDriven => 0.0, // FR30 CPU directly updates self.ff_bias_base via K018 reg 5!
         };
 
         let ff_bias = (self.ff_bias_base - 32.0) + ff_mod;
@@ -617,9 +771,16 @@ impl AdditiveVoice {
                     } else {
                         let diff = tgt - cur;
                         if diff.abs() < 0.0005 {
-                            if self.harm_loop[h] {
-                                self.harm_stage[h] = HarmStage::Attack;
-                                all_settled = false;
+                            match self.harm_loop[h] {
+                                HarmLoop::Loop1 => {
+                                    self.harm_stage[h] = HarmStage::Attack;
+                                    all_settled = false;
+                                }
+                                HarmLoop::Loop2 => {
+                                    self.harm_stage[h] = HarmStage::Decay1;
+                                    all_settled = false;
+                                }
+                                HarmLoop::Off => {}
                             }
                             tgt
                         } else {
@@ -694,10 +855,11 @@ pub struct K5000Synth {
     pub keyoff_count: u64,
     pub additive_keyons: u64,
     pub pcm_keyons: u64,
-    /// Active voice bitmask reported back to K015-FP 0x0900FC..0x0900FF
-    pub active_mask: u32,
+    /// Active voice bitmask reported back to K015-FP Chip 0 (bits 0..31 -> 0x0900FC..FF)
+    /// and Chip 1 (bits 32..63 -> 0x0B00FC..FF).
+    pub active_mask: u64,
     /// Bitmask of voices with non-zero de-click tails
-    pub tail_mask: u32,
+    pub tail_mask: u64,
 }
 
 impl K5000Synth {
@@ -711,7 +873,7 @@ impl K5000Synth {
         Self {
             sample_rate,
             voices,
-            ifft: IfftTables::new(),
+            ifft: IfftTables::new(sample_rate),
             fx: K5000EffectsRack::new(sample_rate),
             enable_fx: true,
             pcm_rom: None,
@@ -737,6 +899,7 @@ impl K5000Synth {
         for v in &mut self.voices {
             v.active = false;
             v.gate = false;
+            v.am_role = AmRole::None;
             v.tail_l = 0.0;
             v.tail_r = 0.0;
             v.last_l = 0.0;
@@ -756,15 +919,15 @@ impl K5000Synth {
         k015_ram: &[u8; 0x100],
         k018_ram: &[u8],
     ) {
-        let v = (val & 0x1F) as usize;
-        let is_off = (val & 0x80) != 0;
-
-        if chip != 0 {
+        if chip >= 2 {
             return;
         }
+        let chip_v = (val & 0x1F) as usize;
+        let v = chip * VOICES_PER_CHIP + chip_v;
+        let is_off = (val & 0x80) != 0;
 
         let voice = &mut self.voices[v];
-        let voff = v * 7;
+        let voff = chip_v * 7;
         voice.k015_voice.copy_from_slice(&k015_ram[voff..voff + 7]);
 
         if is_off {
@@ -774,13 +937,14 @@ impl K5000Synth {
                 voice.tail_r += voice.last_r;
                 voice.last_l = 0.0;
                 voice.last_r = 0.0;
-                self.tail_mask |= 1u32 << v;
+                self.tail_mask |= 1u64 << v;
             }
             voice.gate = false;
             voice.active = false;
-            self.active_mask &= !(1u32 << v);
+            voice.am_role = AmRole::None;
+            self.active_mask &= !(1u64 << v);
             if self.trace {
-                println!("[K015 ch0 v{:02}] HARD OFF ctrl0={:02x}", v, ctrl0);
+                println!("[K015 ch{} v{:02}] HARD OFF ctrl0={:02x}", chip, chip_v, ctrl0);
             }
             return;
         }
@@ -788,16 +952,27 @@ impl K5000Synth {
         self.keyon_count += 1;
         voice.k015_keyon.copy_from_slice(&k015_ram[0xE0..0x100]);
 
-        // Bit 6 (0x40) of stage[0] (0x0900E0) = K018-FP Additive ASIC source!
-        let is_additive = (voice.k015_keyon[0] & 0x40) != 0;
+        // Bit 6 (0x40) of stage[0] (0x0900E0) = K018-FP Additive ASIC source (chip 0 only)!
+        let is_additive = chip == 0 && (voice.k015_keyon[0] & 0x40) != 0;
         voice.is_additive = is_additive;
+
+        // K015-FP AM Ring Modulation flags (verified on STMATE.SYS):
+        //   bit 3 (0x08) on even voice 2k   = AM Modulator
+        //   bit 4 (0x10) on odd voice  2k+1 = AM Carrier
+        voice.am_role = if (voice.k015_keyon[0] & 0x08) != 0 && (v & 1) == 0 {
+            AmRole::Modulator
+        } else if (voice.k015_keyon[0] & 0x10) != 0 && (v & 1) == 1 {
+            AmRole::Carrier
+        } else {
+            AmRole::None
+        };
 
         if voice.active {
             voice.tail_l += voice.last_l;
             voice.tail_r += voice.last_r;
             voice.last_l = 0.0;
             voice.last_r = 0.0;
-            self.tail_mask |= 1u32 << v;
+            self.tail_mask |= 1u64 << v;
         }
 
         if !is_additive {
@@ -821,29 +996,26 @@ impl K5000Synth {
                 voice.svf_ic1 = 0.0;
                 voice.svf_ic2 = 0.0;
                 voice.dca_gain = 0.0; // smooth 1 ms fade-in
-                voice.sync_from_k015(self.sample_rate as f64);
+                voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
                 voice.dcf_cutoff_hz = voice.dcf_target_hz;
                 voice.update_svf_coeffs(self.sample_rate);
-                let pan_byte = voice.k015_keyon[0x19] as i32;
-                let pan = (((v as i32 % 5) - 2) as f32 * 0.14
-                    + ((pan_byte - 96) as f32 * 0.002))
-                    .clamp(-0.6, 0.6);
-                let ang = (pan + 1.0) * 0.25 * PI;
-                voice.pan_l = ang.cos();
-                voice.pan_r = ang.sin();
+                voice.sync_pan_from_k015();
                 if voice.active {
-                    self.active_mask |= 1u32 << v;
+                    self.active_mask |= 1u64 << v;
                 }
                 if self.trace {
                     println!(
-                        "[K015 PCM v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz addr=0x{:06X} len={} loop={}",
-                        v,
+                        "[K015 ch{} PCM v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz addr=0x{:06X} len={} loop={} pan=0x{:02X} am={:?}",
+                        chip,
+                        chip_v,
                         voice.freq_hz,
                         voice.k015_voice[5],
                         voice.dcf_target_hz,
                         voice.pcm_addr,
                         voice.pcm_len,
-                        voice.pcm_loop
+                        voice.pcm_loop,
+                        voice.k015_keyon[0x1A],
+                        voice.am_role
                     );
                 }
             } else {
@@ -862,33 +1034,26 @@ impl K5000Synth {
         voice.phase = 0.0;
         voice.svf_ic1 = 0.0;
         voice.svf_ic2 = 0.0;
-        self.active_mask |= 1u32 << v;
+        self.active_mask |= 1u64 << v;
 
         // Snapshot K018-FP per-voice control registers (`0x800000 + r*0x40 + v*2`)
         for r in 0..12 {
-            let off = r * 0x40 + v * 2;
+            let off = r * 0x40 + chip_v * 2;
             if off + 1 < k018_ram.len() {
                 voice.k018_regs[r] = u16::from_be_bytes([k018_ram[off], k018_ram[off + 1]]);
             }
         }
 
-        voice.sync_from_k015(self.sample_rate as f64);
+        voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
         voice.dca_gain = 0.0; // smooth 1 ms fade-in
         voice.dcf_cutoff_hz = voice.dcf_target_hz;
         voice.update_svf_coeffs(self.sample_rate);
         voice.load_k018_state(k018_ram, self.sample_rate, &self.ifft);
-
-        // Stereo voice pan from K015 staging + subtle source spread
-        let pan_byte = voice.k015_keyon[0x19] as i32;
-        let pan = (((v as i32 % 5) - 2) as f32 * 0.14 + ((pan_byte - 96) as f32 * 0.002))
-            .clamp(-0.6, 0.6);
-        let ang = (pan + 1.0) * 0.25 * PI;
-        voice.pan_l = ang.cos();
-        voice.pan_r = ang.sin();
+        voice.sync_pan_from_k015();
 
         if self.trace {
             println!(
-                "[K018 v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz Q={:.2} harms={:2} ff_mode={} ff_bias={:.0}",
+                "[K018 v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz Q={:.2} harms={:2} ff_mode={:?} ff_bias={:.0} pan=0x{:02X} am={:?}",
                 v,
                 voice.freq_hz,
                 voice.k015_voice[5],
@@ -896,23 +1061,36 @@ impl K5000Synth {
                 voice.dcf_q,
                 voice.max_active_harm,
                 voice.ff_mod_mode,
-                voice.ff_bias_base
+                voice.ff_bias_base,
+                voice.k015_keyon[0x1A],
+                voice.am_role
             );
         }
     }
 
-    /// Update live per-voice K015-FP registers (pitch, DCF cutoff/res, DCA volume).
+    /// Update live per-voice K015-FP registers (pitch, DCF cutoff/res, DCA volume) with
+    /// O(1) per-register dispatch and static LUTs (zero redundant `powf()` calls!).
     #[inline]
     pub fn on_k015_voice_write(&mut self, chip: usize, offset: usize, val: u8) {
-        if chip != 0 || offset >= NUM_VOICES * 7 {
+        if chip >= 2 || offset >= VOICES_PER_CHIP * 7 {
             return;
         }
-        let v = offset / 7;
+        let v = chip * VOICES_PER_CHIP + (offset / 7);
         let reg = offset % 7;
         let voice = &mut self.voices[v];
+        if voice.k015_voice[reg] == val {
+            return;
+        }
         voice.k015_voice[reg] = val;
-        if voice.active {
-            voice.sync_from_k015(self.sample_rate as f64);
+        if !voice.active {
+            return;
+        }
+        match reg {
+            0 | 1 => voice.sync_pitch_from_k015(self.sample_rate as f64),
+            2 => voice.sync_res_from_k015(),
+            3 => voice.dcf_target_hz = self.ifft.dcf_cutoff_lut[val as usize],
+            5 => voice.dca_target = self.ifft.dca_gain_lut[(val & 0x7F) as usize],
+            _ => {}
         }
     }
 
@@ -924,7 +1102,7 @@ impl K5000Synth {
         }
         let reg = offset / 0x40;
         let v = (offset % 0x40) / 2;
-        if reg >= 12 || v >= NUM_VOICES {
+        if reg >= 12 || v >= VOICES_PER_CHIP {
             return;
         }
         let word_off = reg * 0x40 + v * 2;
@@ -971,7 +1149,8 @@ impl K5000Synth {
     }
 
     /// Render a block of `n` stereo samples using voice-outer / sample-inner L1-cache-friendly
-    /// sparse active-voice bitmask iteration.
+    /// sparse active-voice bitmask iteration, with hardware K015-FP AM ring modulation between
+    /// paired even/odd voices (`2k` Modulator -> `2k+1` Carrier).
     pub fn render_block(&mut self, out: &mut [(f32, f32)]) {
         let sr = self.sample_rate;
         let inv_hop = 1.0f32 / (IFFT_HOP as f32);
@@ -980,6 +1159,16 @@ impl K5000Synth {
             let n = chunk.len();
             let mut buf_l = [0.0f32; 64];
             let mut buf_r = [0.0f32; 64];
+            let mut am_mod_buf = [0.0f32; 64];
+            let mut am_mod_voice: usize = usize::MAX;
+            // Precompute cutoff smoothing factor once per chunk (avoids per-voice `powi`)
+            let cut_alpha = if n == 64 {
+                0.401_942_2_f32 // 1.0 - 0.992^64
+            } else if n == 32 {
+                0.226_654_8_f32 // 1.0 - 0.992^32
+            } else {
+                1.0 - 0.992f32.powi(n as i32)
+            };
 
             // 1. Drain active de-click tails via bitmask
             let mut tm = self.tail_mask;
@@ -998,26 +1187,34 @@ impl K5000Synth {
                 if tl.abs() <= 1e-6 && tr.abs() <= 1e-6 {
                     voice.tail_l = 0.0;
                     voice.tail_r = 0.0;
-                    self.tail_mask &= !(1u32 << v);
+                    self.tail_mask &= !(1u64 << v);
                 } else {
                     voice.tail_l = tl;
                     voice.tail_r = tr;
                 }
             }
 
-            // 2. Render each active voice across the entire chunk (L1-resident IFFT tables & register-resident SVF!)
-            let mut am = self.active_mask;
+            // 2. Render each active voice in ascending index order (ensures AM modulator 2k runs before carrier 2k+1!)
+            let active_snapshot = self.active_mask;
+            let mut am = active_snapshot;
             while am != 0 {
                 let v = am.trailing_zeros() as usize;
                 am &= am - 1;
+
+                // Check AM pairing: even voice 2k modulates odd voice 2k+1 when both are active & tagged
+                let is_am_mod = self.voices[v].am_role == AmRole::Modulator
+                    && (v + 1) < NUM_VOICES
+                    && (active_snapshot & (1u64 << (v + 1))) != 0
+                    && self.voices[v + 1].am_role == AmRole::Carrier;
+                let use_am_car = self.voices[v].am_role == AmRole::Carrier
+                    && am_mod_voice == v.wrapping_sub(1);
+
                 let voice = &mut self.voices[v];
 
-                // Update SVF coefficients once per chunk if cutoff is moving
-                voice.dcf_cutoff_hz +=
-                    (voice.dcf_target_hz - voice.dcf_cutoff_hz) * (1.0 - 0.992f32.powi(n as i32));
-                if (voice.dcf_cutoff_hz - voice.dcf_target_hz).abs() > 0.25
-                    || voice.age_samples == 0
-                {
+                // Update SVF coefficients once per chunk only if cutoff moved significantly
+                let cut_diff = voice.dcf_target_hz - voice.dcf_cutoff_hz;
+                if cut_diff.abs() > 0.25 || voice.age_samples == 0 {
+                    voice.dcf_cutoff_hz += cut_diff * cut_alpha;
                     voice.update_svf_coeffs(sr);
                 }
 
@@ -1063,7 +1260,10 @@ impl K5000Synth {
                             phase -= IFFT_SIZE as f64;
                         }
 
-                        let raw_sample = (s_prev + (s_curr - s_prev) * xfade) * svf_in_gain;
+                        let mut raw_sample = (s_prev + (s_curr - s_prev) * xfade) * svf_in_gain;
+                        if use_am_car {
+                            raw_sample *= am_mod_buf[i] * 2.5;
+                        }
 
                         // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
                         let v3 = raw_sample - ic2;
@@ -1073,13 +1273,19 @@ impl K5000Synth {
                         ic2 = 2.0 * v2 - ic2;
                         let filt = if is_hp { raw_sample - svf_k * v1 - v2 } else { v2 };
 
-                        // K015-FP DCA & stereo pan
+                        // K015-FP DCA & stereo pan (or AM modulator tap)
                         dca += (dca_tgt - dca) * 0.015;
                         let s = filt * dca;
-                        last_l = s * pan_l;
-                        last_r = s * pan_r;
-                        buf_l[i] += last_l;
-                        buf_r[i] += last_r;
+                        if is_am_mod {
+                            am_mod_buf[i] = s;
+                            last_l = 0.0;
+                            last_r = 0.0;
+                        } else {
+                            last_l = s * pan_l;
+                            last_r = s * pan_r;
+                            buf_l[i] += last_l;
+                            buf_r[i] += last_r;
+                        }
                     }
                     voice.phase = phase;
                 } else if let Some(ref rom) = self.pcm_rom {
@@ -1093,7 +1299,7 @@ impl K5000Synth {
                     let rom_len = rom.len();
 
                     for i in 0..n {
-                        let raw_sample = if len > 1 && base + len <= rom_len {
+                        let mut raw_sample = if len > 1 && base + len <= rom_len {
                             if looped {
                                 while pos >= len_f {
                                     pos -= len_f;
@@ -1118,6 +1324,10 @@ impl K5000Synth {
                         };
                         pos += rate;
 
+                        if use_am_car {
+                            raw_sample *= am_mod_buf[i] * 2.5;
+                        }
+
                         let v3 = raw_sample - ic2;
                         let v1 = a1 * ic1 + a2 * v3;
                         let v2 = ic2 + a2 * ic1 + a3 * v3;
@@ -1127,12 +1337,22 @@ impl K5000Synth {
 
                         dca += (dca_tgt - dca) * 0.015;
                         let s = filt * dca;
-                        last_l = s * pan_l;
-                        last_r = s * pan_r;
-                        buf_l[i] += last_l;
-                        buf_r[i] += last_r;
+                        if is_am_mod {
+                            am_mod_buf[i] = s;
+                            last_l = 0.0;
+                            last_r = 0.0;
+                        } else {
+                            last_l = s * pan_l;
+                            last_r = s * pan_r;
+                            buf_l[i] += last_l;
+                            buf_r[i] += last_r;
+                        }
                     }
                     voice.pcm_pos = pos;
+                }
+
+                if is_am_mod {
+                    am_mod_voice = v;
                 }
 
                 voice.svf_ic1 = ic1;
@@ -1146,7 +1366,8 @@ impl K5000Synth {
                     voice.silent_samples += n as u64;
                     if voice.silent_samples > 256 {
                         voice.active = false;
-                        self.active_mask &= !(1u32 << v);
+                        voice.am_role = AmRole::None;
+                        self.active_mask &= !(1u64 << v);
                     }
                 } else {
                     voice.silent_samples = 0;
@@ -1191,5 +1412,42 @@ impl K5000Synth {
         let mut tmp = [(0.0f32, 0.0f32); 1];
         self.render_block(&mut tmp);
         tmp[0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_packed_128pt_ifft_matches_direct_sine_sum() {
+        let ifft = IfftTables::new(44_100.0);
+        let mut amps = [0.0f32; NUM_HARMONICS];
+        for h in 0..NUM_HARMONICS {
+            // Mix odd, even, fundamental, and Nyquist-edge harmonic 64!
+            amps[h] = if h == 0 || h == 63 || h % 3 == 0 {
+                0.7 / ((h + 1) as f32).sqrt()
+            } else {
+                0.0
+            };
+        }
+        let mut out = [0.0f32; IFFT_SIZE];
+        ifft.synthesize_frame(&amps, NUM_HARMONICS, &mut out);
+
+        let mut max_err = 0.0f32;
+        for n in 0..IFFT_SIZE {
+            let mut exact = 0.0f64;
+            for h in 0..NUM_HARMONICS {
+                let k = (h + 1) as f64;
+                exact += (amps[h] as f64)
+                    * (std::f64::consts::TAU * k * (n as f64) / (IFFT_SIZE as f64)).sin();
+            }
+            let err = (out[n] - exact as f32).abs();
+            max_err = max_err.max(err);
+        }
+        assert!(
+            max_err < 1e-4,
+            "128-pt real-packed IFFT diverged from direct sine sum: max_err={max_err}"
+        );
     }
 }

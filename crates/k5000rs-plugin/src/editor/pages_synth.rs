@@ -147,14 +147,14 @@ impl Gui {
         let l2 = self.patch.sources[s].get(src_idx::DCF_D2_LVL);
         let rel = self.patch.sources[s].get(src_idx::DCF_REL_TIME);
 
-        let env_r = Rect::from_min_max(pos2(48.0, 584.0), pos2(664.0, 840.0));
+        let env_r = Rect::from_min_max(pos2(48.0, 584.0), pos2(624.0, 840.0));
         cx.plot_grid(env_r, 13, 5);
         draw_k5k_6stage_env(cx, env_r.shrink(8.0), a, d1, l1, d2, l2, rel);
 
         let er1 = 626.0;
         let er2 = 772.0;
-        let exs = [756.0, 872.0, 988.0, 1104.0, 1210.0];
-        let sr = 35.0;
+        let exs = [696.0, 798.0, 900.0, 1002.0, 1104.0, 1206.0];
+        let sr = 32.0;
         if let Some(v) = cx.dial(pos2(exs[0], er1), sr, "ATTACK", None, a as i32, 0, 127, 0, false, None, "fe-a") {
             apply(self, src_idx::DCF_ATK_TIME, v as u8);
         }
@@ -170,25 +170,29 @@ impl Gui {
         if let Some(v) = cx.dial(pos2(exs[4], er1), sr, "LEVEL 2", None, l2 as i32, 0, 127, 96, false, None, "fe-l2") {
             apply(self, src_idx::DCF_D2_LVL, v as u8);
         }
-
-        if let Some(v) = cx.dial(pos2(exs[0], er2), sr, "RELEASE", None, rel as i32, 0, 127, 40, false, None, "fe-rel") {
+        if let Some(v) = cx.dial(pos2(exs[5], er1), sr, "RELEASE", None, rel as i32, 0, 127, 40, false, None, "fe-rel") {
             apply(self, src_idx::DCF_REL_TIME, v as u8);
         }
+
         let ks_a = self.patch.sources[s].get(src_idx::DCF_KS_ATK) as i32;
-        if let Some(v) = cx.dial(pos2(exs[1], er2), sr, "KS ATK", None, ks_a, 1, 127, 64, true, None, "fe-ksa") {
+        if let Some(v) = cx.dial(pos2(exs[0], er2), sr, "KS ATK", None, ks_a, 1, 127, 64, true, None, "fe-ksa") {
             apply(self, src_idx::DCF_KS_ATK, v as u8);
         }
         let ks_d1 = self.patch.sources[s].get(src_idx::DCF_KS_D1) as i32;
-        if let Some(v) = cx.dial(pos2(exs[2], er2), sr, "KS D1", None, ks_d1, 1, 127, 64, true, None, "fe-ksd1") {
+        if let Some(v) = cx.dial(pos2(exs[1], er2), sr, "KS D1", None, ks_d1, 1, 127, 64, true, None, "fe-ksd1") {
             apply(self, src_idx::DCF_KS_D1, v as u8);
         }
         let vl_l = self.patch.sources[s].get(src_idx::DCF_VELO_LVL) as i32;
-        if let Some(v) = cx.dial(pos2(exs[3], er2), sr, "VEL LVL", None, vl_l, 1, 127, 64, true, None, "fe-vll") {
+        if let Some(v) = cx.dial(pos2(exs[2], er2), sr, "VEL LVL", None, vl_l, 1, 127, 64, true, None, "fe-vll") {
             apply(self, src_idx::DCF_VELO_LVL, v as u8);
         }
         let vl_a = self.patch.sources[s].get(src_idx::DCF_VELO_ATK) as i32;
-        if let Some(v) = cx.dial(pos2(exs[4], er2), sr, "VEL ATK", None, vl_a, 1, 127, 64, true, None, "fe-vla") {
+        if let Some(v) = cx.dial(pos2(exs[3], er2), sr, "VEL ATK", None, vl_a, 1, 127, 64, true, None, "fe-vla") {
             apply(self, src_idx::DCF_VELO_ATK, v as u8);
+        }
+        let vl_d1 = self.patch.sources[s].get(src_idx::DCF_VELO_D1) as i32;
+        if let Some(v) = cx.dial(pos2(exs[4], er2), sr, "VEL D1", None, vl_d1, 1, 127, 64, true, None, "fe-vld1") {
+            apply(self, src_idx::DCF_VELO_D1, v as u8);
         }
     }
 
@@ -461,10 +465,11 @@ impl Gui {
             self.set_fx_alg(a as u8);
         }
 
-        let fx_en = self.settings_clone().enable_fx;
+        let fx_en = self.params.fx_enable.value();
         if cx.capsule(Rect::from_min_size(pos2(1062.0, 214.0), vec2(170.0, BUTTON_H)), if fx_en { "FX RACK ON" } else { "BYPASSED (DRY)" }, fx_en, "fx-en-cap") {
             let next = !fx_en;
             self.update_settings(|st| st.enable_fx = next);
+            cx.sync_bool_param(&self.params.fx_enable, next);
             self.shared.push_control(crate::engine::Control::SetEnableFx(next));
         }
 

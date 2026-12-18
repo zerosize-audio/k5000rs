@@ -22,7 +22,7 @@ use crate::patch::{
 pub const NATIVE_SAMPLE_RATE: f32 = 44_100.0;
 pub const CPU_HZ: f64 = 20_000_000.0;
 pub const BLOCK_FRAMES: usize = 32;
-pub const PERIPH_BATCH_CYCLES: u32 = 256;
+pub const PERIPH_BATCH_CYCLES: u32 = 4096;
 pub const TARGET_LEAD_FRAMES: usize = 512; // ~11.6 ms low-latency ring lead
 pub const AUDIO_RING_CAP: usize = 16_384;
 pub const MIDI_RING_CAP: usize = 2_048;
@@ -254,8 +254,9 @@ impl Drop for Engine {
 fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
     let target = cpu.cycles + run_cyc;
     while cpu.cycles < target {
-        let rem = (target - cpu.cycles).min(PERIPH_BATCH_CYCLES as u64) as u32;
-        let elapsed = cpu.run_batch(bus, rem);
+        let cap = (target - cpu.cycles).min(PERIPH_BATCH_CYCLES as u64) as u32;
+        let batch = bus.max_safe_batch_cycles(cap);
+        let elapsed = cpu.run_batch(bus, batch);
         bus.tick_peripherals(cpu, elapsed);
     }
     if bus.fx_dirty {
@@ -317,6 +318,9 @@ fn boot_machine(
     let roms = resolve_roms(&fw_bytes, settings);
     if let Ok(mut s) = shared.rom_label.lock() {
         *s = roms.status_label;
+    }
+    if let Ok(mut e) = shared.last_error.lock() {
+        *e = roms.warning;
     }
     if let Ok(mut s) = shared.fw_label.lock() {
         *s = format!("OS v4.03 · {}", fw_path.file_name().and_then(|n| n.to_str()).unwrap_or("STMATE.SYS"));
@@ -391,6 +395,9 @@ fn worker_main(
                         bus.load_pcm_rom(&roms.pcm_rom);
                         if let Ok(mut s) = shared.rom_label.lock() {
                             *s = roms.status_label;
+                        }
+                        if let Ok(mut e) = shared.last_error.lock() {
+                            *e = roms.warning;
                         }
                     } else {
                         machine = boot_machine(&shared, &settings);
@@ -529,95 +536,149 @@ fn worker_main(
                 let cut = shared.daw_macro_cutoff.swap(-1, Ordering::AcqRel);
                 if cut >= 0 {
                     let v = (cut as u8).min(127);
-                    let mut syx = Vec::with_capacity(num_src as usize * 14);
-                    for s in 0..num_src {
-                        syx.extend_from_slice(&sysex_source(s, src_idx::DCF_CUTOFF as u8, v));
-                    }
-                    send_sysex_drained(cpu, bus, &syx);
-                    bus.push_midi(&[0xB0, 74, v]);
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        for s in 0..num_src as usize {
-                            ap.sources[s].set(src_idx::DCF_CUTOFF, v);
+                    let already = shared
+                        .active_patch
+                        .read()
+                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCF_CUTOFF) == v));
+                    if !already {
+                        let mut syx = Vec::with_capacity(num_src as usize * 14);
+                        for s in 0..num_src {
+                            syx.extend_from_slice(&sysex_source(s, src_idx::DCF_CUTOFF as u8, v));
                         }
+                        send_sysex_drained(cpu, bus, &syx);
+                        bus.push_midi(&[0xB0, 74, v]);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            for s in 0..num_src as usize {
+                                ap.sources[s].set(src_idx::DCF_CUTOFF, v);
+                            }
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let reso = shared.daw_macro_reso.swap(-1, Ordering::AcqRel);
                 if reso >= 0 {
                     let v = (reso as u8).min(7);
-                    let mut syx = Vec::with_capacity(num_src as usize * 14);
-                    for s in 0..num_src {
-                        syx.extend_from_slice(&sysex_source(s, src_idx::DCF_RESONANCE as u8, v));
-                    }
-                    send_sysex_drained(cpu, bus, &syx);
-                    bus.push_midi(&[0xB0, 71, (v as u16 * 127 / 7) as u8]);
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        for s in 0..num_src as usize {
-                            ap.sources[s].set(src_idx::DCF_RESONANCE, v);
+                    let already = shared
+                        .active_patch
+                        .read()
+                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCF_RESONANCE) == v));
+                    if !already {
+                        let mut syx = Vec::with_capacity(num_src as usize * 14);
+                        for s in 0..num_src {
+                            syx.extend_from_slice(&sysex_source(s, src_idx::DCF_RESONANCE as u8, v));
                         }
+                        send_sysex_drained(cpu, bus, &syx);
+                        bus.push_midi(&[0xB0, 71, (v as u16 * 127 / 7) as u8]);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            for s in 0..num_src as usize {
+                                ap.sources[s].set(src_idx::DCF_RESONANCE, v);
+                            }
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let ff_bias = shared.daw_macro_ff_bias.swap(-1, Ordering::AcqRel);
                 if ff_bias >= 0 {
                     let v = (ff_bias as u8).min(127);
-                    for s in 0..num_src {
-                        bus.push_midi(&sysex_add_common(s, add_idx::FF_BIAS as u8, v));
-                    }
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        for s in 0..num_src as usize {
-                            ap.add_kits[s].params[add_idx::FF_BIAS] = v;
+                    let already = shared.active_patch.read().is_ok_and(|ap| {
+                        (0..num_src as usize)
+                            .filter(|&s| ap.sources[s].is_additive())
+                            .all(|s| ap.add_kits[s].params[add_idx::FF_BIAS] == v)
+                    });
+                    if !already {
+                        let mut syx = Vec::with_capacity(num_src as usize * 14);
+                        for s in 0..num_src {
+                            syx.extend_from_slice(&sysex_add_common(s, add_idx::FF_BIAS as u8, v));
                         }
+                        send_sysex_drained(cpu, bus, &syx);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            for s in 0..num_src as usize {
+                                ap.add_kits[s].params[add_idx::FF_BIAS] = v;
+                            }
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let atk = shared.daw_macro_attack.swap(-1, Ordering::AcqRel);
                 if atk >= 0 {
                     let v = (atk as u8).min(127);
-                    for s in 0..num_src {
-                        bus.push_midi(&sysex_source(s, src_idx::DCA_ATK_TIME as u8, v));
-                    }
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        for s in 0..num_src as usize {
-                            ap.sources[s].set(src_idx::DCA_ATK_TIME, v);
+                    let already = shared
+                        .active_patch
+                        .read()
+                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_ATK_TIME) == v));
+                    if !already {
+                        let mut syx = Vec::with_capacity(num_src as usize * 14);
+                        for s in 0..num_src {
+                            syx.extend_from_slice(&sysex_source(s, src_idx::DCA_ATK_TIME as u8, v));
                         }
+                        send_sysex_drained(cpu, bus, &syx);
+                        bus.push_midi(&[0xB0, 73, v]);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            for s in 0..num_src as usize {
+                                ap.sources[s].set(src_idx::DCA_ATK_TIME, v);
+                            }
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let dec = shared.daw_macro_decay.swap(-1, Ordering::AcqRel);
                 if dec >= 0 {
                     let v = (dec as u8).min(127);
-                    for s in 0..num_src {
-                        bus.push_midi(&sysex_source(s, src_idx::DCA_D1_TIME as u8, v));
-                    }
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        for s in 0..num_src as usize {
-                            ap.sources[s].set(src_idx::DCA_D1_TIME, v);
+                    let already = shared
+                        .active_patch
+                        .read()
+                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_D1_TIME) == v));
+                    if !already {
+                        let mut syx = Vec::with_capacity(num_src as usize * 14);
+                        for s in 0..num_src {
+                            syx.extend_from_slice(&sysex_source(s, src_idx::DCA_D1_TIME as u8, v));
                         }
+                        send_sysex_drained(cpu, bus, &syx);
+                        bus.push_midi(&[0xB0, 75, v]);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            for s in 0..num_src as usize {
+                                ap.sources[s].set(src_idx::DCA_D1_TIME, v);
+                            }
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let rel = shared.daw_macro_release.swap(-1, Ordering::AcqRel);
                 if rel >= 0 {
                     let v = (rel as u8).min(127);
-                    for s in 0..num_src {
-                        bus.push_midi(&sysex_source(s, src_idx::DCA_REL_TIME as u8, v));
-                    }
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        for s in 0..num_src as usize {
-                            ap.sources[s].set(src_idx::DCA_REL_TIME, v);
+                    let already = shared
+                        .active_patch
+                        .read()
+                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_REL_TIME) == v));
+                    if !already {
+                        let mut syx = Vec::with_capacity(num_src as usize * 14);
+                        for s in 0..num_src {
+                            syx.extend_from_slice(&sysex_source(s, src_idx::DCA_REL_TIME as u8, v));
                         }
+                        send_sysex_drained(cpu, bus, &syx);
+                        bus.push_midi(&[0xB0, 72, v]);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            for s in 0..num_src as usize {
+                                ap.sources[s].set(src_idx::DCA_REL_TIME, v);
+                            }
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let rev = shared.daw_macro_reverb.swap(-1, Ordering::AcqRel);
                 if rev >= 0 {
                     let v = (rev as u8).min(100);
-                    bus.push_midi(&sysex_reverb(1, v));
-                    if let Ok(mut ap) = shared.active_patch.write() {
-                        ap.fx.reverb_wet = v;
+                    let already = shared
+                        .active_patch
+                        .read()
+                        .is_ok_and(|ap| ap.fx.reverb_wet == v);
+                    if !already {
+                        send_sysex_drained(cpu, bus, &sysex_reverb(1, v));
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            ap.fx.reverb_wet = v;
+                        }
+                        sent = true;
                     }
-                    sent = true;
                 }
                 let fx_en = shared.daw_fx_enable.swap(-1, Ordering::AcqRel);
                 if fx_en >= 0 {

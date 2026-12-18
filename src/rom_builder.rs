@@ -19,7 +19,7 @@
 //! License of generated waveforms: **CC0 1.0 Universal (Public Domain)** — built from scratch
 //! with zero copyrighted Kawai sample data.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{PI, TAU};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,6 +107,11 @@ impl WaveCategory {
         )
     }
 
+    /// Whether this category naturally loops (sustain/cyclic) vs plays once (one-shot attack/drum).
+    pub fn default_looped(self) -> bool {
+        !matches!(self, WaveCategory::TonalAttack | WaveCategory::PercAttack)
+    }
+
     /// Target peak level in `pcm_rom` so PCM voices sit naturally alongside K018-FP additive voices.
     fn target_peak(self) -> f32 {
         match self {
@@ -122,6 +127,11 @@ impl WaveCategory {
     }
 }
 
+/// Whether Kawai K5000W wave slot `wave_id` (`0..463`) naturally loops (`true`) or is a one-shot (`false`).
+pub fn default_wave_looped(wave_id: usize) -> bool {
+    category_for_wave(wave_id).default_looped()
+}
+
 #[derive(Debug, Clone)]
 pub struct BuiltRomSet {
     pub boot_rom: Vec<u8>,
@@ -129,6 +139,7 @@ pub struct BuiltRomSet {
     pub wave_count: usize,
     pub custom_wav_count: usize,
     pub total_samples: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Exact 1-to-1 K5000W PCM wave map (`raw_w = 0..463` == Kawai 1-based waves `1..464`),
@@ -923,17 +934,91 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
     (pcm, looped)
 }
 
-/// Minimal zero-dependency 16-bit PCM WAV loader for user-provided custom PCM slots (`custom_wav_dir`).
-/// Accepts mono or stereo 16-bit PCM WAV files (downmixes stereo to mono, truncates/fits to <= 65535 samples).
-fn load_user_wav_mono_i16(path: &Path) -> Option<Vec<i16>> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
+/// Decoded, mono-downmixed, 44.1 kHz-resampled user WAV ready for K015-FP PCM ROM compilation.
+#[derive(Debug, Clone)]
+pub struct DecodedWav {
+    /// Mono float samples at 44,100 Hz (in roughly `-1.0..1.0`, full length before 65,535-sample ROM cap).
+    pub samples_f32: Vec<f32>,
+    /// Original WAV sample rate in Hz.
+    pub orig_sample_rate: u32,
+    /// Original bit depth (8, 16, 24, 32, or 64).
+    pub orig_bits: u16,
+    /// True if a RIFF `smpl` chunk declared at least one valid loop region.
+    pub smpl_has_loop: bool,
+    /// True if the 44.1 kHz sample exceeds K015-FP's 16-bit hardware limit (65,535 samples / ~1.486 s).
+    pub truncated: bool,
+}
+
+#[inline]
+fn hermite_f32(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Zero-phase (forward + backward) 1-pole lowpass filter for clean anti-aliasing before downsampling
+/// or generating K015-FP upper-octave mip-map tiers.
+fn lowpass_zero_phase(buf: &mut [f32], cutoff_hz: f32, sr: f32) {
+    if buf.len() < 4 || cutoff_hz >= sr * 0.45 {
+        return;
     }
+    let a = (TAU * cutoff_hz / sr).clamp(0.01, 0.92);
+    let mut y = buf[0];
+    for s in buf.iter_mut() {
+        y += (*s - y) * a;
+        *s = y;
+    }
+    let mut y2 = buf[buf.len() - 1];
+    for s in buf.iter_mut().rev() {
+        y2 += (*s - y2) * a;
+        *s = y2;
+    }
+}
+
+/// Resample mono `f32` audio from `src_sr` Hz to `dst_sr` Hz using anti-aliased cubic-Hermite interpolation.
+fn resample_mono_f32(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if src.is_empty() || src_sr == 0 || src_sr == dst_sr {
+        return src.to_vec();
+    }
+    let mut filtered = src.to_vec();
+    if src_sr > dst_sr {
+        // Anti-alias below destination Nyquist (~0.42 * dst_sr) before decimation
+        lowpass_zero_phase(&mut filtered, (dst_sr as f32) * 0.42, src_sr as f32);
+    }
+    let ratio = (src_sr as f64) / (dst_sr as f64);
+    let out_len = (((filtered.len() as f64) / ratio).round() as usize).max(1);
+    let last = filtered.len() - 1;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = (pos.floor() as usize).min(last);
+        let t = (pos - idx as f64) as f32;
+        let y0 = filtered[idx.saturating_sub(1)];
+        let y1 = filtered[idx];
+        let y2 = filtered[(idx + 1).min(last)];
+        let y3 = filtered[(idx + 2).min(last)];
+        out.push(hermite_f32(y0, y1, y2, y3, t));
+    }
+    out
+}
+
+/// Zero-dependency WAV decoder supporting 8/16/24/32-bit PCM, 32/64-bit IEEE float, and
+/// `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`), with mono downmix, RIFF `smpl` loop detection,
+/// and anti-aliased resampling to 44,100 Hz.
+pub fn decode_wav_to_mono_44k(bytes: &[u8]) -> Result<DecodedWav, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Not a valid RIFF/WAVE file".into());
+    }
+    let mut fmt_tag = 0u16;
     let mut channels = 1u16;
+    let mut sample_rate = 44_100u32;
     let mut bits = 16u16;
-    let mut pos = 12usize;
+    let mut smpl_has_loop = false;
     let mut data_slice: Option<&[u8]> = None;
+
+    let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
         let sz = u32::from_le_bytes([
@@ -943,44 +1028,205 @@ fn load_user_wav_mono_i16(path: &Path) -> Option<Vec<i16>> {
             bytes[pos + 7],
         ]) as usize;
         let body_start = pos + 8;
-        let body_end = (body_start + sz).min(bytes.len());
-        if id == b"fmt " && sz >= 16 {
-            let fmt_tag = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
-            if fmt_tag != 1 {
-                return None; // Only uncompressed PCM supported
-            }
+        let body_end = (body_start.saturating_add(sz)).min(bytes.len());
+        if id == b"fmt " && body_end >= body_start + 16 {
+            let raw_tag = u16::from_le_bytes([bytes[body_start], bytes[body_start + 1]]);
             channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]).max(1);
+            sample_rate = u32::from_le_bytes([
+                bytes[body_start + 4],
+                bytes[body_start + 5],
+                bytes[body_start + 6],
+                bytes[body_start + 7],
+            ]);
             bits = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+            if raw_tag == 0xFFFE && body_end >= body_start + 40 {
+                // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID starts at offset 24 (first 2 bytes = base tag)
+                fmt_tag = u16::from_le_bytes([bytes[body_start + 24], bytes[body_start + 25]]);
+            } else {
+                fmt_tag = raw_tag;
+            }
+        } else if id == b"smpl" && body_end >= body_start + 36 {
+            let num_loops = u32::from_le_bytes([
+                bytes[body_start + 28],
+                bytes[body_start + 29],
+                bytes[body_start + 30],
+                bytes[body_start + 31],
+            ]);
+            if num_loops > 0 && body_end >= body_start + 36 + 24 {
+                let lp_start = u32::from_le_bytes([
+                    bytes[body_start + 44],
+                    bytes[body_start + 45],
+                    bytes[body_start + 46],
+                    bytes[body_start + 47],
+                ]);
+                let lp_end = u32::from_le_bytes([
+                    bytes[body_start + 48],
+                    bytes[body_start + 49],
+                    bytes[body_start + 50],
+                    bytes[body_start + 51],
+                ]);
+                if lp_end > lp_start {
+                    smpl_has_loop = true;
+                }
+            }
         } else if id == b"data" {
             data_slice = Some(&bytes[body_start..body_end]);
-            break;
         }
         pos = body_end + (sz & 1);
     }
-    if bits != 16 {
-        return None;
+
+    if sample_rate < 4_000 || sample_rate > 384_000 {
+        return Err(format!("Unsupported WAV sample rate: {sample_rate} Hz"));
     }
-    let data = data_slice?;
-    let frame_bytes = (channels as usize) * 2;
-    let max_frames = 65535usize;
-    let mut out = Vec::with_capacity((data.len() / frame_bytes).min(max_frames));
-    for frame in data.chunks_exact(frame_bytes).take(max_frames) {
-        let mut sum = 0i32;
-        for ch in 0..(channels as usize) {
-            sum += i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]) as i32;
+    let bytes_per_sample = match (fmt_tag, bits) {
+        (1, 8) => 1usize,
+        (1, 16) => 2usize,
+        (1, 24) => 3usize,
+        (1, 32) => 4usize,
+        (3, 32) => 4usize,
+        (3, 64) => 8usize,
+        _ => {
+            return Err(format!(
+                "Unsupported WAV format (tag=0x{fmt_tag:04X}, {bits}-bit); expected 8/16/24/32-bit PCM or 32/64-bit float"
+            ));
         }
-        out.push((sum / (channels as i32)) as i16);
+    };
+    let data = data_slice.ok_or_else(|| "WAV file has no 'data' chunk".to_string())?;
+    let ch = channels as usize;
+    let frame_bytes = ch * bytes_per_sample;
+    if frame_bytes == 0 {
+        return Err("Invalid WAV channel count".into());
     }
-    if out.is_empty() {
-        None
+    let total_frames = data.len() / frame_bytes;
+    if total_frames == 0 {
+        return Err("WAV file contains zero audio frames".into());
+    }
+
+    // Cap raw read to ~12 seconds to stay fast & bounded even if someone drops a 5-minute track
+    let max_in_frames = ((sample_rate as usize) * 12).min(total_frames);
+    let mut mono = Vec::with_capacity(max_in_frames);
+    let inv_ch = 1.0f32 / (ch as f32);
+
+    for frame in data.chunks_exact(frame_bytes).take(max_in_frames) {
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            let o = c * bytes_per_sample;
+            let s = match (fmt_tag, bits) {
+                (1, 8) => ((frame[o] as f32) - 128.0) * (1.0 / 128.0),
+                (1, 16) => i16::from_le_bytes([frame[o], frame[o + 1]]) as f32 * (1.0 / 32768.0),
+                (1, 24) => {
+                    let sign_ext = if (frame[o + 2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let v = i32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], sign_ext]);
+                    (v as f32) * (1.0 / 8_388_608.0)
+                }
+                (1, 32) => {
+                    let v = i32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
+                    (v as f32) * (1.0 / 2_147_483_648.0)
+                }
+                (3, 32) => {
+                    let v = f32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
+                    if v.is_finite() { v } else { 0.0 }
+                }
+                (3, 64) => {
+                    let v = f64::from_le_bytes([
+                        frame[o],
+                        frame[o + 1],
+                        frame[o + 2],
+                        frame[o + 3],
+                        frame[o + 4],
+                        frame[o + 5],
+                        frame[o + 6],
+                        frame[o + 7],
+                    ]);
+                    if v.is_finite() { v as f32 } else { 0.0 }
+                }
+                _ => 0.0,
+            };
+            sum += s;
+        }
+        mono.push(sum * inv_ch);
+    }
+
+    let resampled = resample_mono_f32(&mono, sample_rate, ROM_SAMPLE_RATE as u32);
+    let truncated = resampled.len() > 65_535 || total_frames > max_in_frames;
+
+    Ok(DecodedWav {
+        samples_f32: resampled,
+        orig_sample_rate: sample_rate,
+        orig_bits: bits,
+        smpl_has_loop,
+        truncated,
+    })
+}
+
+/// Convert normalized `f32` samples to 16-bit PCM matched to `target_peak` (so custom WAVs sit at
+/// the same headroom as built-in CC0 & K018-FP voices, without over-amplifying quiet tails).
+fn normalize_f32_to_i16(samples: &[f32], target_peak: f32) -> Vec<i16> {
+    let take = samples.len().min(65_535);
+    let mut pk = 0.0f32;
+    for &s in &samples[..take] {
+        pk = pk.max(s.abs());
+    }
+    let gain = if pk > 1e-5 {
+        (target_peak / pk).min(4.0)
     } else {
-        Some(out)
+        1.0
+    };
+    samples[..take]
+        .iter()
+        .map(|&s| (s * gain * 32767.0).clamp(-32767.0, 32767.0).round() as i16)
+        .collect()
+}
+
+/// Generate a bandlimited lower-Nyquist mip-map tier from a custom WAV (`cutoff_hz` at 44.1 kHz).
+fn bandlimit_custom_tier(base_f32: &[f32], cutoff_hz: f32, target_peak: f32) -> Vec<i16> {
+    let take = base_f32.len().min(65_535);
+    let mut buf = base_f32[..take].to_vec();
+    lowpass_zero_phase(&mut buf, cutoff_hz, ROM_SAMPLE_RATE);
+    normalize_f32_to_i16(&buf, target_peak)
+}
+
+/// Compute downsampled min/max preview peaks (`-1.0..1.0`) for a built-in CC0 waveform slot (`0..463`).
+pub fn cc0_wave_preview_peaks(wave_id: usize, n_bins: usize) -> Vec<(f32, f32)> {
+    if n_bins == 0 {
+        return Vec::new();
     }
+    let w = wave_id.min(NUM_PCM_WAVES - 1);
+    let cat = category_for_wave(w);
+    let (pcm, _looped) = generate_cc0_wave(w, cat, 0);
+    if pcm.is_empty() {
+        return vec![(0.0, 0.0); n_bins];
+    }
+    // Show first ~1,200 samples for cyclic loops (clearly reveals the harmonic waveshape) or full attack transient
+    let show_len = if cat.default_looped() {
+        pcm.len().min(1024)
+    } else {
+        pcm.len()
+    };
+    let mut pk = 1.0f32;
+    for &s in &pcm[..show_len] {
+        pk = pk.max((s as f32).abs());
+    }
+    let inv = 0.88 / pk;
+    let mut peaks = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let f0 = b * show_len / n_bins;
+        let f1 = ((b + 1) * show_len / n_bins).max(f0 + 1).min(show_len);
+        let mut lo = 1.0f32;
+        let mut hi = -1.0f32;
+        for &s in &pcm[f0..f1] {
+            let v = (s as f32) * inv;
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        peaks.push((lo.min(0.0), hi.max(0.0)));
+    }
+    peaks
 }
 
 /// Scan `dir` for user custom WAV files named `<wave_id>.wav` or `<wave_id>_*.wav` (e.g. `012.wav`, `396_MyStrings.wav`).
-fn scan_custom_wavs(dir: &Path) -> HashMap<usize, PathBuf> {
-    let mut map = HashMap::new();
+fn scan_custom_wavs(dir: &Path) -> BTreeMap<usize, PathBuf> {
+    let mut map = BTreeMap::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return map;
     };
@@ -1042,12 +1288,22 @@ fn write_zone_entry(boot_rom: &mut [u8], off: usize, sample_id: u16) {
 /// and writes authentic single-zone (`split_mode=0`) and 7-zone octave-mip-mapped (`split_mode=1`)
 /// hardware descriptors into `boot_rom.bin`.
 pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRomSet {
+    let custom_map = custom_wav_dir.map(scan_custom_wavs).unwrap_or_default();
+    let no_overrides = BTreeMap::new();
+    build_cc0_rom_with_slots(firmware, &custom_map, &no_overrides)
+}
+
+/// Build a K5000W `boot_rom.bin` + `pcm_rom.bin` pair from explicit slot->WAV mappings and optional
+/// per-slot loop overrides (`true` = looped, `false` = one-shot).
+pub fn build_cc0_rom_with_slots(
+    firmware: &[u8],
+    custom_map: &BTreeMap<usize, PathBuf>,
+    loop_overrides: &BTreeMap<usize, bool>,
+) -> BuiltRomSet {
     assert!(
         firmware.len() >= WAVE_PTR_TABLE_FW_OFF + NUM_TOTAL_PTRS * 4,
         "Invalid STMATE.SYS firmware size"
     );
-
-    let custom_map = custom_wav_dir.map(scan_custom_wavs).unwrap_or_default();
 
     // Read all 718 descriptor pointers from STMATE.SYS @ 0x0017B3F8 and compute exact available byte space per slot
     let mut all_ptrs = Vec::with_capacity(NUM_TOTAL_PTRS);
@@ -1081,6 +1337,7 @@ pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRom
     let mut boot_rom = vec![0u8; BOOT_ROM_SIZE];
     let mut pcm_samples: Vec<i16> = Vec::with_capacity(6_000_000);
     let mut custom_wav_count = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
     let mut wave_spans: Vec<(u32, u16, bool)> = Vec::with_capacity(NUM_PCM_WAVES);
 
     // Extra sample header allocator for multi-zone bandlimited mip-maps (slots 464..1478, reserving 1182 & 1183 for Flash w397!)
@@ -1113,14 +1370,29 @@ pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRom
         let cat = category_for_wave(w);
         let base_sample_id = (w + 1) as u16; // 1-indexed (STMATE.SYS 0x1123F6..0x112408)
 
-        let mut is_custom = false;
+        let mut custom_f32: Option<Vec<f32>> = None;
         let (samples_lo, looped) = if let Some(path) = custom_map.get(&w) {
-            if let Some(user_samps) = load_user_wav_mono_i16(path) {
-                custom_wav_count += 1;
-                is_custom = true;
-                (user_samps, true)
-            } else {
-                generate_cc0_wave(w, cat, 0)
+            match fs::read(path).map_err(|e| format!("{e}")).and_then(|b| decode_wav_to_mono_44k(&b)) {
+                Ok(decoded) => {
+                    custom_wav_count += 1;
+                    if decoded.truncated {
+                        warnings.push(format!(
+                            "Wave #{:03} truncated to 1.48s (K015-FP 65,535-sample limit)",
+                            w + 1
+                        ));
+                    }
+                    let is_loop = loop_overrides
+                        .get(&w)
+                        .copied()
+                        .unwrap_or_else(|| decoded.smpl_has_loop || cat.default_looped());
+                    let pcm_i16 = normalize_f32_to_i16(&decoded.samples_f32, cat.target_peak());
+                    custom_f32 = Some(decoded.samples_f32);
+                    (pcm_i16, is_loop)
+                }
+                Err(err) => {
+                    warnings.push(format!("Wave #{:03} skipped ({err}) — using CC0", w + 1));
+                    generate_cc0_wave(w, cat, 0)
+                }
             }
         } else {
             generate_cc0_wave(w, cat, 0)
@@ -1143,8 +1415,8 @@ pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRom
                 len_lo,
                 looped,
             );
-            let (samples_hi, looped_hi) = if is_custom {
-                (samples_lo.clone(), looped)
+            let (samples_hi, looped_hi) = if let Some(ref cf32) = custom_f32 {
+                (bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()), looped)
             } else {
                 generate_cc0_wave(w, cat, 1)
             };
@@ -1167,11 +1439,26 @@ pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRom
             let avail = slot_space.get(&desc_va).copied().unwrap_or(14);
 
             // Use genuine 7-zone octave-bandlimited hardware descriptors (`split_mode = 0x01`, 92 bytes)
-            // for K5000 S/R/W multi-zone tonal waves (`w >= 341`, `avail >= 92`) so high-octave notes
-            // (like PowerK5K/AttakStr at D6 = 1174 Hz!) play alias-free through real K015-FP linear interp!
-            if !is_custom && w >= 341 && avail >= 92 && cat.supports_mipmaps() && off + 92 <= boot_rom.len() {
-                let (s_mid, l_mid) = generate_cc0_wave(w, cat, 1);
-                let (s_hi, l_hi) = generate_cc0_wave(w, cat, 2);
+            // for K5000 S/R/W multi-zone tonal waves (`w >= 341`, `avail >= 92`) — including looped
+            // custom WAVs — so high-octave notes play alias-free through real K015-FP linear interp!
+            let can_mipmap = w >= 341
+                && avail >= 92
+                && off + 92 <= boot_rom.len()
+                && if custom_f32.is_some() { looped } else { cat.supports_mipmaps() };
+
+            if can_mipmap {
+                let (s_mid, l_mid, s_hi, l_hi) = if let Some(ref cf32) = custom_f32 {
+                    (
+                        bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()),
+                        looped,
+                        bandlimit_custom_tier(cf32, 2600.0, cat.target_peak()),
+                        looped,
+                    )
+                } else {
+                    let (sm, lm) = generate_cc0_wave(w, cat, 1);
+                    let (sh, lh) = generate_cc0_wave(w, cat, 2);
+                    (sm, lm, sh, lh)
+                };
                 let mid_id = alloc_extra_slot(&mut pcm_samples, &mut boot_rom, &s_mid, l_mid)
                     .unwrap_or(base_sample_id);
                 let hi_id = alloc_extra_slot(&mut pcm_samples, &mut boot_rom, &s_hi, l_hi)
@@ -1179,8 +1466,8 @@ pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRom
 
                 // split_mode = 0x01 (STMATE.SYS 0x11231E..0x112344):
                 //   zone 0 (<C2), zone 1 (C2..B2), zone 2 (C3..B3), zone 3 (C4..B4) -> base (full BW)
-                //   zone 4 (C5..B5) -> mid_id (<= 11 harmonics)
-                //   zone 5 (C6..B6), zone 6 (C7+) -> hi_id (<= 5 harmonics)
+                //   zone 4 (C5..B5) -> mid_id (bandlimited)
+                //   zone 5 (C6..B6), zone 6 (C7+) -> hi_id (bandlimited)
                 boot_rom[off] = 0x01;
                 let zone_ids = [
                     base_sample_id,
@@ -1245,5 +1532,6 @@ pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRom
         wave_count: NUM_PCM_WAVES,
         custom_wav_count,
         total_samples: pcm_samples.len(),
+        warnings,
     }
 }

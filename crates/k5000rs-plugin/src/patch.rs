@@ -67,9 +67,11 @@ pub const POLY_MODE_NAMES: [&str; 3] = ["Poly", "Solo 1", "Solo 2"];
 pub const AM_NAMES: [&str; 6] = ["Off", "1 + 2", "2 + 3", "3 + 4", "4 + 5", "5 + 6"];
 pub const PAN_TYPE_NAMES: [&str; 4] = ["Normal", "Random", "Key Scale", "Neg KS"];
 pub const DCF_MODE_NAMES: [&str; 2] = ["Lowpass", "Highpass"];
-pub const FF_SEL_NAMES: [&str; 3] = ["Off", "Envelope", "LFO"];
+pub const FF_SEL_NAMES: [&str; 2] = ["Envelope", "LFO"];
 pub const FF_LFO_SHAPE_NAMES: [&str; 3] = ["Triangle", "Sawtooth", "Random"];
 pub const HARM_LOOP_NAMES: [&str; 3] = ["Off", "Loop 1", "Loop 2"];
+pub const VELO_SW_NAMES: [&str; 3] = ["Off", "Loud", "Soft"];
+pub const EFFECT_PATH_NAMES: [&str; 4] = ["Path 1", "Path 2", "Path 3", "Path 4"];
 
 pub const MOD_DEST_NAMES: [&str; 14] = [
     "Pitch",
@@ -439,7 +441,7 @@ impl Default for HarmonicEnv {
     fn default() -> Self {
         Self {
             rate: [127, 64, 64, 64],
-            level: [127, 96, 80, 0],
+            level: [63, 48, 40, 0],
             loop_mode: 0,
         }
     }
@@ -504,13 +506,13 @@ impl AdditiveKit {
         for h in 0..64 {
             let o = 293 + h * 8;
             let r1 = block[o] & 0x7F;
-            let l1 = block[o + 1] & 0x7F;
+            let l1 = block[o + 1] & 0x3F;
             let r2 = block[o + 2] & 0x7F;
-            let l2 = block[o + 3] & 0x7F;
+            let l2 = block[o + 3] & 0x3F;
             let r3 = block[o + 4] & 0x7F;
-            let l3 = block[o + 5] & 0x7F;
+            let l3 = block[o + 5] & 0x3F;
             let r4 = block[o + 6] & 0x7F;
-            let l4 = block[o + 7] & 0x7F;
+            let l4 = block[o + 7] & 0x3F;
             let loop_mode = ((block[o + 3] >> 6) & 1) | (((block[o + 5] >> 6) & 1) << 1);
             kit.harm_env[h] = HarmonicEnv {
                 rate: [r1, r2, r3, r4],
@@ -530,14 +532,15 @@ impl AdditiveKit {
         for h in 0..64 {
             let o = 293 + h * 8;
             let e = self.harm_env[h];
+            let lp = e.loop_mode.min(2);
             out[o] = e.rate[0] & 0x7F;
-            out[o + 1] = e.level[0] & 0x7F;
+            out[o + 1] = e.level[0] & 0x3F;
             out[o + 2] = e.rate[1] & 0x7F;
-            out[o + 3] = e.level[1] & 0x7F;
+            out[o + 3] = (e.level[1] & 0x3F) | ((lp & 1) << 6);
             out[o + 4] = e.rate[2] & 0x7F;
-            out[o + 5] = e.level[2] & 0x7F;
+            out[o + 5] = (e.level[2] & 0x3F) | (((lp >> 1) & 1) << 6);
             out[o + 6] = e.rate[3] & 0x7F;
-            out[o + 7] = e.level[3] & 0x7F;
+            out[o + 7] = e.level[3] & 0x3F;
         }
         let sum: u32 = out[1..805].iter().map(|&b| b as u32).sum();
         out[0] = ((sum.wrapping_add(0xA5)) & 0x7F) as u8;
@@ -792,6 +795,23 @@ impl SinglePatch {
                         out.extend_from_slice(&sysex_formant(s as u8, b as u8, kit.formant[b]));
                     }
                 }
+                for h in 0..64 {
+                    let e = kit.harm_env[h];
+                    let pe = pkit.harm_env[h];
+                    if e != pe {
+                        for stg in 0..4 {
+                            if e.rate[stg] != pe.rate[stg] {
+                                out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2) as u8, e.rate[stg]));
+                            }
+                            if e.level[stg] != pe.level[stg] {
+                                out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2 + 1) as u8, e.level[stg]));
+                            }
+                        }
+                        if e.loop_mode != pe.loop_mode {
+                            out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, 8, e.loop_mode));
+                        }
+                    }
+                }
             }
         }
         out
@@ -844,6 +864,14 @@ impl SinglePatch {
                 }
                 for b in 0..128 {
                     out.extend_from_slice(&sysex_formant(s as u8, b as u8, kit.formant[b]));
+                }
+                for h in 0..64 {
+                    let e = kit.harm_env[h];
+                    for stg in 0..4 {
+                        out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2) as u8, e.rate[stg]));
+                        out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2 + 1) as u8, e.level[stg]));
+                    }
+                    out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, 8, e.loop_mode));
                 }
             }
         }
@@ -979,4 +1007,53 @@ pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
     }
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harm_env_rom_block_sysex_dump_and_diff_roundtrip() {
+        let p1 = SinglePatch::default();
+        let mut p2 = p1.clone();
+        p2.add_kits[0].harm_env[5] = HarmonicEnv {
+            rate: [111, 55, 33, 22],
+            level: [60, 42, 18, 5],
+            loop_mode: 2,
+        };
+        p2.add_kits[0].harm_env[12] = HarmonicEnv {
+            rate: [120, 70, 50, 10],
+            level: [63, 30, 15, 0],
+            loop_mode: 1,
+        };
+
+        // 1. ROM block roundtrip preserves 6-bit levels AND loop_mode 1/2!
+        let blk = p2.add_kits[0].to_rom_block();
+        let back = AdditiveKit::from_rom_block(&blk);
+        assert_eq!(back.harm_env[5], p2.add_kits[0].harm_env[5]);
+        assert_eq!(back.harm_env[12], p2.add_kits[0].harm_env[12]);
+
+        // 2. Full .syx dump roundtrip preserves harmonic envelopes + loop modes!
+        let syx = p2.to_sysex_dump();
+        let parsed = SinglePatch::from_sysex_dump(&syx).expect("valid sysex dump");
+        assert_eq!(parsed.add_kits[0].harm_env[5], p2.add_kits[0].harm_env[5]);
+        assert_eq!(parsed.add_kits[0].harm_env[12], p2.add_kits[0].harm_env[12]);
+
+        // 3. diff_sysex_stream emits sysex_harm_env (s1=0x02, s2=0x44) for changed envelopes!
+        let diff = p2.diff_sysex_stream(&p1);
+        let harm_env_msgs: Vec<&[u8]> = diff
+            .chunks_exact(14)
+            .filter(|m| m[6] == 0x02 && m[7] == 0x44)
+            .collect();
+        assert!(
+            harm_env_msgs.len() >= 10,
+            "diff_sysex_stream must emit harmonic env SysEx messages, got {}",
+            harm_env_msgs.len()
+        );
+        // Verify loop_mode=2 message for h=5 (field 8)
+        assert!(harm_env_msgs.iter().any(|m| m[8] == 0 && m[9] == 5 && m[10] == 8 && m[12] == 2));
+        // Verify loop_mode=1 message for h=12 (field 8)
+        assert!(harm_env_msgs.iter().any(|m| m[8] == 0 && m[9] == 12 && m[10] == 8 && m[12] == 1));
+    }
 }

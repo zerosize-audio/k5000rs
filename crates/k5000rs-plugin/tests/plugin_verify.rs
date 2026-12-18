@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use k5000rs_plugin::engine::{Control, Engine, EngineStatus, MidiEvent, Shared};
 use k5000rs_plugin::os_files::{PluginSettings, RomMode};
 use k5000rs_plugin::patch::{
-    src_idx, sysex_formant, sysex_reverb, sysex_soft_harm, sysex_source, SinglePatch,
+    src_idx, sysex_formant, sysex_reverb, sysex_soft_harm, SinglePatch,
 };
 use k5000rs_plugin::resampler::StereoResampler;
 use k5000rs_plugin::K5000Plugin;

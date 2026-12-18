@@ -12,7 +12,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use k5000_rs::rom_builder::{build_cc0_rom, BuiltRomSet, NUM_PCM_WAVES};
+use k5000_rs::rom_builder::{
+    build_cc0_rom_with_slots, decode_wav_to_mono_44k, BuiltRomSet, NUM_PCM_WAVES,
+};
 use serde::{Deserialize, Serialize};
 
 pub const FIRMWARE_SIZE: usize = 0x10_0000; // 1 MiB STMATE.SYS
@@ -46,6 +48,9 @@ pub struct PluginSettings {
     pub external_boot_rom: Option<PathBuf>,
     pub external_pcm_rom: Option<PathBuf>,
     pub custom_wav_slots: BTreeMap<usize, PathBuf>,
+    /// Optional per-slot loop override (`true` = looped, `false` = one-shot).
+    #[serde(default)]
+    pub custom_wav_loops: BTreeMap<usize, bool>,
     pub enable_fx: bool,
     pub bg_animation: bool,
 }
@@ -58,6 +63,7 @@ impl Default for PluginSettings {
             external_boot_rom: None,
             external_pcm_rom: None,
             custom_wav_slots: BTreeMap::new(),
+            custom_wav_loops: BTreeMap::new(),
             enable_fx: true,
             bg_animation: true,
         }
@@ -188,6 +194,51 @@ pub fn locate_firmware(settings: &PluginSettings) -> Option<(PathBuf, Vec<u8>)> 
     None
 }
 
+/// Validate & copy a user-picked WAV file safely into `custom_wavs/` so moving or deleting the
+/// original file later never breaks ROM rebuilds, and picking a file already inside `custom_wavs/`
+/// never deletes itself.
+pub fn import_custom_wav(slot: usize, src: &Path) -> Result<(PathBuf, String), String> {
+    if slot >= NUM_PCM_WAVES {
+        return Err(format!("Invalid wave slot {slot}"));
+    }
+    let bytes = fs::read(src).map_err(|e| format!("Failed to read WAV: {e}"))?;
+    let decoded = decode_wav_to_mono_44k(&bytes)?;
+
+    let dir = custom_wavs_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create custom_wavs dir: {e}"))?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wave")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(28)
+        .collect::<String>();
+    let dst = dir.join(format!("{slot:03}_{stem}.wav"));
+    let same_file = src
+        .canonicalize()
+        .ok()
+        .zip(dst.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_file {
+        fs::write(&dst, &bytes).map_err(|e| format!("Failed to store WAV copy: {e}"))?;
+    }
+
+    let mut info = format!(
+        "{} HZ · {}-BIT{}",
+        decoded.orig_sample_rate,
+        decoded.orig_bits,
+        if decoded.orig_sample_rate != 44_100 { " → 44.1 KHZ" } else { "" }
+    );
+    if decoded.smpl_has_loop {
+        info.push_str(" · SMPL LOOP");
+    }
+    if decoded.truncated {
+        info.push_str(" · TRUNCATED TO 1.48S");
+    }
+    Ok((dst, info))
+}
+
 /// Resolved Boot ROM + PCM ROM binary pair ready to load into `K5000Bus`.
 pub struct LoadedRomPair {
     pub boot_rom: Vec<u8>,
@@ -196,6 +247,7 @@ pub struct LoadedRomPair {
     pub custom_count: usize,
     pub total_samples: usize,
     pub status_label: String,
+    pub warning: Option<String>,
 }
 
 /// Build or load the active ROM pair according to `settings.rom_mode`.
@@ -203,49 +255,60 @@ pub struct LoadedRomPair {
 pub fn resolve_roms(firmware: &[u8], settings: &PluginSettings) -> LoadedRomPair {
     match settings.rom_mode {
         RomMode::ExternalDump => {
-            if let (Some(bp), Some(pp)) = (&settings.external_boot_rom, &settings.external_pcm_rom) {
-                if let (Ok(boot), Ok(pcm)) = (fs::read(bp), fs::read(pp)) {
-                    if boot.len() >= BOOT_ROM_SIZE && pcm.len() >= 1024 {
-                        let total_samples = pcm.len() / 2;
-                        return LoadedRomPair {
-                            boot_rom: boot,
-                            pcm_rom: pcm,
-                            mode: RomMode::ExternalDump,
-                            custom_count: 0,
-                            total_samples,
-                            status_label: format!(
-                                "EXTERNAL ROM ({:.1} MB PCM)",
-                                total_samples as f64 * 2.0 / 1_048_576.0
-                            ),
-                        };
+            let err_msg = match (&settings.external_boot_rom, &settings.external_pcm_rom) {
+                (Some(bp), Some(pp)) => match (fs::read(bp), fs::read(pp)) {
+                    (Ok(boot), Ok(pcm)) => {
+                        if boot.len() < BOOT_ROM_SIZE {
+                            format!(
+                                "External boot ROM too small ({} bytes, need >= 262,144) — fell back to CC0",
+                                boot.len()
+                            )
+                        } else if pcm.len() < 1024 {
+                            format!(
+                                "External PCM ROM too small ({} bytes) — fell back to CC0",
+                                pcm.len()
+                            )
+                        } else {
+                            let total_samples = pcm.len() / 2;
+                            return LoadedRomPair {
+                                boot_rom: boot,
+                                pcm_rom: pcm,
+                                mode: RomMode::ExternalDump,
+                                custom_count: 0,
+                                total_samples,
+                                status_label: format!(
+                                    "EXTERNAL ROM ({:.1} MB PCM)",
+                                    total_samples as f64 * 2.0 / 1_048_576.0
+                                ),
+                                warning: None,
+                            };
+                        }
                     }
-                }
-            }
-            // Fallback gracefully to CC0 Default if external files are missing
-            build_and_wrap_cc0(firmware, None, RomMode::Cc0Default)
+                    (Err(e), _) => format!("Cannot read external boot ROM ({e}) — fell back to CC0"),
+                    (_, Err(e)) => format!("Cannot read external PCM ROM ({e}) — fell back to CC0"),
+                },
+                (None, _) => "External boot ROM path not set — using CC0 default".into(),
+                (_, None) => "External PCM ROM path not set — using CC0 default".into(),
+            };
+            let mut fallback = build_and_wrap_cc0(firmware, RomMode::Cc0Default);
+            fallback.status_label = format!("CC0 FALLBACK ({})", err_msg);
+            fallback.warning = Some(err_msg);
+            fallback
         }
         RomMode::CustomBuilt => {
-            // Materialize custom WAV slot links/copies into a staging folder for `build_cc0_rom`
-            let stage = custom_wavs_dir();
-            let _ = fs::create_dir_all(&stage);
-            // Clean previous staged links/files
-            if let Ok(rd) = fs::read_dir(&stage) {
-                for ent in rd.flatten() {
-                    let _ = fs::remove_file(ent.path());
-                }
-            }
-            let mut copied = 0usize;
-            for (&slot, wav_path) in &settings.custom_wav_slots {
-                if slot < NUM_PCM_WAVES && wav_path.exists() {
-                    let dst = stage.join(format!("{slot:03}.wav"));
-                    if fs::copy(wav_path, &dst).is_ok() {
-                        copied += 1;
-                    }
-                }
-            }
-            let built = build_cc0_rom(firmware, if copied > 0 { Some(stage.as_path()) } else { None });
+            let built = build_cc0_rom_with_slots(
+                firmware,
+                &settings.custom_wav_slots,
+                &settings.custom_wav_loops,
+            );
+            let _ = fs::create_dir_all(data_dir());
             let _ = fs::write(built_boot_rom_path(), &built.boot_rom);
             let _ = fs::write(built_pcm_rom_path(), &built.pcm_rom);
+            let warning = if built.warnings.is_empty() {
+                None
+            } else {
+                Some(built.warnings.join(" · "))
+            };
             LoadedRomPair {
                 boot_rom: built.boot_rom,
                 pcm_rom: built.pcm_rom,
@@ -257,14 +320,17 @@ pub fn resolve_roms(firmware: &[u8], settings: &PluginSettings) -> LoadedRomPair
                     built.custom_wav_count,
                     built.total_samples as f64 * 2.0 / 1_048_576.0
                 ),
+                warning,
             }
         }
-        RomMode::Cc0Default => build_and_wrap_cc0(firmware, None, RomMode::Cc0Default),
+        RomMode::Cc0Default => build_and_wrap_cc0(firmware, RomMode::Cc0Default),
     }
 }
 
-fn build_and_wrap_cc0(firmware: &[u8], custom_dir: Option<&Path>, mode: RomMode) -> LoadedRomPair {
-    let built: BuiltRomSet = build_cc0_rom(firmware, custom_dir);
+fn build_and_wrap_cc0(firmware: &[u8], mode: RomMode) -> LoadedRomPair {
+    let empty_slots = BTreeMap::new();
+    let empty_loops = BTreeMap::new();
+    let built: BuiltRomSet = build_cc0_rom_with_slots(firmware, &empty_slots, &empty_loops);
     LoadedRomPair {
         boot_rom: built.boot_rom,
         pcm_rom: built.pcm_rom,
@@ -276,6 +342,7 @@ fn build_and_wrap_cc0(firmware: &[u8], custom_dir: Option<&Path>, mode: RomMode)
             built.wave_count,
             built.total_samples as f64 * 2.0 / 1_048_576.0
         ),
+        warning: None,
     }
 }
 
@@ -306,37 +373,17 @@ pub fn scan_wav_folder(dir: &Path) -> BTreeMap<usize, PathBuf> {
     map
 }
 
-/// Read a small downsampled waveform preview (`n_bins` min/max pairs in -1..1) from a 16-bit WAV file.
+/// Read a downsampled waveform preview (`n_bins` min/max pairs in -1..1) from any supported WAV file
+/// (8/16/24/32-bit PCM, 32/64-bit IEEE float, or `WAVE_FORMAT_EXTENSIBLE`, any sample rate).
 pub fn wav_preview_peaks(path: &Path, n_bins: usize) -> Option<Vec<(f32, f32)>> {
+    if n_bins == 0 {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut channels = 1usize;
-    let mut bits = 16u16;
-    let mut pos = 12usize;
-    let mut data: Option<&[u8]> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let sz = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
-        let bs = pos + 8;
-        let be = (bs + sz).min(bytes.len());
-        if id == b"fmt " && sz >= 16 {
-            channels = u16::from_le_bytes([bytes[bs + 2], bytes[bs + 3]]).max(1) as usize;
-            bits = u16::from_le_bytes([bytes[bs + 14], bytes[bs + 15]]);
-        } else if id == b"data" {
-            data = Some(&bytes[bs..be]);
-            break;
-        }
-        pos = be + (sz & 1);
-    }
-    if bits != 16 {
-        return None;
-    }
-    let raw = data?;
-    let frame_bytes = channels * 2;
-    let frames = raw.len() / frame_bytes;
-    if frames == 0 || n_bins == 0 {
+    let decoded = decode_wav_to_mono_44k(&bytes).ok()?;
+    let samples = &decoded.samples_f32;
+    let frames = samples.len();
+    if frames == 0 {
         return None;
     }
     let mut peaks = Vec::with_capacity(n_bins);
@@ -348,8 +395,7 @@ pub fn wav_preview_peaks(path: &Path, n_bins: usize) -> Option<Vec<(f32, f32)>> 
         let step = ((f1 - f0) / 32).max(1);
         let mut f = f0;
         while f < f1 {
-            let off = f * frame_bytes;
-            let s = i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 / 32768.0;
+            let s = samples[f].clamp(-1.0, 1.0);
             lo = lo.min(s);
             hi = hi.max(s);
             f += step;

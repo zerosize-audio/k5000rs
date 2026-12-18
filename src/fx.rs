@@ -222,6 +222,8 @@ struct EfxSlot {
     hp_l: f32,
     hp_r: f32,
     env: f32,
+    /// Precomputed Bandpass filter alpha (eliminates per-sample `powf` for type 41!)
+    bp_alpha: f32,
 }
 
 impl EfxSlot {
@@ -245,7 +247,17 @@ impl EfxSlot {
             hp_l: 0.0,
             hp_r: 0.0,
             env: 0.0,
+            bp_alpha: 0.12,
         }
+    }
+
+    fn set_cfg(&mut self, cfg: EfxSlotConfig) {
+        if cfg.fx_type != self.cfg.fx_type {
+            self.reset();
+        }
+        self.cfg = cfg;
+        let fc = 150.0 * (40.0f32).powf((cfg.p1 as f32 / 99.0).clamp(0.0, 1.0));
+        self.bp_alpha = (TAU * fc / self.sr).clamp(0.01, 0.7);
     }
 
     fn reset(&mut self) {
@@ -425,8 +437,8 @@ impl EfxSlot {
                 let fast = p4 > 0.5;
                 let rate = if fast { 5.8 } else { 0.85 };
                 self.lfo_phase = (self.lfo_phase + rate / sr).fract();
-                let s = (self.lfo_phase * TAU).sin();
-                let c = (self.lfo_phase * TAU).cos();
+                let s = fast_lfo_sin(self.lfo_phase);
+                let c = fast_lfo_sin(self.lfo_phase + 0.25);
                 let d_l = self.dl_l.read_frac((4.0 + s * 1.6) * 0.001 * sr);
                 let d_r = self.dl_r.read_frac((4.0 - s * 1.6) * 0.001 * sr);
                 self.dl_l.push(l);
@@ -443,10 +455,9 @@ impl EfxSlot {
                 self.lp_r += (r - self.lp_r) * alpha;
                 (self.lp_l * 1.4, self.lp_r * 1.4)
             }
-            // 41: Bandpass Filter
+            // 41: Bandpass Filter (precomputed alpha — zero per-sample powf!)
             41 => {
-                let fc = 150.0 * (40.0f32).powf((p1 / 99.0).clamp(0.0, 1.0));
-                let alpha = (TAU * fc / sr).clamp(0.01, 0.7);
+                let alpha = self.bp_alpha;
                 self.lp_l += (l - self.lp_l) * alpha;
                 self.lp_r += (r - self.lp_r) * alpha;
                 self.hp_l += (self.lp_l - self.hp_l) * (alpha * 0.35);
@@ -513,6 +524,12 @@ struct K5000Reverb {
     wet: f32,
     predelay_samp: usize,
     is_long_delay: bool,
+    is_reverse: bool,
+    rev_taps_l: [usize; 8],
+    rev_taps_r: [usize; 8],
+    hicut_alpha: f32,
+    hicut_l: f32,
+    hicut_r: f32,
 }
 
 impl K5000Reverb {
@@ -560,6 +577,12 @@ impl K5000Reverb {
             wet: 0.25,
             predelay_samp: 441,
             is_long_delay: false,
+            is_reverse: false,
+            rev_taps_l: [1200, 2100, 3200, 4500, 6000, 7700, 9600, 11800],
+            rev_taps_r: [1280, 2230, 3360, 4710, 6240, 7980, 9910, 12140],
+            hicut_alpha: 1.0,
+            hicut_l: 0.0,
+            hicut_r: 0.0,
         }
     }
 
@@ -583,6 +606,22 @@ impl K5000Reverb {
         self.predelay_samp =
             (((5.0 + (cfg.reverb_predelay as f32) * 1.2) * 0.001 * self.sr) as usize).max(1);
         self.is_long_delay = cfg.reverb_type == 10;
+        self.is_reverse = cfg.reverb_type == 9;
+        // Scale reverse multi-tap span by reverb_time (90 ms .. 380 ms)
+        let rev_span = (0.09 + time_norm * 0.29) * self.sr;
+        const FRACS: [f32; 8] = [0.13, 0.24, 0.36, 0.49, 0.62, 0.75, 0.88, 1.00];
+        for i in 0..8 {
+            self.rev_taps_l[i] = ((rev_span * FRACS[i]) as usize).max(16);
+            self.rev_taps_r[i] = ((rev_span * (FRACS[i] * 1.031)) as usize).max(16);
+        }
+        // Wire reverb_hicut (0 = open 18 kHz, 100 = warm 1.2 kHz lowpass on wet return)
+        if cfg.reverb_hicut == 0 {
+            self.hicut_alpha = 1.0;
+        } else {
+            let hc_norm = (cfg.reverb_hicut as f32 / 100.0).clamp(0.0, 1.0);
+            let fc = 18000.0 * (1200.0f32 / 18000.0).powf(hc_norm);
+            self.hicut_alpha = (TAU * fc / self.sr).clamp(0.04, 1.0);
+        }
     }
 
     fn reset(&mut self) {
@@ -601,6 +640,8 @@ impl K5000Reverb {
         for a in &mut self.ap_r {
             a.clear();
         }
+        self.hicut_l = 0.0;
+        self.hicut_r = 0.0;
     }
 
     #[inline]
@@ -612,33 +653,46 @@ impl K5000Reverb {
         let pre = self.predelay.read_int(self.predelay_samp);
         if self.is_long_delay {
             self.predelay.push(mono_in + pre * 0.45);
-            return (l + pre * self.wet, r + pre * self.wet);
+            self.hicut_l += (pre - self.hicut_l) * self.hicut_alpha;
+            return (l + self.hicut_l * self.wet, r + self.hicut_l * self.wet);
         }
         self.predelay.push(mono_in);
 
-        let comb_d = self.comb_d;
-        let fb = self.feedback;
-        let d1 = self.damp;
-        let d2 = 1.0 - d1;
+        let (mut out_l, mut out_r) = if self.is_reverse {
+            // Authentic rising-envelope Reverse / Gated multi-tap cluster (taps crescendo to gate cutoff!)
+            const WEIGHTS: [f32; 8] = [0.08, 0.14, 0.22, 0.34, 0.50, 0.68, 0.86, 1.00];
+            let mut rl = 0.0f32;
+            let mut rr = 0.0f32;
+            for i in 0..8 {
+                let sgn = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                rl += self.predelay.read_int(self.rev_taps_l[i]) * WEIGHTS[i] * sgn;
+                rr += self.predelay.read_int(self.rev_taps_r[i]) * WEIGHTS[i] * -sgn;
+            }
+            (rl * 0.32, rr * 0.32)
+        } else {
+            let comb_d = self.comb_d;
+            let fb = self.feedback;
+            let d1 = self.damp;
+            let d2 = 1.0 - d1;
 
-        let mut acc_l = 0.0f32;
-        let mut acc_r = 0.0f32;
-        for i in 0..4 {
-            let yl = self.combs_l[i].read_int(comb_d[i]);
-            self.comb_lp_l[i] = yl * d2 + self.comb_lp_l[i] * d1;
-            self.combs_l[i].push(pre + self.comb_lp_l[i] * fb);
-            acc_l += yl;
+            let mut acc_l = 0.0f32;
+            let mut acc_r = 0.0f32;
+            for i in 0..4 {
+                let yl = self.combs_l[i].read_int(comb_d[i]);
+                self.comb_lp_l[i] = yl * d2 + self.comb_lp_l[i] * d1;
+                self.combs_l[i].push(pre + self.comb_lp_l[i] * fb);
+                acc_l += yl;
 
-            let yr = self.combs_r[i].read_int(comb_d[i] + 23);
-            self.comb_lp_r[i] = yr * d2 + self.comb_lp_r[i] * d1;
-            self.combs_r[i].push(pre + self.comb_lp_r[i] * fb);
-            acc_r += yr;
-        }
+                let yr = self.combs_r[i].read_int(comb_d[i] + 23);
+                self.comb_lp_r[i] = yr * d2 + self.comb_lp_r[i] * d1;
+                self.combs_r[i].push(pre + self.comb_lp_r[i] * fb);
+                acc_r += yr;
+            }
+            (acc_l * 0.25, acc_r * 0.25)
+        };
 
         // 2-stage allpass diffusion
         let ap_d = self.ap_d;
-        let mut out_l = acc_l * 0.25;
-        let mut out_r = acc_r * 0.25;
         for i in 0..2 {
             let bl = self.ap_l[i].read_int(ap_d[i]);
             let vl = out_l + bl * 0.5;
@@ -651,7 +705,11 @@ impl K5000Reverb {
             out_r = br - vr * 0.5;
         }
 
-        (l + out_l * self.wet, r + out_r * self.wet)
+        // Apply Reverb Hi-Cut lowpass filter to wet return
+        self.hicut_l += (out_l - self.hicut_l) * self.hicut_alpha;
+        self.hicut_r += (out_r - self.hicut_r) * self.hicut_alpha;
+
+        (l + self.hicut_l * self.wet, r + self.hicut_r * self.wet)
     }
 }
 
@@ -661,6 +719,7 @@ pub struct K5000EffectsRack {
     slots: [EfxSlot; 4],
     reverb: K5000Reverb,
     geq: [BiquadStereo; 7],
+    geq_active_mask: u8,
 }
 
 impl K5000EffectsRack {
@@ -676,6 +735,7 @@ impl K5000EffectsRack {
             ],
             reverb: K5000Reverb::new(sr),
             geq: [BiquadStereo::default(); 7],
+            geq_active_mask: 0,
         }
     }
 
@@ -696,16 +756,18 @@ impl K5000EffectsRack {
             return;
         }
         for i in 0..4 {
-            if new_cfg.efx[i].fx_type != self.cfg.efx[i].fx_type {
-                self.slots[i].reset();
-            }
-            self.slots[i].cfg = new_cfg.efx[i];
+            self.slots[i].set_cfg(new_cfg.efx[i]);
         }
         self.reverb.configure(&new_cfg);
+        let mut mask = 0u8;
         for b in 0..7 {
             let db = ((new_cfg.geq_raw[b] as i32) - 64).clamp(-6, 6) as f32;
             self.geq[b].set_peaking(self.sr, GEQ_FREQS[b], 1.4, db);
+            if self.geq[b].active {
+                mask |= 1 << b;
+            }
         }
+        self.geq_active_mask = mask;
         self.cfg = new_cfg;
     }
 
@@ -748,8 +810,11 @@ impl K5000EffectsRack {
         // Reverb
         (sl, sr_out) = self.reverb.process(sl, sr_out);
 
-        // 7-Band Graphic EQ
-        for b in 0..7 {
+        // 7-Band Graphic EQ (sparse active-band bitmask: zero work when EQ is flat!)
+        let mut gm = self.geq_active_mask;
+        while gm != 0 {
+            let b = gm.trailing_zeros() as usize;
+            gm &= gm - 1;
             (sl, sr_out) = self.geq[b].process(sl, sr_out);
         }
 

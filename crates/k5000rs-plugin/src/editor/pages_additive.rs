@@ -276,14 +276,23 @@ impl Gui {
                 self.set_harm_env_rate(s, self.sel_harm, stg, v as u8);
             }
             let l_val = env.level[stg] as i32;
-            if let Some(v) = cx.dial(pos2(xs[stg * 2 + 1], er_y), dr, labels[stg * 2 + 1], None, l_val, 0, 127, 64, false, None, &format!("he-l-{stg}")) {
+            if let Some(v) = cx.dial(pos2(xs[stg * 2 + 1], er_y), dr, labels[stg * 2 + 1], None, l_val, 0, 63, 48, false, None, &format!("he-l-{stg}")) {
                 self.set_harm_env_level(s, self.sel_harm, stg, v as u8);
             }
         }
 
-        // Right column: Global Additive Gain / Velocity / KS / Morph Timing
+        // Right column: Global Additive Gain / Velocity / KS / Group / Morph Timing & Loop
         cx.vline(786.0, 502.0, TAB_BAR_Y - 24.0);
         cx.caption(pos2(814.0, 504.0), "ADDITIVE COMMON & MORPH", MUTED);
+
+        let hgrp = self.patch.add_kits[s].params[add_idx::HARM_GROUP].min(1) as usize;
+        if let Some(v) = cx.stepper(pos2(1018.0, 512.0), 102.0, "", if hgrp == 0 { "GRP LO" } else { "GRP HI" }, hgrp as i32, 0, 1, "ac-grp") {
+            self.set_add_common(s, add_idx::HARM_GROUP, v as u8);
+        }
+        let mlp = self.patch.add_kits[s].params[add_idx::MORF_LOOP].min(2) as usize;
+        if let Some(v) = cx.stepper(pos2(1130.0, 512.0), 102.0, "", HARM_LOOP_NAMES[mlp], mlp as i32, 0, 2, "ac-mlp") {
+            self.set_add_common(s, add_idx::MORF_LOOP, v as u8);
+        }
 
         let rx = [864.0, 976.0, 1088.0, 1196.0];
         let gy1 = 594.0;
@@ -408,7 +417,7 @@ impl Gui {
             self.src = p;
         }
 
-        let ff_sel = self.patch.add_kits[s].params[add_idx::FF_ENV_LFO_SEL].min(2) as usize;
+        let ff_sel = self.patch.add_kits[s].params[add_idx::FF_ENV_LFO_SEL].min(1) as usize;
         cx.text(pos2(360.0, 94.0), Align2::LEFT_CENTER, "MOD MODE", 11.5, MUTED, true, 2.0);
         if let Some(m) = cx.selector(pos2(474.0, 94.0), &FF_SEL_NAMES, ff_sel, 12.0, "ff-mode-sel") {
             self.set_add_common(s, add_idx::FF_ENV_LFO_SEL, m as u8);
@@ -630,7 +639,7 @@ fn draw_4stage_env_curve(cx: &Cx, rect: Rect, rate: [u8; 4], level: [u8; 4]) {
     let d = [dur(rate[0]), dur(rate[1]), dur(rate[2]), dur(rate[3])];
     let total = (d[0] + d[1] + d[2] + d[3]).max(0.1);
     let mut x = rect.min.x;
-    let y_for = |l: u8| rect.max.y - (l as f32 / 127.0) * rect.height();
+    let y_for = |l: u8| rect.max.y - (l.min(63) as f32 / 63.0) * rect.height();
 
     let mut pts = Vec::with_capacity(5);
     pts.push(pos2(x, rect.max.y));

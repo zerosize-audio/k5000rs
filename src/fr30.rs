@@ -278,13 +278,18 @@ impl Fr30 {
     /// returning exact cycles elapsed (exiting immediately on `bus.irq_dirty()`).
     #[inline]
     pub fn run_batch<B: MemoryBus>(&mut self, bus: &mut B, max_cycles: u32) -> u32 {
+        if self.halted {
+            self.cycles += max_cycles as u64;
+            return max_cycles;
+        }
         let mut elapsed = 0u32;
         while elapsed < max_cycles {
-            elapsed += self.step(bus);
+            elapsed += self.step_unchecked(bus);
             if bus.irq_dirty() {
                 break;
             }
         }
+        self.cycles += elapsed as u64;
         elapsed
     }
 
@@ -293,12 +298,160 @@ impl Fr30 {
         if self.halted {
             return 1;
         }
+        let cyc = self.step_unchecked(bus);
+        self.cycles += cyc as u64;
+        cyc
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn unimplemented_opcode(w: u16, pc: u32) -> ! {
+        panic!("Unimplemented FR30 opcode 0x{:04x} at PC=0x{:08x}", w, pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_int<B: MemoryBus>(&mut self, bus: &mut B, b1: u8, next_pc: u32) -> u32 {
+        let ps = self.get_ps();
+        if self.s {
+            self.usp = self.r[15];
+            self.r[15] = self.ssp;
+            self.s = false;
+        }
+        self.r[15] = self.r[15].wrapping_sub(4);
+        bus.write_u32(self.r[15], ps);
+        self.r[15] = self.r[15].wrapping_sub(4);
+        bus.write_u32(self.r[15], next_pc);
+        self.ssp = self.r[15];
+        self.i = false;
+        let vec_addr = self.tbr.wrapping_add(0x3FC - (b1 as u32) * 4);
+        bus.read_u32(vec_addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_reti<B: MemoryBus>(&mut self, bus: &mut B) -> u32 {
+        let sp = if !self.s { self.r[15] } else { self.usp };
+        let new_pc = bus.read_u32(sp);
+        let new_ps = bus.read_u32(sp.wrapping_add(4));
+        let new_sp = sp.wrapping_add(8);
+        if !self.s {
+            self.r[15] = new_sp;
+            self.ssp = new_sp;
+        } else {
+            self.usp = new_sp;
+            self.r[15] = new_sp;
+        }
+        self.set_ps(new_ps);
+        new_pc
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_ldm_stm<B: MemoryBus>(&mut self, bus: &mut B, b0: u8, b1: u8) {
+        match b0 {
+            0x8C => {
+                for bit in 0..8 {
+                    if (b1 & (1 << bit)) != 0 {
+                        self.r[bit] = bus.read_u32(self.r[15]);
+                        self.r[15] = self.r[15].wrapping_add(4);
+                    }
+                }
+            }
+            0x8D => {
+                for bit in 0..8 {
+                    if (b1 & (1 << bit)) != 0 {
+                        let val = bus.read_u32(self.r[15]);
+                        self.r[8 + bit] = val;
+                        if bit != 7 {
+                            self.r[15] = self.r[15].wrapping_add(4);
+                        }
+                    }
+                }
+            }
+            0x8E => {
+                for bit in 0..8 {
+                    if (b1 & (1 << bit)) != 0 {
+                        self.r[15] = self.r[15].wrapping_sub(4);
+                        bus.write_u32(self.r[15], self.r[7 - bit]);
+                    }
+                }
+            }
+            _ => {
+                for bit in 0..8 {
+                    if (b1 & (1 << bit)) != 0 {
+                        let val = self.r[15 - bit];
+                        self.r[15] = self.r[15].wrapping_sub(4);
+                        bus.write_u32(self.r[15], val);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_div_op(&mut self, rj: usize, ri: usize) {
+        match rj {
+            0x4 => {
+                self.d0 = (self.mdl as i32) < 0;
+                self.d1 = self.d0 ^ ((self.r[ri] as i32) < 0);
+                self.mdh = if self.d0 { 0xFFFF_FFFF } else { 0 };
+            }
+            0x5 => {
+                self.d0 = false;
+                self.d1 = false;
+                self.mdh = 0;
+            }
+            0x6 => {
+                let mut mdh = self.mdh << 1;
+                if (self.mdl as i32) < 0 {
+                    mdh |= 1;
+                }
+                let mut mdl = self.mdl << 1;
+                let ri_val = self.r[ri];
+                let (tmp, carry) = if self.d1 {
+                    let s = (mdh as u64) + (ri_val as u64);
+                    (s as u32, (s >> 32) != 0)
+                } else {
+                    let c = (mdh as u64) < (ri_val as u64);
+                    (mdh.wrapping_sub(ri_val), c)
+                };
+                self.c = carry;
+                if !((self.d0 ^ self.d1) ^ self.c) {
+                    mdh = tmp;
+                    mdl |= 1;
+                }
+                self.mdh = mdh;
+                self.mdl = mdl;
+                self.z = mdh == 0;
+            }
+            _ => {
+                let ri_val = self.r[ri];
+                let (tmp, carry) = if self.d1 {
+                    let s = (self.mdh as u64) + (ri_val as u64);
+                    (s as u32, (s >> 32) != 0)
+                } else {
+                    let c = (self.mdh as u64) < (ri_val as u64);
+                    (self.mdh.wrapping_sub(ri_val), c)
+                };
+                self.c = carry;
+                if tmp == 0 {
+                    self.z = true;
+                    self.mdh = 0;
+                } else {
+                    self.z = false;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn step_unchecked<B: MemoryBus>(&mut self, bus: &mut B) -> u32 {
         let pc = self.pc;
         // Check Boot ROM call traps before fetching
         if pc < 0x0010_0000 && bus.trap_call(pc, self) {
             self.pc = self.rp;
-            self.cycles += 4;
             return 4;
         }
 
@@ -429,21 +582,7 @@ impl Fr30 {
                 self.r[13] = self.r[13].wrapping_add(1);
             }
             0x1F => {
-                // INT #u8
-                let ps = self.get_ps();
-                if self.s {
-                    self.usp = self.r[15];
-                    self.r[15] = self.ssp;
-                    self.s = false;
-                }
-                self.r[15] = self.r[15].wrapping_sub(4);
-                bus.write_u32(self.r[15], ps);
-                self.r[15] = self.r[15].wrapping_sub(4);
-                bus.write_u32(self.r[15], next_pc);
-                self.ssp = self.r[15];
-                self.i = false;
-                let vec_addr = self.tbr.wrapping_add(0x3FC - (b1 as u32) * 4);
-                next_pc = bus.read_u32(vec_addr);
+                next_pc = self.exec_int(bus, b1, next_pc);
                 cyc = 6;
             }
             // R14-relative loads/stores (0x20..=0x7F)
@@ -525,44 +664,8 @@ impl Fr30 {
                 bus.write_u8(self.r[rj], tmp);
             }
             0x8B => self.r[ri] = self.r[rj],
-            0x8C => {
-                for bit in 0..8 {
-                    if (b1 & (1 << bit)) != 0 {
-                        self.r[bit] = bus.read_u32(self.r[15]);
-                        self.r[15] = self.r[15].wrapping_add(4);
-                    }
-                }
-                cyc = 4;
-            }
-            0x8D => {
-                for bit in 0..8 {
-                    if (b1 & (1 << bit)) != 0 {
-                        let val = bus.read_u32(self.r[15]);
-                        self.r[8 + bit] = val;
-                        if bit != 7 {
-                            self.r[15] = self.r[15].wrapping_add(4);
-                        }
-                    }
-                }
-                cyc = 4;
-            }
-            0x8E => {
-                for bit in 0..8 {
-                    if (b1 & (1 << bit)) != 0 {
-                        self.r[15] = self.r[15].wrapping_sub(4);
-                        bus.write_u32(self.r[15], self.r[7 - bit]);
-                    }
-                }
-                cyc = 4;
-            }
-            0x8F => {
-                for bit in 0..8 {
-                    if (b1 & (1 << bit)) != 0 {
-                        let val = self.r[15 - bit];
-                        self.r[15] = self.r[15].wrapping_sub(4);
-                        bus.write_u32(self.r[15], val);
-                    }
-                }
+            0x8C..=0x8F => {
+                self.exec_ldm_stm(bus, b0, b1);
                 cyc = 4;
             }
             0x90 => {
@@ -610,76 +713,15 @@ impl Fr30 {
                 }
                 0x2 => next_pc = self.rp,
                 0x3 => {
-                    let sp = if !self.s { self.r[15] } else { self.usp };
-                    let new_pc = bus.read_u32(sp);
-                    let new_ps = bus.read_u32(sp.wrapping_add(4));
-                    let new_sp = sp.wrapping_add(8);
-                    if !self.s {
-                        self.r[15] = new_sp;
-                        self.ssp = new_sp;
-                    } else {
-                        self.usp = new_sp;
-                        self.r[15] = new_sp;
-                    }
-                    self.set_ps(new_ps);
-                    next_pc = new_pc;
+                    next_pc = self.exec_reti(bus);
                     cyc = 4;
                 }
-                0x4 => {
-                    self.d0 = (self.mdl as i32) < 0;
-                    self.d1 = self.d0 ^ ((self.r[ri] as i32) < 0);
-                    self.mdh = if self.d0 { 0xFFFF_FFFF } else { 0 };
-                }
-                0x5 => {
-                    self.d0 = false;
-                    self.d1 = false;
-                    self.mdh = 0;
-                }
-                0x6 => {
-                    let mut mdh = self.mdh << 1;
-                    if (self.mdl as i32) < 0 {
-                        mdh |= 1;
-                    }
-                    let mut mdl = self.mdl << 1;
-                    let ri_val = self.r[ri];
-                    let (tmp, carry) = if self.d1 {
-                        let s = (mdh as u64) + (ri_val as u64);
-                        (s as u32, (s >> 32) != 0)
-                    } else {
-                        let c = (mdh as u64) < (ri_val as u64);
-                        (mdh.wrapping_sub(ri_val), c)
-                    };
-                    self.c = carry;
-                    if !((self.d0 ^ self.d1) ^ self.c) {
-                        mdh = tmp;
-                        mdl |= 1;
-                    }
-                    self.mdh = mdh;
-                    self.mdl = mdl;
-                    self.z = mdh == 0;
-                }
-                0x7 => {
-                    let ri_val = self.r[ri];
-                    let (tmp, carry) = if self.d1 {
-                        let s = (self.mdh as u64) + (ri_val as u64);
-                        (s as u32, (s >> 32) != 0)
-                    } else {
-                        let c = (self.mdh as u64) < (ri_val as u64);
-                        (self.mdh.wrapping_sub(ri_val), c)
-                    };
-                    self.c = carry;
-                    if tmp == 0 {
-                        self.z = true;
-                        self.mdh = 0;
-                    } else {
-                        self.z = false;
-                    }
-                }
+                0x4..=0x7 => self.exec_div_op(rj, ri),
                 0x8 => self.r[ri] = (self.r[ri] as i8) as i32 as u32,
                 0x9 => self.r[ri] = (self.r[ri] as u8) as u32,
                 0xA => self.r[ri] = (self.r[ri] as i16) as i32 as u32,
                 0xB => self.r[ri] = (self.r[ri] as u16) as u32,
-                _ => panic!("Unimplemented FR30 opcode 0x{:04x} at PC=0x{:08x}", w, pc),
+                _ => Self::unimplemented_opcode(w, pc),
             },
             0x98 => {
                 let addr = self.r[ri];
@@ -939,7 +981,6 @@ impl Fr30 {
         } else {
             next_pc
         };
-        self.cycles += cyc as u64;
         cyc
     }
 }

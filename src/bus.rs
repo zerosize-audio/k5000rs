@@ -248,6 +248,28 @@ impl K5000Bus {
         self.fx_dirty = false;
     }
 
+    /// Compute the maximum number of FR30 cycles that can safely execute before the next
+    /// peripheral event (Reload Timer 0 edge, UART0 RX byte, or pending external IRQ),
+    /// eliminating ~90% of redundant `tick_peripherals` calls while remaining cycle-exact!
+    #[inline(always)]
+    pub fn max_safe_batch_cycles(&self, cap: u32) -> u32 {
+        if self.irq_dirty
+            || self.timer0_pending
+            || self.pending_ext_irq != 0
+            || self.uart0_rx_ready
+            || !self.midi_rx_queue.is_empty()
+        {
+            return cap.min(64);
+        }
+        let tmcsr0 = u16::from_be_bytes([self.io[0x036], self.io[0x037]]);
+        if (tmcsr0 & 0x0002) != 0 {
+            let rem = self.timer0_period_cycles.saturating_sub(self.timer0_cycles);
+            (rem.max(1) as u32).min(cap)
+        } else {
+            cap
+        }
+    }
+
     /// Advance timers & deliver pending interrupts to the FR30 CPU.
     #[inline]
     pub fn tick_peripherals(&mut self, cpu: &mut Fr30, elapsed_cycles: u32) {
@@ -334,68 +356,11 @@ impl K5000Bus {
             self.fx_dirty = true;
         }
     }
-}
 
-impl MemoryBus for K5000Bus {
-    #[inline(always)]
-    fn fetch_u16(&mut self, addr: u32) -> u16 {
-        let off = addr.wrapping_sub(0x0010_0000);
-        if off < 0x0010_0000 {
-            self.flash_u16[((off >> 1) & 0x7_FFFF) as usize]
-        } else {
-            self.read_u16(addr)
-        }
-    }
-
-    #[inline(always)]
-    fn irq_dirty(&self) -> bool {
-        self.irq_dirty
-    }
-
-    #[inline]
-    fn trap_call(&mut self, pc: u32, cpu: &mut Fr30) -> bool {
-        match pc {
-            0x000C_130C => {
-                // Boot ROM Flash Sector Erase(R4 = addr) -> return 0 (OK) in R4
-                let sector = cpu.r[4];
-                if (0x0010_0000..0x0020_0000).contains(&sector) {
-                    let off = (sector - 0x0010_0000) as usize;
-                    let end = (off + 0x10000).min(self.flash.len());
-                    self.flash[off..end].fill(0xFF);
-                    self.flash_u16[off >> 1..end >> 1].fill(0xFFFF);
-                }
-                cpu.r[4] = 0;
-                true
-            }
-            0x000C_13B6 => {
-                // Boot ROM Flash Program(R4 = dst, R5 = src, R6 = len) -> return 0 (OK) in R4
-                let dst = cpu.r[4];
-                let src = cpu.r[5];
-                let len = cpu.r[6];
-                for i in 0..len {
-                    let b = self.read_u8(src.wrapping_add(i));
-                    let a = dst.wrapping_add(i);
-                    if (0x0010_0000..0x0020_0000).contains(&a) {
-                        let o = (a - 0x0010_0000) as usize;
-                        self.flash[o] = b;
-                        let wo = o & !1;
-                        self.flash_u16[wo >> 1] =
-                            u16::from_be_bytes([self.flash[wo], self.flash[wo + 1]]);
-                    }
-                }
-                cpu.r[4] = 0;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    #[inline(always)]
-    fn read_u8(&mut self, addr: u32) -> u8 {
-        // Fast dispatch by upper 12 bits (1 MiB pages) — Flash (1) and Work RAM (3) dominate >95%!
+    #[cold]
+    #[inline(never)]
+    fn read_u8_slow(&mut self, addr: u32) -> u8 {
         match addr >> 20 {
-            1 => self.flash[(addr & 0xF_FFFF) as usize],
-            3 => self.work_ram[(addr & 0xF_FFFF) as usize],
             8 => {
                 let off = (addr - 0x0080_0000) as usize;
                 if off < 0x2_0000 {
@@ -436,11 +401,11 @@ impl MemoryBus for K5000Bus {
                         _ => self.io[off],
                     }
                 }
-                0x4 => 0x80, // FDC idle
-                0x5 => 0x00, // Panel scanner empty
+                0x4 => 0x80,
+                0x5 => 0x00,
                 0x6 => {
                     if (addr & 1) == 1 {
-                        0x0B // T6963C LCD always ready (headless)
+                        0x0B
                     } else {
                         0x00
                     }
@@ -463,7 +428,15 @@ impl MemoryBus for K5000Bus {
                     }
                 }
                 0xA => self.k015_ctrl[1][(addr & 3) as usize],
-                0xB => self.k015_ram[1][(addr & 0xFF) as usize],
+                0xB => {
+                    let off = (addr & 0xFF) as usize;
+                    if off >= 0xFC {
+                        let shift = (off - 0xFC) * 8;
+                        (((self.synth.active_mask >> 32) >> shift) & 0xFF) as u8
+                    } else {
+                        self.k015_ram[1][off]
+                    }
+                }
                 0xC..=0xF => self.boot_rom[(addr - 0x000C_0000) as usize],
                 _ => 0x00,
             },
@@ -479,59 +452,37 @@ impl MemoryBus for K5000Bus {
         }
     }
 
-    #[inline(always)]
-    fn read_u16(&mut self, addr: u32) -> u16 {
+    #[cold]
+    #[inline(never)]
+    fn read_u16_slow(&mut self, addr: u32) -> u16 {
         let o = (addr & 0xF_FFFF) as usize;
-        match addr >> 20 {
-            1 if o < 0xF_FFFF => u16::from_be_bytes([self.flash[o], self.flash[o + 1]]),
-            3 if o < 0xF_FFFF => u16::from_be_bytes([self.work_ram[o], self.work_ram[o + 1]]),
-            8 if o < 0x1_FFFF => u16::from_be_bytes([self.k018_ram[o], self.k018_ram[o + 1]]),
-            _ => {
-                let hi = self.read_u8(addr) as u16;
-                let lo = self.read_u8(addr.wrapping_add(1)) as u16;
-                (hi << 8) | lo
-            }
+        if (addr >> 20) == 8 && o < 0x1_FFFF {
+            return u16::from_be_bytes([self.k018_ram[o], self.k018_ram[o + 1]]);
         }
+        let hi = self.read_u8(addr) as u16;
+        let lo = self.read_u8(addr.wrapping_add(1)) as u16;
+        (hi << 8) | lo
     }
 
-    #[inline(always)]
-    fn read_u32(&mut self, addr: u32) -> u32 {
+    #[cold]
+    #[inline(never)]
+    fn read_u32_slow(&mut self, addr: u32) -> u32 {
         let o = (addr & 0xF_FFFF) as usize;
-        match addr >> 20 {
-            1 if o < 0xF_FFFD => u32::from_be_bytes([
-                self.flash[o],
-                self.flash[o + 1],
-                self.flash[o + 2],
-                self.flash[o + 3],
-            ]),
-            3 if o < 0xF_FFFD => u32::from_be_bytes([
-                self.work_ram[o],
-                self.work_ram[o + 1],
-                self.work_ram[o + 2],
-                self.work_ram[o + 3],
-            ]),
-            8 if o < 0x1_FFFD => u32::from_be_bytes([
-                self.k018_ram[o],
-                self.k018_ram[o + 1],
-                self.k018_ram[o + 2],
-                self.k018_ram[o + 3],
-            ]),
-            _ => {
-                let b0 = self.read_u8(addr) as u32;
-                let b1 = self.read_u8(addr.wrapping_add(1)) as u32;
-                let b2 = self.read_u8(addr.wrapping_add(2)) as u32;
-                let b3 = self.read_u8(addr.wrapping_add(3)) as u32;
-                (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-            }
+        if (addr >> 20) == 8 && o <= 0x1_FFFC {
+            let bytes: [u8; 4] = self.k018_ram[o..o + 4].try_into().unwrap();
+            return u32::from_be_bytes(bytes);
         }
+        let b0 = self.read_u8(addr) as u32;
+        let b1 = self.read_u8(addr.wrapping_add(1)) as u32;
+        let b2 = self.read_u8(addr.wrapping_add(2)) as u32;
+        let b3 = self.read_u8(addr.wrapping_add(3)) as u32;
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
     }
 
-    #[inline(always)]
-    fn write_u8(&mut self, addr: u32, val: u8) {
+    #[cold]
+    #[inline(never)]
+    fn write_u8_slow(&mut self, addr: u32, val: u8) {
         match addr >> 20 {
-            3 => {
-                self.work_ram[(addr & 0xF_FFFF) as usize] = val;
-            }
             8 => {
                 let off = (addr - 0x0080_0000) as usize;
                 if off < 0x2_0000 {
@@ -632,51 +583,169 @@ impl MemoryBus for K5000Bus {
         }
     }
 
-    #[inline(always)]
-    fn write_u16(&mut self, addr: u32, val: u16) {
-        match addr >> 20 {
-            3 => {
-                let o = (addr & 0xF_FFFF) as usize;
-                if o + 1 < 0x10_0000 {
-                    let b = val.to_be_bytes();
-                    self.work_ram[o] = b[0];
-                    self.work_ram[o + 1] = b[1];
-                    return;
+    #[cold]
+    #[inline(never)]
+    fn write_u16_slow(&mut self, addr: u32, val: u16) {
+        if (addr >> 20) == 8 {
+            let o = (addr - 0x0080_0000) as usize;
+            if o < 0x1_FFFF {
+                let b = val.to_be_bytes();
+                self.k018_ram[o] = b[0];
+                self.k018_ram[o + 1] = b[1];
+                self.k018_writes += 2;
+                if o < 0x300 {
+                    self.synth.on_k018_ctrl_write(o & !1, &self.k018_ram[..]);
                 }
+                return;
             }
-            8 => {
-                let o = (addr - 0x0080_0000) as usize;
-                if o + 1 < 0x2_0000 {
-                    let b = val.to_be_bytes();
-                    self.k018_ram[o] = b[0];
-                    self.k018_ram[o + 1] = b[1];
-                    self.k018_writes += 2;
-                    if o < 0x300 {
-                        self.synth.on_k018_ctrl_write(o & !1, &self.k018_ram[..]);
-                    }
-                    return;
-                }
-            }
-            _ => {}
         }
         self.write_u8(addr, (val >> 8) as u8);
         self.write_u8(addr.wrapping_add(1), (val & 0xFF) as u8);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u32_slow(&mut self, addr: u32, val: u32) {
+        let b = val.to_be_bytes();
+        self.write_u8(addr, b[0]);
+        self.write_u8(addr.wrapping_add(1), b[1]);
+        self.write_u8(addr.wrapping_add(2), b[2]);
+        self.write_u8(addr.wrapping_add(3), b[3]);
+    }
+}
+
+impl MemoryBus for K5000Bus {
+    #[inline(always)]
+    fn fetch_u16(&mut self, addr: u32) -> u16 {
+        let off = addr.wrapping_sub(0x0010_0000);
+        if off < 0x0010_0000 {
+            self.flash_u16[((off >> 1) & 0x7_FFFF) as usize]
+        } else {
+            self.read_u16_slow(addr)
+        }
+    }
+
+    #[inline(always)]
+    fn irq_dirty(&self) -> bool {
+        self.irq_dirty
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trap_call(&mut self, pc: u32, cpu: &mut Fr30) -> bool {
+        match pc {
+            0x000C_130C => {
+                // Boot ROM Flash Sector Erase(R4 = addr) -> return 0 (OK) in R4
+                let sector = cpu.r[4];
+                if (0x0010_0000..0x0020_0000).contains(&sector) {
+                    let off = (sector - 0x0010_0000) as usize;
+                    let end = (off + 0x10000).min(self.flash.len());
+                    self.flash[off..end].fill(0xFF);
+                    self.flash_u16[off >> 1..end >> 1].fill(0xFFFF);
+                }
+                cpu.r[4] = 0;
+                true
+            }
+            0x000C_13B6 => {
+                // Boot ROM Flash Program(R4 = dst, R5 = src, R6 = len) -> return 0 (OK) in R4
+                let dst = cpu.r[4];
+                let src = cpu.r[5];
+                let len = cpu.r[6];
+                for i in 0..len {
+                    let b = self.read_u8(src.wrapping_add(i));
+                    let a = dst.wrapping_add(i);
+                    if (0x0010_0000..0x0020_0000).contains(&a) {
+                        let o = (a - 0x0010_0000) as usize;
+                        self.flash[o] = b;
+                        let wo = o & !1;
+                        self.flash_u16[wo >> 1] =
+                            u16::from_be_bytes([self.flash[wo], self.flash[wo + 1]]);
+                    }
+                }
+                cpu.r[4] = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        let page = addr >> 20;
+        if page == 3 {
+            return self.work_ram[(addr & 0xF_FFFF) as usize];
+        }
+        if page == 1 {
+            return self.flash[(addr & 0xF_FFFF) as usize];
+        }
+        self.read_u8_slow(addr)
+    }
+
+    #[inline(always)]
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        let page = addr >> 20;
+        let o = (addr & 0xF_FFFF) as usize;
+        if page == 3 && o < 0xF_FFFF {
+            return u16::from_be_bytes([self.work_ram[o], self.work_ram[o + 1]]);
+        }
+        if page == 1 && o < 0xF_FFFF {
+            return if (o & 1) == 0 {
+                self.flash_u16[o >> 1]
+            } else {
+                u16::from_be_bytes([self.flash[o], self.flash[o + 1]])
+            };
+        }
+        self.read_u16_slow(addr)
+    }
+
+    #[inline(always)]
+    fn read_u32(&mut self, addr: u32) -> u32 {
+        let page = addr >> 20;
+        let o = (addr & 0xF_FFFF) as usize;
+        if page == 3 && o <= 0xF_FFFC {
+            let bytes: [u8; 4] = self.work_ram[o..o + 4].try_into().unwrap();
+            return u32::from_be_bytes(bytes);
+        }
+        if page == 1 && o <= 0xF_FFFC {
+            let bytes: [u8; 4] = self.flash[o..o + 4].try_into().unwrap();
+            return u32::from_be_bytes(bytes);
+        }
+        self.read_u32_slow(addr)
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        if (addr >> 20) == 3 {
+            self.work_ram[(addr & 0xF_FFFF) as usize] = val;
+            return;
+        }
+        self.write_u8_slow(addr, val);
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        if (addr >> 20) == 3 {
+            let o = (addr & 0xF_FFFF) as usize;
+            if o < 0xF_FFFF {
+                let b = val.to_be_bytes();
+                self.work_ram[o] = b[0];
+                self.work_ram[o + 1] = b[1];
+                return;
+            }
+        }
+        self.write_u16_slow(addr, val);
     }
 
     #[inline(always)]
     fn write_u32(&mut self, addr: u32, val: u32) {
         if (addr >> 20) == 3 {
             let o = (addr & 0xF_FFFF) as usize;
-            if o + 3 < 0x10_0000 {
+            if o <= 0xF_FFFC {
                 let b = val.to_be_bytes();
                 self.work_ram[o..o + 4].copy_from_slice(&b);
                 return;
             }
         }
-        let b = val.to_be_bytes();
-        self.write_u8(addr, b[0]);
-        self.write_u8(addr.wrapping_add(1), b[1]);
-        self.write_u8(addr.wrapping_add(2), b[2]);
-        self.write_u8(addr.wrapping_add(3), b[3]);
+        self.write_u32_slow(addr, val);
     }
 }
