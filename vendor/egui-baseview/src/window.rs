@@ -370,8 +370,12 @@ where
 
             self.repaint_after = None;
         } else if let Some(repaint_after) = now.checked_add(viewport_output.repaint_delay) {
-            // Schedule to repaint after the requested time has elapsed.
-            self.repaint_after = Some(repaint_after);
+            // Keep the earliest scheduled deadline so subsequent 60/120 Hz display-link ticks
+            // don't push `repaint_after` forward indefinitely and freeze ambient animations.
+            self.repaint_after = Some(match self.repaint_after {
+                Some(existing) => existing.min(repaint_after),
+                None => repaint_after,
+            });
         }
 
         for command in full_output.platform_output.commands {
