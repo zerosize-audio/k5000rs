@@ -346,9 +346,11 @@ fn worker_main(
     let mut pending_midi: Option<MidiEvent> = None;
     let mut block = [(0.0f32, 0.0f32); BLOCK_FRAMES];
 
-    // Rolling speed telemetry window
+    // Rolling speed telemetry window (debounced to 500 ms so the RT readout stays steady)
     let mut speed_wall = Duration::ZERO;
     let mut speed_frames: u64 = 0;
+    let mut speed_last_pub = Instant::now();
+    let mut telem_frames: u64 = 0;
 
     loop {
         // 1. Drain control queue (SysEx, program load, ROM rebuild, firmware reload)
@@ -608,15 +610,26 @@ fn worker_main(
         }
         produced_frames += BLOCK_FRAMES as u64;
 
-        // Update telemetry every ~8 blocks (~5.8 ms)
+        // Accumulate RT speed over a 500 ms window (with an immediate initial reading once 256 frames finish)
         speed_wall += t0.elapsed();
         speed_frames += BLOCK_FRAMES as u64;
-        if speed_frames >= 256 {
+        telem_frames += BLOCK_FRAMES as u64;
+
+        let rt_unset = shared.rt_speed_x100.load(Ordering::Relaxed) == 0;
+        if (rt_unset && speed_frames >= 256)
+            || (speed_frames >= 256 && speed_last_pub.elapsed() >= Duration::from_millis(500))
+        {
             let audio_secs = speed_frames as f64 / NATIVE_SAMPLE_RATE as f64;
             let wall_secs = speed_wall.as_secs_f64().max(1e-6);
             let rt = ((audio_secs / wall_secs) * 100.0).min(9999.0) as u32;
             shared.rt_speed_x100.store(rt, Ordering::Relaxed);
+            speed_wall = Duration::ZERO;
+            speed_frames = 0;
+            speed_last_pub = Instant::now();
+        }
 
+        // Update voice/peak/I2C telemetry every ~8 blocks (~5.8 ms)
+        if telem_frames >= 256 {
             let mut add_v = 0u32;
             let mut pcm_v = 0u32;
             for v in &bus.synth.voices {
@@ -642,8 +655,7 @@ fn worker_main(
                 Ordering::Relaxed,
             );
 
-            speed_wall = Duration::ZERO;
-            speed_frames = 0;
+            telem_frames = 0;
         }
     }
 }
