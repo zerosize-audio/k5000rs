@@ -624,3 +624,45 @@ fn verify_reverb_hicut_and_reverse_reverb() {
     let (e_rev, _) = measure_hf(&wram);
     assert!(e_rev > 0.01, "Reverse reverb (type 9) must produce multi-tap output: e={e_rev}");
 }
+
+#[test]
+fn verify_multiple_pcm_wave_changes_on_silicon() {
+    let Some(fw_path) = find_firmware_path() else {
+        return;
+    };
+    let fw = fs::read(&fw_path).expect("STMATE.SYS");
+    let built = k5000_rs::rom_builder::build_cc0_rom(&fw, None);
+
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw, 44100.0);
+    bus.load_boot_rom(&built.boot_rom);
+    bus.load_pcm_rom(&built.pcm_rom);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cycles(&mut cpu, &mut bus, 25_000_000);
+
+    let mut seen_addrs = std::collections::HashSet::new();
+    for &wid in &[341u16, 358, 396, 405, 424, 463] {
+        let hi = ((wid >> 7) & 0x07) as u8;
+        let lo = (wid & 0x7F) as u8;
+        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0, 0x00, 0x1C, hi, lo, 0xF7]);
+        step_cycles(&mut cpu, &mut bus, 2_000_000);
+        bus.push_midi(&[0xB0, 123, 0]);
+        step_cycles(&mut cpu, &mut bus, 800_000);
+        bus.synth.reset_voices();
+        bus.push_midi(&[0x90, 60, 100]);
+        step_cycles(&mut cpu, &mut bus, 1_500_000);
+
+        let off = 0x5250E;
+        let wram_w = ((bus.work_ram[off + 28] as u16) << 7) | (bus.work_ram[off + 29] as u16);
+        assert_eq!(wram_w, wid, "STMATE.SYS must accept Single PCM wave {wid}");
+        let pcm_addr = bus
+            .synth
+            .voices
+            .iter()
+            .find(|v| v.active && !v.is_additive)
+            .map(|v| v.pcm_addr)
+            .expect("PCM voice must trigger");
+        seen_addrs.insert(pcm_addr);
+    }
+    assert_eq!(seen_addrs.len(), 6, "All 6 consecutive S/R/W PCM wave changes must switch to distinct PCM ROM addresses");
+}

@@ -432,10 +432,18 @@ impl Gui {
     }
 
     pub(crate) fn set_source_wave(&mut self, src: usize, wave_id: u16) {
-        if src < 6 && self.patch.sources[src].wave_id() != wave_id {
-            self.patch.sources[src].set_wave_id(wave_id);
+        // Kawai K5000W OS v4.03 (STMATE.SYS @ 0x00138762) restricts Single Patch PCM waves to
+        // the 123 S/R/W Synthesizer waves (341..=463, Kawai #342..#464) plus 512 (ADDITIVE).
+        // Waves 0..=340 are GM Bank B only and are clamped to 341 by STMATE.SYS.
+        let hw_wave = if wave_id == 512 {
+            512
+        } else {
+            wave_id.clamp(341, 463)
+        };
+        if src < 6 && self.patch.sources[src].wave_id() != hw_wave {
+            self.patch.sources[src].set_wave_id(hw_wave);
             self.shared
-                .push_control(Control::SendSysex(sysex_source_wave(src as u8, wave_id).to_vec()));
+                .push_control(Control::SendSysex(sysex_source_wave(src as u8, hw_wave).to_vec()));
             self.persist_patch();
         }
     }

@@ -249,7 +249,12 @@ impl Gui {
 
         cx.caption(pos2(rx, 142.0), &format!("SELECTED SLOT  ·  INDEX {} (#{:03})", w, w + 1), MUTED);
         cx.text(pos2(rx, 168.0), Align2::LEFT_TOP, &wave_name(w).to_uppercase(), 24.0, INK, false, 0.8);
-        cx.text(pos2(rx, 200.0), Align2::LEFT_TOP, &format!("CATEGORY: {}", wave_group_name(w)), 11.5, MUTED, true, 1.6);
+        let cat_note = if w < 341 {
+            format!("CATEGORY: {}  ·  GM BANK B ONLY (SINGLE PATCHES USE #342–#464)", wave_group_name(w))
+        } else {
+            format!("CATEGORY: {}  ·  K5000 SINGLE SYNTH PCM", wave_group_name(w))
+        };
+        cx.text(pos2(rx, 200.0), Align2::LEFT_TOP, &cat_note, 10.5, MUTED, true, 1.2);
 
         // Waveform Preview Box
         let wf_r = Rect::from_min_size(pos2(rx, 232.0), vec2(rw, 112.0));

@@ -236,9 +236,9 @@ impl Gui {
             if sc == 0 || sc == 1 {
                 // Source pitch, wave, level & pan
                 if !is_add {
-                    // Pick a musical wave from S/R/W tonal/cyclic waves (391..423) or full 0..463 at higher amounts
+                    // Pick a musical wave from the 123 K5000 S/R/W Single PCM waves (341..=463)
                     let w = if amt > 0.55 {
-                        self.rng.range(0, 463) as u16
+                        self.rng.range(341, 463) as u16
                     } else {
                         self.rng.range(391, 423) as u16
                     };
@@ -562,7 +562,7 @@ impl Gui {
         cx.text(pos2(50.0, 190.0), Align2::LEFT_TOP, &sub, 11.5, MUTED, true, 1.8);
 
         if !is_add {
-            if cx.button(Rect::from_min_size(pos2(948.0, 148.0), vec2(284.0, BUTTON_H)), if self.wave_picker_open { "CLOSE WAVE CATALOG" } else { "BROWSE 464 PCM WAVES..." }, true, "src-wave-pick") {
+            if cx.button(Rect::from_min_size(pos2(948.0, 148.0), vec2(284.0, BUTTON_H)), if self.wave_picker_open { "CLOSE WAVE CATALOG" } else { "BROWSE 123 PCM WAVES..." }, true, "src-wave-pick") {
                 self.wave_picker_open = !self.wave_picker_open;
             }
         } else if cx.button(Rect::from_min_size(pos2(948.0, 148.0), vec2(284.0, BUTTON_H)), "OPEN 64-HARMONIC EDITOR →", true, "src-go-harm") {
@@ -716,7 +716,23 @@ impl Gui {
                     self.src = i;
                 }
             } else {
-                cx.text(pos2(x + 12.0, rect.min.y + 56.0), Align2::LEFT_CENTER, "INACTIVE", 11.5, MUTED, true, 1.5);
+                cx.text(pos2(x + 12.0, rect.min.y + 52.0), Align2::LEFT_CENTER, "INACTIVE", 11.5, MUTED, true, 1.5);
+                cx.text(
+                    pos2(x + 12.0, rect.min.y + 82.0),
+                    Align2::LEFT_CENTER,
+                    if r.hovered() { "+ ACTIVATE SOURCE" } else { "CLICK TO ADD" },
+                    10.5,
+                    if r.hovered() { ACCENT } else { MUTED },
+                    true,
+                    1.2,
+                );
+                if r.clicked() {
+                    let next_count = (i + 1).clamp(1, 6) as u8;
+                    self.set_common(11, next_count);
+                    let mask = self.patch.common.src_enable_mask() | ((1u8 << next_count) - 1);
+                    self.set_common(12, mask);
+                    self.src = i;
+                }
             }
         }
 
@@ -734,7 +750,7 @@ impl Gui {
         ui.painter().rect(panel, CornerRadius::same(6), BG, st(1.5, INK), StrokeKind::Inside);
 
         let mut fg = Cx { ui: &mut ui, setter: None };
-        fg.caption(pos2(panel.min.x + 24.0, panel.min.y + 20.0), "KAWAI K5000W 464-WAVE PCM CATALOG  (CLICK TO SELECT)", INK);
+        fg.caption(pos2(panel.min.x + 24.0, panel.min.y + 20.0), "KAWAI K5000W SINGLE SYNTH PCM CATALOG  (123 S/R/W WAVES · #342–#464)", INK);
         if fg.button(Rect::from_min_size(pos2(panel.max.x - 108.0, panel.min.y + 12.0), vec2(88.0, BUTTON_H)), "CLOSE", false, "wp-close") {
             self.wave_picker_open = false;
         }
@@ -749,7 +765,8 @@ impl Gui {
 
         let q = self.wave_search.to_ascii_lowercase();
         let cur_w = self.patch.sources[s].wave_id() as usize;
-        let matches: Vec<usize> = (0..WAVE_NAMES.len())
+        // STMATE.SYS Single patches accept only the 123 S/R/W synth waves (indices 341..464, Kawai #342..#464).
+        let matches: Vec<usize> = (341..WAVE_NAMES.len())
             .filter(|&i| q.is_empty() || WAVE_NAMES[i].to_ascii_lowercase().contains(&q) || format!("{}", i + 1).contains(&q))
             .collect();
 
