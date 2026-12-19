@@ -1,4 +1,6 @@
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use baseview::{
     Event, EventStatus, PhySize, Window, WindowHandle, WindowHandler, WindowOpenOptions,
@@ -10,6 +12,62 @@ use keyboard_types::Modifiers;
 use raw_window_handle::HasRawWindowHandle;
 
 use crate::{renderer::Renderer, GraphicsConfig};
+
+/// Shared bridge allowing host plugin wrappers (e.g. VST3 `IPlugView::onKeyDown`) to query
+/// whether egui currently wants keyboard input and inject translated keyboard events when a host
+/// intercepts keys before the native view receives them.
+#[derive(Default)]
+pub struct KeyboardBridge {
+    wants_keyboard: AtomicBool,
+    events: Mutex<Vec<egui::Event>>,
+    last_push: Mutex<Option<Instant>>,
+}
+
+impl KeyboardBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn wants_keyboard(&self) -> bool {
+        self.wants_keyboard.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_wants_keyboard(&self, wants: bool) {
+        self.wants_keyboard.store(wants, Ordering::Release);
+    }
+
+    pub fn push_events(&self, mut new_events: Vec<egui::Event>) {
+        if new_events.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.events.lock() {
+            guard.append(&mut new_events);
+        }
+        if let Ok(mut ts) = self.last_push.lock() {
+            *ts = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn pushed_within(&self, window: Duration) -> bool {
+        self.last_push
+            .lock()
+            .ok()
+            .and_then(|ts| *ts)
+            .is_some_and(|t| t.elapsed() < window)
+    }
+
+    pub(crate) fn drain(&self, out: &mut Vec<egui::Event>) -> bool {
+        if let Ok(mut guard) = self.events.lock() {
+            if guard.is_empty() {
+                return false;
+            }
+            out.append(&mut guard);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub struct Queue<'a> {
     bg_color: &'a mut Rgba,
@@ -100,6 +158,8 @@ where
     bg_color: Rgba,
     close_requested: bool,
     repaint_after: Option<Instant>,
+    keyboard_bridge: Option<Arc<KeyboardBridge>>,
+    had_keyboard_input: bool,
 }
 
 impl<State, U> EguiWindow<State, U>
@@ -112,6 +172,7 @@ where
         window: &mut baseview::Window<'_>,
         open_settings: OpenSettings,
         graphics_config: GraphicsConfig,
+        keyboard_bridge: Option<Arc<KeyboardBridge>>,
         mut build: B,
         update: U,
         mut state: State,
@@ -201,6 +262,8 @@ where
             bg_color,
             close_requested,
             repaint_after: Some(start_time),
+            keyboard_bridge,
+            had_keyboard_input: false,
         }
     }
 
@@ -215,8 +278,26 @@ where
     /// application and build the UI.
     pub fn open_parented<P, B>(
         parent: &P,
+        settings: WindowOpenOptions,
+        graphics_config: GraphicsConfig,
+        state: State,
+        build: B,
+        update: U,
+    ) -> WindowHandle
+    where
+        P: HasRawWindowHandle,
+        B: FnMut(&egui::Context, &mut Queue, &mut State),
+        B: 'static + Send,
+    {
+        Self::open_parented_with_bridge(parent, settings, graphics_config, None, state, build, update)
+    }
+
+    /// Open a new child window with an optional [`KeyboardBridge`] for host-forwarded key events.
+    pub fn open_parented_with_bridge<P, B>(
+        parent: &P,
         #[allow(unused_mut)] mut settings: WindowOpenOptions,
         graphics_config: GraphicsConfig,
+        keyboard_bridge: Option<Arc<KeyboardBridge>>,
         state: State,
         build: B,
         update: U,
@@ -237,7 +318,15 @@ where
             parent,
             settings,
             move |window: &mut baseview::Window<'_>| -> EguiWindow<State, U> {
-                EguiWindow::new(window, open_settings, graphics_config, build, update, state)
+                EguiWindow::new(
+                    window,
+                    open_settings,
+                    graphics_config,
+                    keyboard_bridge,
+                    build,
+                    update,
+                    state,
+                )
             },
         )
     }
@@ -270,7 +359,7 @@ where
         Window::open_blocking(
             settings,
             move |window: &mut baseview::Window<'_>| -> EguiWindow<State, U> {
-                EguiWindow::new(window, open_settings, graphics_config, build, update, state)
+                EguiWindow::new(window, open_settings, graphics_config, None, build, update, state)
             },
         )
     }
@@ -284,7 +373,17 @@ where
     fn update_modifiers(&mut self, modifiers: &Modifiers) {
         self.egui_input.modifiers.alt = !(*modifiers & Modifiers::ALT).is_empty();
         self.egui_input.modifiers.shift = !(*modifiers & Modifiers::SHIFT).is_empty();
-        self.egui_input.modifiers.command = !(*modifiers & Modifiers::CONTROL).is_empty();
+        self.egui_input.modifiers.ctrl = !(*modifiers & Modifiers::CONTROL).is_empty();
+        #[cfg(target_os = "macos")]
+        {
+            let cmd = !(*modifiers & Modifiers::META).is_empty();
+            self.egui_input.modifiers.mac_cmd = cmd;
+            self.egui_input.modifiers.command = cmd;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.egui_input.modifiers.command = self.egui_input.modifiers.ctrl;
+        }
     }
 }
 
@@ -300,6 +399,12 @@ where
         };
 
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
+        // Drain any host-forwarded keyboard events (e.g. VST3 IPlugView::onKeyDown).
+        if let Some(bridge) = &self.keyboard_bridge {
+            if bridge.drain(&mut self.egui_input.events) {
+                self.repaint_after = Some(Instant::now());
+            }
+        }
         // In zoomed points: egui lays out at native pixels per point times its zoom factor.
         self.egui_input.screen_rect = Some(calculate_screen_rect(
             self.physical_size,
@@ -408,22 +513,31 @@ where
             window.set_mouse_cursor(cursor_icon);
         }
 
-        // A temporary workaround for keyboard input not working sometimes in Windows.
-        // See https://github.com/BillyDM/egui-baseview/issues/20
-        #[cfg(feature = "windows_keyboard_workaround")]
-        {
-            #[cfg(target_os = "windows")]
-            {
-                if !full_output.platform_output.events.is_empty()
-                    || full_output.platform_output.ime.is_some()
-                {
-                    window.focus();
-                }
+        let wants_kb =
+            self.egui_ctx.wants_keyboard_input() || full_output.platform_output.ime.is_some();
+        if let Some(bridge) = &self.keyboard_bridge {
+            bridge.set_wants_keyboard(wants_kb);
+        }
+
+        // On macOS, baseview's mouseDown does not call makeFirstResponder, so clicking back into
+        // an embedded plugin view inside a DAW (e.g. REAPER's FX chain) leaves the host view as
+        // firstResponder and drops all keystrokes. Claim firstResponder whenever a text field
+        // becomes active, and keep Windows' existing focus workaround as well.
+        #[cfg(target_os = "macos")]
+        if wants_kb && !self.had_keyboard_input {
+            window.focus();
+            if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
+                vp.focused = Some(true);
             }
         }
+        #[cfg(all(target_os = "windows", feature = "windows_keyboard_workaround"))]
+        if !full_output.platform_output.events.is_empty() || wants_kb {
+            window.focus();
+        }
+        self.had_keyboard_input = wants_kb;
     }
 
-    fn on_event(&mut self, _window: &mut Window, event: Event) -> EventStatus {
+    fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
         match &event {
             baseview::Event::Mouse(event) => match event {
                 baseview::MouseEvent::CursorMoved {
@@ -438,6 +552,19 @@ where
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
+
+                    // Ensure our embedded NSView reclaims firstResponder on click in macOS DAWs
+                    // (e.g. REAPER FX chain), so text fields receive keyDown and show their caret.
+                    #[cfg(target_os = "macos")]
+                    if !window.has_focus() {
+                        window.focus();
+                        if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
+                            vp.focused = Some(true);
+                        }
+                        self.egui_input
+                            .events
+                            .push(egui::Event::WindowFocused(true));
+                    }
 
                     if let Some(pos) = self.pointer_pos_in_points {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
@@ -529,6 +656,22 @@ where
                     _ => (),
                 }
 
+                if !self.egui_ctx.wants_keyboard_input() {
+                    // Let unhandled keys (e.g. Spacebar transport, DAW shortcuts) bubble up to
+                    // the host window when no text field is focused.
+                    return EventStatus::Ignored;
+                }
+
+                // If the host already delivered this key via VST3 IPlugView::onKeyDown within the
+                // same event tick, avoid double-inserting the character.
+                if self
+                    .keyboard_bridge
+                    .as_ref()
+                    .is_some_and(|b| b.pushed_within(Duration::from_millis(8)))
+                {
+                    return EventStatus::Captured;
+                }
+
                 if let Some(key) = crate::translate::translate_virtual_key(&event.key) {
                     self.egui_input.events.push(egui::Event::Key {
                         key,
@@ -567,6 +710,7 @@ where
                         }
                     }
                 }
+                self.repaint_after = Some(Instant::now());
             }
             baseview::Event::Window(event) => match event {
                 baseview::WindowEvent::Resized(window_info) => {

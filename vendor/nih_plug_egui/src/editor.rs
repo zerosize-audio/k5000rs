@@ -7,8 +7,8 @@ use baseview::gl::GlConfig;
 use baseview::PhySize;
 use baseview::{Size, WindowHandle, WindowOpenOptions, WindowScalePolicy};
 use crossbeam::atomic::AtomicCell;
-use egui_baseview::egui::Context;
-use egui_baseview::EguiWindow;
+use egui_baseview::egui::{Context, Event as EguiEvent, Key as EguiKey, Modifiers as EguiModifiers};
+use egui_baseview::{EguiWindow, KeyboardBridge};
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use parking_lot::RwLock;
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
@@ -29,6 +29,9 @@ pub(crate) struct EguiEditor<T> {
     /// The scaling factor reported by the host, if any. On macOS this will never be set and we
     /// should use the system scaling factor instead.
     pub(crate) scaling_factor: AtomicCell<Option<f32>>,
+
+    /// Shared keyboard bridge for host-forwarded VST3 `onKeyDown` / `onKeyUp` events.
+    pub(crate) keyboard_bridge: Arc<KeyboardBridge>,
 }
 
 /// This version of `baseview` uses a different version of `raw_window_handle than NIH-plug, so we
@@ -73,7 +76,7 @@ where
 
         let (unscaled_width, unscaled_height) = self.egui_state.size();
         let scaling_factor = self.scaling_factor.load();
-        let window = EguiWindow::open_parented(
+        let window = EguiWindow::open_parented_with_bridge(
             &ParentWindowHandleAdapter(parent),
             WindowOpenOptions {
                 title: String::from("egui window"),
@@ -102,6 +105,7 @@ where
                 }),
             },
             Default::default(),
+            Some(self.keyboard_bridge.clone()),
             state,
             move |egui_ctx, _queue, state| build(egui_ctx, &mut state.write()),
             move |egui_ctx, queue, state| {
@@ -176,6 +180,163 @@ where
     fn param_values_changed(&self) {
         // Same
     }
+
+    fn on_key_down(&self, key: u16, key_code: i16, modifiers: i16) -> bool {
+        if !self.keyboard_bridge.wants_keyboard() {
+            return false;
+        }
+        let events = translate_vst3_key(key, key_code, modifiers, true);
+        if events.is_empty() {
+            return false;
+        }
+        self.keyboard_bridge.push_events(events);
+        true
+    }
+
+    fn on_key_up(&self, key: u16, key_code: i16, modifiers: i16) -> bool {
+        if !self.keyboard_bridge.wants_keyboard() {
+            return false;
+        }
+        let events = translate_vst3_key(key, key_code, modifiers, false);
+        if events.is_empty() {
+            return false;
+        }
+        self.keyboard_bridge.push_events(events);
+        true
+    }
+}
+
+/// Translate Steinberg VST3 `IPlugView::onKeyDown` / `onKeyUp` arguments into `egui::Event`s.
+fn translate_vst3_key(key: u16, key_code: i16, modifiers: i16, pressed: bool) -> Vec<EguiEvent> {
+    let shift = (modifiers & 1) != 0;
+    let alt = (modifiers & 2) != 0;
+    let cmd = (modifiers & 4) != 0;
+    let ctrl = (modifiers & 8) != 0;
+    let egui_mods = EguiModifiers {
+        alt,
+        ctrl,
+        shift,
+        mac_cmd: cfg!(target_os = "macos") && cmd,
+        command: if cfg!(target_os = "macos") { cmd } else { ctrl },
+    };
+
+    let mut out = Vec::new();
+    let ch = char::from_u32(key as u32).filter(|&c| c >= ' ' && c != '\x7f');
+
+    let egui_key = match key_code {
+        1 => Some(EguiKey::Backspace), // KEY_BACK
+        2 => Some(EguiKey::Tab),       // KEY_TAB
+        4 | 19 => Some(EguiKey::Enter), // KEY_RETURN | KEY_ENTER
+        6 => Some(EguiKey::Escape),    // KEY_ESCAPE
+        7 => Some(EguiKey::Space),     // KEY_SPACE
+        8 | 16 => Some(EguiKey::PageDown), // KEY_NEXT | KEY_PAGEDOWN
+        9 => Some(EguiKey::End),       // KEY_END
+        10 => Some(EguiKey::Home),     // KEY_HOME
+        11 => Some(EguiKey::ArrowLeft),
+        12 => Some(EguiKey::ArrowUp),
+        13 => Some(EguiKey::ArrowRight),
+        14 => Some(EguiKey::ArrowDown),
+        15 => Some(EguiKey::PageUp),
+        21 => Some(EguiKey::Insert),
+        22 => Some(EguiKey::Delete),
+        24 => Some(EguiKey::Num0),
+        25 => Some(EguiKey::Num1),
+        26 => Some(EguiKey::Num2),
+        27 => Some(EguiKey::Num3),
+        28 => Some(EguiKey::Num4),
+        29 => Some(EguiKey::Num5),
+        30 => Some(EguiKey::Num6),
+        31 => Some(EguiKey::Num7),
+        32 => Some(EguiKey::Num8),
+        33 => Some(EguiKey::Num9),
+        35 => Some(EguiKey::Plus),
+        37 => Some(EguiKey::Minus),
+        38 => Some(EguiKey::Period),
+        39 => Some(EguiKey::Slash),
+        _ => ch.and_then(|c| match c.to_ascii_lowercase() {
+            ' ' => Some(EguiKey::Space),
+            '-' => Some(EguiKey::Minus),
+            '+' => Some(EguiKey::Plus),
+            '=' => Some(EguiKey::Equals),
+            '.' => Some(EguiKey::Period),
+            ',' => Some(EguiKey::Comma),
+            '/' => Some(EguiKey::Slash),
+            ';' => Some(EguiKey::Semicolon),
+            ':' => Some(EguiKey::Colon),
+            '0' => Some(EguiKey::Num0),
+            '1' => Some(EguiKey::Num1),
+            '2' => Some(EguiKey::Num2),
+            '3' => Some(EguiKey::Num3),
+            '4' => Some(EguiKey::Num4),
+            '5' => Some(EguiKey::Num5),
+            '6' => Some(EguiKey::Num6),
+            '7' => Some(EguiKey::Num7),
+            '8' => Some(EguiKey::Num8),
+            '9' => Some(EguiKey::Num9),
+            'a' => Some(EguiKey::A),
+            'b' => Some(EguiKey::B),
+            'c' => Some(EguiKey::C),
+            'd' => Some(EguiKey::D),
+            'e' => Some(EguiKey::E),
+            'f' => Some(EguiKey::F),
+            'g' => Some(EguiKey::G),
+            'h' => Some(EguiKey::H),
+            'i' => Some(EguiKey::I),
+            'j' => Some(EguiKey::J),
+            'k' => Some(EguiKey::K),
+            'l' => Some(EguiKey::L),
+            'm' => Some(EguiKey::M),
+            'n' => Some(EguiKey::N),
+            'o' => Some(EguiKey::O),
+            'p' => Some(EguiKey::P),
+            'q' => Some(EguiKey::Q),
+            'r' => Some(EguiKey::R),
+            's' => Some(EguiKey::S),
+            't' => Some(EguiKey::T),
+            'u' => Some(EguiKey::U),
+            'v' => Some(EguiKey::V),
+            'w' => Some(EguiKey::W),
+            'x' => Some(EguiKey::X),
+            'y' => Some(EguiKey::Y),
+            'z' => Some(EguiKey::Z),
+            _ => None,
+        }),
+    };
+
+    if let Some(ek) = egui_key {
+        out.push(EguiEvent::Key {
+            key: ek,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui_mods,
+        });
+    }
+
+    if pressed && !egui_mods.ctrl && !egui_mods.command {
+        let text_ch = ch.or_else(|| match key_code {
+            7 => Some(' '),
+            24..=33 => char::from_digit((key_code - 24) as u32, 10),
+            35 => Some('+'),
+            37 => Some('-'),
+            38 => Some('.'),
+            39 => Some('/'),
+            _ => None,
+        });
+        if let Some(c) = text_ch {
+            out.push(EguiEvent::Text(c.to_string()));
+        }
+    } else if pressed && egui_mods.command {
+        if let Some(c) = ch.map(|c| c.to_ascii_lowercase()) {
+            match c {
+                'x' => out.push(EguiEvent::Cut),
+                'c' => out.push(EguiEvent::Copy),
+                _ => {}
+            }
+        }
+    }
+
+    out
 }
 
 /// The window handle used for [`EguiEditor`].

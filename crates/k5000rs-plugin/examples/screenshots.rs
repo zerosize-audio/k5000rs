@@ -402,6 +402,58 @@ fn main() {
         capture_page(&mut gl, &mut snap, &out_dir, name, 2.0 + idx as f64 * 0.5);
     }
 
+    if only_slug.as_deref() == Some("entry") {
+        snap.set_page(Page::Home);
+        let p = nih_plug_egui::egui::pos2(261.0, 694.0); // E2 RESONANCE dial center
+        let mut t = 10.0;
+        let frames: Vec<Vec<nih_plug_egui::egui::Event>> = vec![
+            vec![],
+            vec![nih_plug_egui::egui::Event::PointerMoved(p)],
+            vec![nih_plug_egui::egui::Event::PointerButton {
+                pos: p,
+                button: nih_plug_egui::egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: nih_plug_egui::egui::Modifiers::NONE,
+            }],
+            vec![nih_plug_egui::egui::Event::PointerButton {
+                pos: p,
+                button: nih_plug_egui::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: nih_plug_egui::egui::Modifiers::NONE,
+            }],
+            vec![nih_plug_egui::egui::Event::PointerButton {
+                pos: p,
+                button: nih_plug_egui::egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: nih_plug_egui::egui::Modifiers::NONE,
+            }],
+            vec![nih_plug_egui::egui::Event::PointerButton {
+                pos: p,
+                button: nih_plug_egui::egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: nih_plug_egui::egui::Modifiers::NONE,
+            }],
+            vec![],
+            vec![],
+        ];
+        let mut final_out = None;
+        let last = frames.len() - 1;
+        for (i, evs) in frames.into_iter().enumerate() {
+            t += 0.04;
+            let out = snap.run_frame_events(t, NATIVE_PPP, evs);
+            let prims = snap.ctx().tessellate(out.shapes, out.pixels_per_point);
+            let rgba = gl.paint_and_read(&prims, &out.textures_delta, out.pixels_per_point);
+            if i == last {
+                final_out = Some(rgba);
+            }
+        }
+        let w = (EDITOR_SIZE.0 as f32 * NATIVE_PPP) as u32;
+        let h = (EDITOR_SIZE.1 as f32 * NATIVE_PPP) as u32;
+        let path = out_dir.join("home_entry.png");
+        save_png(&path, w, h, final_out.as_ref().unwrap());
+        println!("Saved {}", path.display());
+    }
+
     drop(engine);
     println!("Screenshots rendered cleanly to {}", out_dir.display());
 }

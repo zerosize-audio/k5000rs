@@ -123,7 +123,10 @@ impl Gui {
             search_r,
             egui::TextEdit::singleline(&mut self.rom_search)
                 .hint_text("Search wave # or name...")
-                .font(egui::FontId::monospace(12.5)),
+                .font(egui::FontId::monospace(12.5))
+                .vertical_align(egui::Align::Center)
+                .min_size(search_r.size())
+                .margin(egui::Margin::symmetric(8, 0)),
         );
 
         let q = self.rom_search.to_ascii_lowercase();

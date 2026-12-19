@@ -481,7 +481,15 @@ impl Gui {
         // Inline Patch Rename
         if let Some(ref mut editing) = self.renaming {
             let edit_r = Rect::from_min_size(pos2(rx, 480.0), vec2(230.0, 32.0));
-            cx.ui.put(edit_r, egui::TextEdit::singleline(editing).char_limit(8).font(egui::FontId::monospace(15.0)));
+            cx.ui.put(
+                edit_r,
+                egui::TextEdit::singleline(editing)
+                    .char_limit(8)
+                    .font(egui::FontId::monospace(15.0))
+                    .vertical_align(egui::Align::Center)
+                    .min_size(edit_r.size())
+                    .margin(egui::Margin::symmetric(8, 0)),
+            );
             let done_click = cx.button(Rect::from_min_size(pos2(rx + 242.0, 480.0), vec2(112.0, BUTTON_H)), "APPLY", true, "prog-ren-ok");
             let enter = cx.ui.input(|i| i.key_pressed(egui::Key::Enter));
             if done_click || enter {
@@ -842,7 +850,10 @@ impl Gui {
             search_r,
             egui::TextEdit::singleline(&mut self.wave_search)
                 .hint_text("Filter wave name (e.g. Saw, Texture, PWM, Bass)...")
-                .font(egui::FontId::monospace(13.0)),
+                .font(egui::FontId::monospace(13.0))
+                .vertical_align(egui::Align::Center)
+                .min_size(search_r.size())
+                .margin(egui::Margin::symmetric(8, 0)),
         );
 
         let q = self.wave_search.to_ascii_lowercase();

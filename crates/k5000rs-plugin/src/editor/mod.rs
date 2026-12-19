@@ -1073,8 +1073,15 @@ pub fn setup_context(ctx: &egui::Context) {
         s.visuals.panel_fill = BG;
         s.visuals.window_fill = BG;
         s.visuals.override_text_color = Some(INK);
-        s.visuals.extreme_bg_color = BG_PANEL;
-        s.visuals.selection.bg_fill = ACCENT.linear_multiply(0.35);
+        s.visuals.extreme_bg_color = Color32::from_rgb(0xE4, 0xE7, 0xEC);
+        s.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x14, 48);
+        s.visuals.selection.stroke = st(1.5, INK);
+        s.visuals.widgets.inactive.bg_stroke = st(1.0, line_ink(0.45));
+        s.visuals.widgets.hovered.bg_stroke = st(1.0, INK);
+        s.visuals.widgets.active.bg_stroke = st(1.5, INK);
+        s.visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
+        s.visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
+        s.visuals.widgets.active.corner_radius = CornerRadius::same(3);
         s.visuals.text_cursor.stroke = st(1.5, INK);
     });
 }
@@ -1518,6 +1525,9 @@ impl Cx<'_> {
         let mut ui = self
             .ui
             .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
+        if e.bad {
+            ui.visuals_mut().selection.stroke = st(1.5, BAD);
+        }
         ui.painter()
             .rect_filled(field.expand(2.0), CornerRadius::same(3), BG);
         let edit_id = key.with((ENTRY, "edit"));
@@ -1529,6 +1539,14 @@ impl Cx<'_> {
                 .font(FontId::monospace(16.0))
                 .text_color(if e.bad { BAD } else { INK })
                 .horizontal_align(egui::Align::Center)
+                .vertical_align(egui::Align::Center)
+                .min_size(field.size())
+                .margin(egui::Margin {
+                    left: 6,
+                    right: 6,
+                    top: 5,
+                    bottom: 3,
+                })
                 .char_limit(16)
                 .frame(true),
         );
@@ -1549,7 +1567,7 @@ impl Cx<'_> {
             ui.ctx().request_repaint();
         }
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let (mut picked, mut keep) = (None, true);
         if enter {
             picked = read(&e.text);
@@ -2144,6 +2162,15 @@ pub mod snapshot {
         }
 
         pub fn run_frame(&mut self, time: f64, native_ppp: f32) -> egui::FullOutput {
+            self.run_frame_events(time, native_ppp, Vec::new())
+        }
+
+        pub fn run_frame_events(
+            &mut self,
+            time: f64,
+            native_ppp: f32,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
             let size = self.gui.params.editor_state.size();
             let zoom = (size.0 as f32 / W).min(size.1 as f32 / H).max(0.25);
             let raw = egui::RawInput {
@@ -2152,10 +2179,13 @@ pub mod snapshot {
                     vec2(size.0 as f32 / zoom, size.1 as f32 / zoom),
                 )),
                 time: Some(time),
+                focused: true,
+                events,
                 viewports: std::iter::once((
                     egui::ViewportId::ROOT,
                     egui::ViewportInfo {
                         native_pixels_per_point: Some(native_ppp),
+                        focused: Some(true),
                         ..Default::default()
                     },
                 ))

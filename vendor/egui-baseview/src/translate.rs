@@ -29,8 +29,16 @@ pub(crate) fn translate_virtual_key(key: &keyboard_types::Key) -> Option<egui::K
         K::PageUp => Key::PageUp,
         K::PageDown => Key::PageDown,
 
-        K::Character(s) => match s.chars().next()? {
+        K::Character(s) => match s.chars().next()?.to_ascii_lowercase() {
             ' ' => Key::Space,
+            '-' => Key::Minus,
+            '+' => Key::Plus,
+            '=' => Key::Equals,
+            '.' => Key::Period,
+            ',' => Key::Comma,
+            '/' => Key::Slash,
+            ';' => Key::Semicolon,
+            ':' => Key::Colon,
             '0' => Key::Num0,
             '1' => Key::Num1,
             '2' => Key::Num2,
