@@ -1,8 +1,10 @@
 [package]
 name = "k5000rs-plugin"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "k5000rs: Kawai K5000W hardware firmware synthesizer emulator as a CLAP / VST3 instrument plugin"
 
 [lib]

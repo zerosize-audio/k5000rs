@@ -19,11 +19,12 @@ Every edit in the plugin sends real Kawai K5000 SysEx (`F0 40 00 10 00 0A … F7
 
 | | |
 |---|---|
-| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: all 64 Bank A factory patches read live from `STMATE.SYS`; load, init, revert, rename, import/export `.syx` | ![Source](docs/screenshots/source.png) **SOURCE**: per-source K018 additive or 464-wave K015 PCM selection, 6-stage pitch envelope, key zones, poly/portamento, AM ring |
+| ![Programs](docs/screenshots/programs.png) **PROGRAMS**: all 64 Bank A factory patches read live from `STMATE.SYS`; load, init, revert, rename, import/export `.syx` | ![Source](docs/screenshots/source.png) **SOURCE**: per-source K018 additive or K015 PCM selection (all 123 S/R/W Single synth waves), 6-stage pitch envelope, key zones, poly/portamento, AM ring, clickable source map |
 | ![Harmonics](docs/screenshots/harmonics.png) **HARMONICS**: 64-harmonic Soft & Loud drawpads, waveform generators, per-harmonic 4-stage envelopes for all 64 partials, Morph Mode | ![Formant](docs/screenshots/formant.png) **FORMANT**: 128-band spectral formant filter drawpad (1 band per semitone), vowel/comb presets, formant envelope and LFO |
 | ![Filter](docs/screenshots/filter.png) **FILTER**: K015-FP 12 dB/oct LP/HP curve, cutoff, resonance, velocity/key scaling and 6-stage DCF envelope | ![Amp](docs/screenshots/amp.png) **AMP**: 6-stage DCA envelope, source level and pan, velocity curve and key-scaling rate/level modulation |
 | ![Modulation](docs/screenshots/mod.png) **MOD**: per-source LFO (vibrato, growl, tremolo), controller matrix (aftertouch, mod wheel, expression, assignable 1–2) and K5000 macros 1–4 | ![Effects](docs/screenshots/fx.png) **FX**: routing algorithms 1–4, four EFX slots (37 algorithms), reverb (11 algorithms), 7-band graphic EQ and realtime FX control |
-| ![ROM Builder](docs/screenshots/rom.png) **ROM**: switch between the built-in CC0 1.0 ROM, build a custom ROM from your own `.wav` samples, or load external hardware ROM dumps | ![Setup](docs/screenshots/setup.png) **SETUP**: OS firmware selector, ROM mode, FX rack bypass, 3D K5000R background toggle, window scale and live FR30/K018/K015 telemetry |
+| ![Analyzer](docs/screenshots/analyzer.png) **ANALYZER**: live 1/3-oct & 4096-point Hann FFT spectrum, L/R peak meters, triggered oscilloscope and phase correlation bar | ![ROM Builder](docs/screenshots/rom.png) **ROM**: switch between the built-in CC0 1.0 ROM, build a custom ROM from your own `.wav` samples, or load external hardware ROM dumps |
+| ![Setup](docs/screenshots/setup.png) **SETUP**: OS firmware selector, ROM mode, FX rack bypass, 3D K5000R background toggle, window scale and live FR30/K018/K015 telemetry | |
 
 [`examples/screenshots.rs`](crates/k5000rs-plugin/examples/screenshots.rs) renders these from the real plugin editor while the emulator is running, using an offscreen OpenGL 3.2 Core framebuffer so the 3D K5000R wireframe background appears as it does in a DAW.
 
@@ -61,6 +62,7 @@ Kawai's OS updates do not include the physical K5000W Boot/Wave-Table and PCM Ma
 ## The plugin
 
 - **Formats:** VST3 and CLAP (`k5000rs.vst3`, `k5000rs.clap`).
+- **Editing:** drag dials vertically (hold `Shift` for fine adjustment), scroll over any control, **double-click** any dial, stepper, slider or GEQ bar to type an exact value (numbers, `%`/`dB`, MIDI notes like `C4`, `TRACK`, or unique enum prefixes like `rev` → `Reverse`), and **Alt/Option-click** to reset to the loaded program value.
 - **Window:** resizable from the bottom-right corner grip or via `50% / 75% / 100% / 125%` presets on SETUP; size persists with the project.
 - **Settings vs project state:** firmware path, ROM mode, custom WAV slot mappings, FX toggle and 3D background toggle live in `settings.json` in the data folder. DAW projects save your edited patch and window size.
 - **Audition & Panic:** hold or toggle **AUDITION** in the top bar to play C4 directly into the FR30 MIDI UART; **PANIC** sends All Notes Off and resets K015 voices.
@@ -108,9 +110,9 @@ HOME=$(mktemp -d) K5000_FW_PATH=/path/to/STMATE.SYS \
 | Path | What it does |
 |------|--------------|
 | [`src/`](src) | Standalone zero-dependency emulator core: `fr30.rs` (MB91101 CPU), `bus.rs` (memory map & I2C), `synth.rs` (K018-FP + K015-FP), `fx.rs` (FX/EQ rack), `rom_builder.rs` (CC0 + custom WAV ROM compiler) |
-| [`crates/k5000rs-plugin`](crates/k5000rs-plugin) | CLAP/VST3 plugin: lock-free worker engine, Kawai SysEx patch codec, OS/ROM manager, 11-tab Silver & Black `egui` editor and OpenGL 3.2 Core 3D K5000R wireframe renderer |
+| [`crates/k5000rs-plugin`](crates/k5000rs-plugin) | CLAP/VST3 plugin: lock-free worker engine, Kawai SysEx patch codec, OS/ROM manager, 12-tab Silver & Black `egui` editor (including live FFT/vectorscope Analyzer) and OpenGL 3.2 Core 3D K5000R wireframe renderer |
 | [`xtask`](xtask) | `nih-plug` plugin bundler (`cargo xtask bundle`) |
-| [`vendor/`](vendor) | Patched `nih_plug`, `nih_plug_egui` and `egui-baseview` for HiDPI scaling and corner-grip resizing |
+| [`vendor/`](vendor) | Patched `nih_plug`, `nih_plug_egui` and `egui-baseview` for HiDPI scaling, corner-grip resizing, macOS keyboard focus and VST3 `onKeyDown` routing |
 
 ## Reference links
 
