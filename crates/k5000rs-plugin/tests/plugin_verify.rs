@@ -233,3 +233,102 @@ fn engine_boots_cc0_rom_plays_audio_edits_sysex_and_hot_rebuilds_custom_wav_rom(
     let _ = std::fs::remove_file(&tmp_wav);
     drop(engine);
 }
+
+#[test]
+fn apply_full_patch_switches_5src_to_2src_pcm_zero_drop() {
+    let Some(fw_path) = fw_path() else {
+        eprintln!("Skipping silicon zero-drop patch test: STMATE.SYS not found");
+        return;
+    };
+    let fw = std::fs::read(&fw_path).expect("read firmware");
+    let rom = k5000_rs::rom_builder::build_cc0_rom(&fw, None);
+    assert!(
+        rom.total_samples < 16_000_000,
+        "CC0 ROM must stay below K015-FP 24-bit sample address limit (got {})",
+        rom.total_samples
+    );
+
+    let mut cpu = k5000_rs::fr30::Fr30::new();
+    let mut bus = k5000_rs::bus::K5000Bus::new(fw.clone(), 44_100.0);
+    bus.load_boot_rom(&rom.boot_rom);
+    bus.load_pcm_rom(&rom.pcm_rom);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    let boot_target = cpu.cycles + 25_000_000;
+    while cpu.cycles < boot_target {
+        let cap = (boot_target - cpu.cycles).min(4096) as u32;
+        let batch = bus.max_safe_batch_cycles(cap);
+        let elapsed = cpu.run_batch(&mut bus, batch);
+        bus.tick_peripherals(&mut cpu, elapsed);
+    }
+
+    // PowerK5K (5 sources: 2 PCM + 3 ADD) is loaded in Work RAM after boot.
+    let mut cur = k5000rs_plugin::patch::SinglePatch::default();
+    cur.sync_from_work_ram(&*bus.work_ram);
+    assert_eq!(cur.common.num_sources(), 5);
+
+    // Patch 1: 2-source PCM pad (w=397 MMBass Loop + w=396 Texture Loop +12st, reso=7)
+    let mut p1 = k5000rs_plugin::patch::SinglePatch::init_patch();
+    p1.set_name("OCEANIC");
+    p1.common.raw[11] = 2;
+    p1.common.raw[12] = 0b0000_0011;
+    p1.sources[0].set_wave_id(397);
+    p1.sources[0].set(src_idx::DCF_CUTOFF, 40);
+    p1.sources[0].set(src_idx::DCF_RESONANCE, 1);
+    p1.sources[0].set(src_idx::DCO_COARSE, 64);
+    p1.sources[0].set(src_idx::VOLUME, 126);
+    p1.sources[1].set_wave_id(396);
+    p1.sources[1].set(src_idx::DCF_CUTOFF, 46);
+    p1.sources[1].set(src_idx::DCF_RESONANCE, 7);
+    p1.sources[1].set(src_idx::DCO_COARSE, 76);
+    p1.sources[1].set(src_idx::VOLUME, 121);
+
+    // Patch 2: 2-source PCM pad (w=414 Syn Square2 +12st + w=398 Syn PWM)
+    let mut p2 = k5000rs_plugin::patch::SinglePatch::init_patch();
+    p2.set_name("P800 S31");
+    p2.common.raw[11] = 2;
+    p2.common.raw[12] = 0b0000_0011;
+    p2.sources[0].set_wave_id(414);
+    p2.sources[0].set(src_idx::DCF_CUTOFF, 10);
+    p2.sources[0].set(src_idx::DCF_RESONANCE, 0);
+    p2.sources[0].set(src_idx::DCO_COARSE, 76);
+    p2.sources[0].set(src_idx::VOLUME, 126);
+    p2.sources[1].set_wave_id(398);
+    p2.sources[1].set(src_idx::DCF_CUTOFF, 83);
+    p2.sources[1].set(src_idx::DCF_RESONANCE, 0);
+    p2.sources[1].set(src_idx::DCO_COARSE, 64);
+    p2.sources[1].set(src_idx::VOLUME, 126);
+
+    for next in [&p1, &p2] {
+        k5000rs_plugin::engine::apply_full_patch_to_machine(&mut cpu, &mut bus, &cur, next);
+        let mut wr = k5000rs_plugin::patch::SinglePatch::default();
+        wr.sync_from_work_ram(&*bus.work_ram);
+        assert_eq!(wr.common.num_sources(), 2, "source count mismatch for {}", next.name());
+        for s in 0..2 {
+            assert_eq!(
+                wr.sources[s].wave_id(),
+                next.sources[s].wave_id(),
+                "src {s} wave mismatch for {}",
+                next.name()
+            );
+            assert_eq!(
+                wr.sources[s].get(src_idx::DCF_CUTOFF),
+                next.sources[s].get(src_idx::DCF_CUTOFF),
+                "src {s} cutoff mismatch for {}",
+                next.name()
+            );
+            assert_eq!(
+                wr.sources[s].get(src_idx::DCF_RESONANCE),
+                next.sources[s].get(src_idx::DCF_RESONANCE),
+                "src {s} resonance mismatch for {}",
+                next.name()
+            );
+            assert_eq!(
+                wr.sources[s].get(src_idx::DCO_COARSE),
+                next.sources[s].get(src_idx::DCO_COARSE),
+                "src {s} coarse pitch mismatch for {}",
+                next.name()
+            );
+        }
+        cur = next.clone();
+    }
+}

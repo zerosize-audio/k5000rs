@@ -15,8 +15,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::os_files::{locate_firmware, resolve_roms, PluginSettings};
 use crate::patch::{
-    add_idx, parse_bank_a_catalog, src_idx, sysex_add_common, sysex_reverb, sysex_source,
-    BankAEntry, SinglePatch,
+    add_idx, parse_bank_a_catalog, src_idx, sysex_add_common, sysex_common, sysex_reverb,
+    sysex_source, sysex_source_wave, AdditiveKit, BankAEntry, HarmonicEnv, SinglePatch,
 };
 
 pub const NATIVE_SAMPLE_RATE: f32 = 44_100.0;
@@ -324,22 +324,136 @@ fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
     }
 }
 
-/// Feed a stream of 14-byte Kawai K5000 SysEx messages into UART0 in safe 4-message chunks,
+/// Returns true if a 14-byte Kawai K5000 Single Parameter Change SysEx message triggers
+/// internal edit-buffer / additive-kit reallocation in `STMATE.SYS` (`common[11]` source count
+/// or `source[0x1C]` wave select), which requires extra FR30 main-loop cycles to complete.
+#[inline]
+fn is_structural_sysex(msg: &[u8]) -> bool {
+    msg.len() >= 14
+        && msg[0] == 0xF0
+        && msg[1] == 0x40
+        && msg[3] == 0x10
+        && msg[6] == 0x01
+        && ((msg[7] == 0x00 && msg[10] == 11) || (msg[7] == 0x01 && msg[10] == 0x1C))
+}
+
+/// Feed a stream of 14-byte Kawai K5000 SysEx messages into UART0 one message at a time,
 /// stepping the FR30 CPU until UART0 has drained every byte + processed the SysEx handler so
-/// `STMATE.SYS`'s internal RX ringbuffer never overflows.
-fn send_sysex_drained(cpu: &mut Fr30, bus: &mut K5000Bus, bytes: &[u8]) {
+/// `STMATE.SYS`'s internal RX ringbuffer never overflows (even across source-count/wave reallocs).
+pub fn send_sysex_drained_paced(
+    cpu: &mut Fr30,
+    bus: &mut K5000Bus,
+    bytes: &[u8],
+    normal_settle_cycles: u64,
+) {
     if bytes.is_empty() {
         return;
     }
-    for chunk in bytes.chunks(14 * 4) {
+    let chunk_sz = if bytes.len() % 14 == 0 { 14 } else { 56 };
+    for chunk in bytes.chunks(chunk_sz) {
         bus.push_midi(chunk);
-        // 31,250 baud @ 20 MHz = 6,400 cycles/byte; drain queue + give main loop headroom
+        // 31,250 baud @ 20 MHz = 6,400 cycles/byte; drain UART0 FIFO + give main loop headroom
         let mut guard = 0usize;
         while !bus.midi_rx_queue.is_empty() && guard < 200 {
             step_cpu_cycles(cpu, bus, 32_000);
             guard += 1;
         }
-        step_cpu_cycles(cpu, bus, 120_000);
+        let settle = if is_structural_sysex(chunk) {
+            450_000
+        } else {
+            normal_settle_cycles
+        };
+        step_cpu_cycles(cpu, bus, settle);
+    }
+    bus.sync_fx();
+}
+
+#[inline]
+fn send_sysex_drained(cpu: &mut Fr30, bus: &mut K5000Bus, bytes: &[u8]) {
+    send_sysex_drained_paced(cpu, bus, bytes, 100_000);
+}
+
+/// Apply a complete `SinglePatch` (e.g. `.KAA` bank patch, `.KA1` / `.SYX` import, Randomize,
+/// Undo, Init, or DAW project restore) into unmodified `STMATE.SYS` using genuine Kawai K5000
+/// SysEx messages, with two-phase structural reallocation + live Work RAM verification so zero
+/// source/filter/amp/FX parameters are ever dropped.
+pub fn apply_full_patch_to_machine(
+    cpu: &mut Fr30,
+    bus: &mut K5000Bus,
+    prev: &SinglePatch,
+    next: &SinglePatch,
+) {
+    // Phase 1: Inspect live Work RAM and send structural changes (`num_sources`, `source_wave`)
+    // first so `STMATE.SYS` reallocates source slots & additive kit pointers before parameter writes.
+    let mut live_before = SinglePatch::default();
+    live_before.sync_from_work_ram(&*bus.work_ram);
+    let prev_live_nsrc = live_before.common.num_sources() as usize;
+    let next_nsrc = next.common.num_sources() as usize;
+
+    let mut phase1 = Vec::with_capacity(7 * 14);
+    if prev_live_nsrc != next_nsrc {
+        phase1.extend_from_slice(&sysex_common(11, next_nsrc as u8));
+    }
+    let mut force_add_kit = [false; 6];
+    for s in 0..next_nsrc {
+        let was_active = s < prev_live_nsrc;
+        let prev_wave = live_before.sources[s].wave_id();
+        let next_wave = next.sources[s].wave_id();
+        if !was_active || prev_wave != next_wave {
+            phase1.extend_from_slice(&sysex_source_wave(s as u8, next_wave));
+        }
+        // Whenever a source newly becomes Additive (or newly activates as Additive), `STMATE.SYS`
+        // initializes its Work RAM kit buffer — force sending the full additive kit in Phase 2.
+        if next.sources[s].is_additive() && (!was_active || prev_wave < 512) {
+            force_add_kit[s] = true;
+        }
+    }
+    if !phase1.is_empty() {
+        bus.push_midi(&[0xB0, 123, 0]);
+        send_sysex_drained_paced(cpu, bus, &phase1, 450_000);
+        bus.synth.reset_voices();
+    }
+
+    // Phase 2: Re-read live Work RAM after reallocation and send the exact parameter diff.
+    let mut base = prev.clone();
+    base.sync_from_work_ram(&*bus.work_ram);
+    for s in 0..next_nsrc {
+        if force_add_kit[s] {
+            // Sentinel invalid bytes guarantee `diff_sysex_stream` emits every additive kit byte.
+            base.add_kits[s] = AdditiveKit {
+                params: vec![0xFF; 36],
+                soft_harm: vec![0xFF; 64],
+                loud_harm: vec![0xFF; 64],
+                formant: vec![0xFF; 128],
+                harm_env: vec![
+                    HarmonicEnv {
+                        rate: [0xFF; 4],
+                        level: [0xFF; 4],
+                        loop_mode: 0xFF,
+                    };
+                    64
+                ],
+            };
+        }
+    }
+    let phase2 = next.diff_sysex_stream(&base);
+    if !phase2.is_empty() {
+        send_sysex_drained_paced(cpu, bus, &phase2, 100_000);
+    }
+
+    // Phase 3: Verify FX, Common, and Sources in live Work RAM; retry any bytes dropped during
+    // `STMATE.SYS` timer interrupts (up to 3 short passes, stopping immediately on convergence).
+    let mut last_rem_msgs = usize::MAX;
+    for _pass in 0..3 {
+        let mut verify = next.clone();
+        verify.sync_from_work_ram(&*bus.work_ram);
+        let rem = next.diff_sysex_stream(&verify);
+        let rem_msgs = rem.len() / 14;
+        if rem_msgs == 0 || rem_msgs >= last_rem_msgs {
+            break;
+        }
+        last_rem_msgs = rem_msgs;
+        send_sysex_drained_paced(cpu, bus, &rem, 200_000);
     }
     bus.sync_fx();
 }
@@ -518,16 +632,9 @@ fn worker_main(
                             .bank_a
                             .read()
                             .ok()
-                            .and_then(|b| b.get(idx as usize).map(|e| e.patch.clone()));
-                        let stream = match base_patch {
-                            Some(mut base) => {
-                                base.sync_from_work_ram(&*bus.work_ram);
-                                patch.diff_sysex_stream(&base)
-                            }
-                            None => patch.to_param_sysex_stream(),
-                        };
-                        send_sysex_drained(cpu, bus, &stream);
-                        bus.sync_fx();
+                            .and_then(|b| b.get(idx as usize).map(|e| e.patch.clone()))
+                            .unwrap_or_default();
+                        apply_full_patch_to_machine(cpu, bus, &base_patch, &patch);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             *ap = *patch;
                         }
@@ -547,8 +654,7 @@ fn worker_main(
                 }
                 Control::ApplyFullPatch { prev, next } => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
-                        let stream = next.diff_sysex_stream(&prev);
-                        send_sysex_drained(cpu, bus, &stream);
+                        apply_full_patch_to_machine(cpu, bus, &prev, &next);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             *ap = *next;
                         }

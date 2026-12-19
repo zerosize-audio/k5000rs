@@ -457,7 +457,7 @@ impl AdditiveVoice {
         let keyon_res = ((self.k015_keyon[9] & 0x03) + (self.k015_keyon[10] & 0x03)) as f32 * (1.0 / 6.0);
         let voice_res = ((self.k015_voice[2] & 0x1F) as f32) * (1.0 / 31.0);
         let res_norm = keyon_res.max(voice_res);
-        self.dcf_q = 0.707 + res_norm * res_norm * 6.5;
+        self.dcf_q = 0.707 + res_norm * res_norm * 4.8;
     }
 
     #[inline]
