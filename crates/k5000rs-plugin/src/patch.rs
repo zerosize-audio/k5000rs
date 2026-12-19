@@ -1546,8 +1546,10 @@ mod tests {
 
         // 3. diff_sysex_stream emits sysex_harm_env (s1=0x02, s2=0x44) for changed envelopes!
         let diff = p2.diff_sysex_stream(&p1);
-        let harm_env_msgs: Vec<&[u8]> = diff
-            .chunks_exact(14)
+        let harm_env_msgs: Vec<&[u8; 14]> = diff
+            .as_chunks::<14>()
+            .0
+            .iter()
             .filter(|m| m[6] == 0x02 && m[7] == 0x44)
             .collect();
         assert!(

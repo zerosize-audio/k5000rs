@@ -578,11 +578,11 @@ impl AdditiveVoice {
         self.ff_env_stage = HarmStage::Attack;
 
         // Load 128-band Formant Filter table (0x00 = cut, 0xFE = 0 dB pass)
-        for b in 0..128 {
+        for (b, slot) in self.ff_table.iter_mut().enumerate() {
             let raw = k018_ram.get(off_ff + b).copied().unwrap_or(0xFE);
             let g = (raw as f32) * (1.0 / 254.0);
             // ~36 dB formant filter dynamic range
-            self.ff_table[b] = g * g * g;
+            *slot = g * g * g;
         }
 
         let vel_blend = (midi_vel as f32 / 127.0).clamp(0.0, 1.0);
@@ -944,8 +944,10 @@ impl K5000Synth {
 
     pub fn load_pcm_rom_bytes(&mut self, bytes: &[u8]) {
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|c| i16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_be_bytes(c))
             .collect();
         self.pcm_rom = Some(samples);
     }
@@ -1099,10 +1101,10 @@ impl K5000Synth {
         self.active_mask |= 1u64 << v;
 
         // Snapshot K018-FP per-voice control registers (`0x800000 + r*0x40 + v*2`)
-        for r in 0..12 {
+        for (r, slot) in voice.k018_regs.iter_mut().enumerate() {
             let off = r * 0x40 + chip_v * 2;
             if off + 1 < k018_ram.len() {
-                voice.k018_regs[r] = u16::from_be_bytes([k018_ram[off], k018_ram[off + 1]]);
+                *slot = u16::from_be_bytes([k018_ram[off], k018_ram[off + 1]]);
             }
         }
 

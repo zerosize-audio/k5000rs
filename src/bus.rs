@@ -103,9 +103,9 @@ impl Mn19412DspState {
             // 0x00: CRAM write (1 byte start addr + N × 16-bit words)
             0x00 if payload.len() >= 3 => {
                 let mut addr = payload[0] as usize;
-                for chunk in payload[1..].chunks_exact(2) {
+                for &chunk in payload[1..].as_chunks::<2>().0 {
                     if addr < self.cram.len() {
-                        self.cram[addr] = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        self.cram[addr] = u16::from_be_bytes(chunk);
                         self.cram_writes += 1;
                     }
                     addr = (addr + 1) & 0xFF;
@@ -116,10 +116,9 @@ impl Mn19412DspState {
             0x05 | 0x0D if payload.len() >= 5 => {
                 let bank = if cmd == 0x0D { 256 } else { 0 };
                 let mut addr = bank + (payload[0] as usize);
-                for chunk in payload[1..].chunks_exact(4) {
+                for &chunk in payload[1..].as_chunks::<4>().0 {
                     if addr < self.pram.len() {
-                        self.pram[addr] =
-                            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        self.pram[addr] = u32::from_be_bytes(chunk);
                         self.pram_writes += 1;
                     }
                     addr = (addr + 1) & 0x1FF;
@@ -191,8 +190,10 @@ impl K5000Bus {
 
         let flash: Box<[u8; 0x10_0000]> = firmware.into_boxed_slice().try_into().unwrap();
         let flash_u16_vec: Vec<u16> = flash
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         let flash_u16: Box<[u16; 0x8_0000]> = flash_u16_vec.into_boxed_slice().try_into().unwrap();
 
