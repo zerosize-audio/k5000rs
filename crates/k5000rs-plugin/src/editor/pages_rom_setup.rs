@@ -3,9 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use nih_plug_egui::egui::{
-    self, Align2, CornerRadius, Rect, Sense, StrokeKind, pos2, vec2,
-};
+use nih_plug_egui::egui::{self, pos2, vec2, Align2, CornerRadius, Rect, Sense, StrokeKind};
 
 use super::{
     black_alpha, line_ink, open_dialog, shown_path, st, Cx, Gui, Page, PickKind, ACCENT, BG,
@@ -21,11 +19,28 @@ impl Gui {
     pub(crate) fn page_firmware_prompt(&mut self, cx: &mut Cx) {
         let card = Rect::from_center_size(pos2(W * 0.5, 460.0), vec2(780.0, 420.0));
         cx.painter().rect_filled(card, CornerRadius::same(6), BG);
-        cx.painter().rect_stroke(card, CornerRadius::same(6), st(1.5, INK), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            card,
+            CornerRadius::same(6),
+            st(1.5, INK),
+            StrokeKind::Inside,
+        );
 
         let x = card.min.x + 44.0;
-        cx.caption(pos2(x, card.min.y + 36.0), "K5000RS  ·  FIRMWARE SETUP REQUIRED", ACCENT);
-        cx.text(pos2(x, card.min.y + 66.0), Align2::LEFT_TOP, "Load Kawai K5000W OS v4.03", 32.0, INK, false, 0.8);
+        cx.caption(
+            pos2(x, card.min.y + 36.0),
+            "K5000RS  ·  FIRMWARE SETUP REQUIRED",
+            ACCENT,
+        );
+        cx.text(
+            pos2(x, card.min.y + 66.0),
+            Align2::LEFT_TOP,
+            "Load Kawai K5000W OS v4.03",
+            32.0,
+            INK,
+            false,
+            0.8,
+        );
         cx.text(
             pos2(x, card.min.y + 116.0),
             Align2::LEFT_TOP,
@@ -62,9 +77,25 @@ impl Gui {
         }
 
         let dir_str = format!("DATA FOLDER:  {}", shown_path(&data_dir()));
-        cx.text(pos2(x, card.max.y - 54.0), Align2::LEFT_CENTER, &dir_str, 11.5, MUTED, true, 1.4);
+        cx.text(
+            pos2(x, card.max.y - 54.0),
+            Align2::LEFT_CENTER,
+            &dir_str,
+            11.5,
+            MUTED,
+            true,
+            1.4,
+        );
         if let Some(ref msg) = self.fw_msg {
-            cx.text(pos2(x, card.max.y - 28.0), Align2::LEFT_CENTER, msg, 11.5, ACCENT, true, 1.4);
+            cx.text(
+                pos2(x, card.max.y - 28.0),
+                Align2::LEFT_CENTER,
+                msg,
+                11.5,
+                ACCENT,
+                true,
+                1.4,
+            );
         }
     }
 
@@ -86,7 +117,15 @@ impl Gui {
         let cur_mode = settings.rom_mode;
 
         // Top mode selector bar
-        cx.text(pos2(48.0, 94.0), Align2::LEFT_CENTER, "ROM MODE", 12.0, MUTED, true, 2.2);
+        cx.text(
+            pos2(48.0, 94.0),
+            Align2::LEFT_CENTER,
+            "ROM MODE",
+            12.0,
+            MUTED,
+            true,
+            2.2,
+        );
         let modes = ["CC0 1.0 DEFAULT", "CUSTOM WAV BUILDER", "EXTERNAL DUMP"];
         let mode_idx = match cur_mode {
             RomMode::Cc0Default => 0,
@@ -100,20 +139,47 @@ impl Gui {
                 _ => RomMode::ExternalDump,
             };
             let s = self.update_settings(|st| st.rom_mode = next_mode);
-            self.rom_msg = Some(format!("SWITCHED TO {} — REBUILDING ROM...", next_mode.label()));
+            self.rom_msg = Some(format!(
+                "SWITCHED TO {} — REBUILDING ROM...",
+                next_mode.label()
+            ));
             self.shared.push_control(Control::RebuildRom(s));
         }
 
-        let rom_lbl = self.shared.rom_label.lock().map(|s| s.clone()).unwrap_or_default();
-        cx.text(pos2(W - 48.0, 94.0), Align2::RIGHT_CENTER, &rom_lbl, 11.5, INK2, true, 1.4);
+        let rom_lbl = self
+            .shared
+            .rom_label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        cx.text(
+            pos2(W - 48.0, 94.0),
+            Align2::RIGHT_CENTER,
+            &rom_lbl,
+            11.5,
+            INK2,
+            true,
+            1.4,
+        );
 
         cx.hline(124.0);
 
         // Left Column (x=48..768): 464-Wave Slot Browser & Filter
         cx.caption(pos2(48.0, 142.0), "464 KAWAI K5000W PCM WAVE SLOTS", INK);
 
-        let filters = ["ALL (464)", "BANK A / S·R·W (342–464)", "GM BANK B (1–341)", "CUSTOM WAVS"];
-        if let Some(f) = cx.selector(pos2(48.0, 178.0), &filters, self.rom_group_filter, 11.0, "rom-filt") {
+        let filters = [
+            "ALL (464)",
+            "BANK A / S·R·W (342–464)",
+            "GM BANK B (1–341)",
+            "CUSTOM WAVS",
+        ];
+        if let Some(f) = cx.selector(
+            pos2(48.0, 178.0),
+            &filters,
+            self.rom_group_filter,
+            11.0,
+            "rom-filt",
+        ) {
             self.rom_group_filter = f;
             self.rom_scroll_page = 0;
         }
@@ -157,11 +223,35 @@ impl Gui {
             total_pages,
             filtered.len()
         );
-        let pr = cx.text(pos2(768.0, 218.0), Align2::RIGHT_CENTER, &pg_str, 11.5, INK2, true, 1.4);
-        if cx.ui.interact(Rect::from_min_size(pos2(pr.min.x - 8.0, pr.min.y - 8.0), vec2(40.0, 30.0)), egui::Id::new("rom-pg-l"), Sense::click()).clicked() {
+        let pr = cx.text(
+            pos2(768.0, 218.0),
+            Align2::RIGHT_CENTER,
+            &pg_str,
+            11.5,
+            INK2,
+            true,
+            1.4,
+        );
+        if cx
+            .ui
+            .interact(
+                Rect::from_min_size(pos2(pr.min.x - 8.0, pr.min.y - 8.0), vec2(40.0, 30.0)),
+                egui::Id::new("rom-pg-l"),
+                Sense::click(),
+            )
+            .clicked()
+        {
             self.rom_scroll_page = (self.rom_scroll_page + total_pages - 1) % total_pages;
         }
-        if cx.ui.interact(Rect::from_min_size(pos2(pr.max.x - 32.0, pr.min.y - 8.0), vec2(40.0, 30.0)), egui::Id::new("rom-pg-r"), Sense::click()).clicked() {
+        if cx
+            .ui
+            .interact(
+                Rect::from_min_size(pos2(pr.max.x - 32.0, pr.min.y - 8.0), vec2(40.0, 30.0)),
+                egui::Id::new("rom-pg-r"),
+                Sense::click(),
+            )
+            .clicked()
+        {
             self.rom_scroll_page = (self.rom_scroll_page + 1) % total_pages;
         }
 
@@ -175,18 +265,30 @@ impl Gui {
             let w = filtered[idx];
             let y0 = 248.0 + r_i as f32 * 43.0;
             let row_r = Rect::from_min_size(pos2(48.0, y0), vec2(720.0, 38.0));
-            let resp = cx.ui.interact(row_r, egui::Id::new(("rom-row", w)), Sense::click());
+            let resp = cx
+                .ui
+                .interact(row_r, egui::Id::new(("rom-row", w)), Sense::click());
             let is_sel = self.rom_selected_slot == w;
             let custom_path = settings.custom_wav_slots.get(&w);
 
             if is_sel {
-                cx.painter().rect_filled(row_r, CornerRadius::same(2), black_alpha(0.08));
-                cx.painter().rect_stroke(row_r, CornerRadius::same(2), st(1.0, INK), StrokeKind::Inside);
+                cx.painter()
+                    .rect_filled(row_r, CornerRadius::same(2), black_alpha(0.08));
+                cx.painter().rect_stroke(
+                    row_r,
+                    CornerRadius::same(2),
+                    st(1.0, INK),
+                    StrokeKind::Inside,
+                );
             } else if resp.hovered() {
-                cx.painter().rect_filled(row_r, CornerRadius::same(2), black_alpha(0.04));
+                cx.painter()
+                    .rect_filled(row_r, CornerRadius::same(2), black_alpha(0.04));
             }
             cx.painter().line_segment(
-                [pos2(row_r.min.x, row_r.max.y), pos2(row_r.max.x, row_r.max.y)],
+                [
+                    pos2(row_r.min.x, row_r.max.y),
+                    pos2(row_r.max.x, row_r.max.y),
+                ],
                 st(1.0, line_ink(0.18)),
             );
 
@@ -195,7 +297,11 @@ impl Gui {
                 Align2::LEFT_CENTER,
                 &format!("#{:03}", w + 1),
                 12.0,
-                if custom_path.is_some() || is_sel { ACCENT } else { MUTED },
+                if custom_path.is_some() || is_sel {
+                    ACCENT
+                } else {
+                    MUTED
+                },
                 true,
                 1.0,
             );
@@ -218,7 +324,10 @@ impl Gui {
                 1.0,
             );
             let badge = if let Some(p) = custom_path {
-                format!("WAV: {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("CUSTOM"))
+                format!(
+                    "WAV: {}",
+                    p.file_name().and_then(|n| n.to_str()).unwrap_or("CUSTOM")
+                )
             } else {
                 "CC0 BUILT-IN".into()
             };
@@ -249,21 +358,55 @@ impl Gui {
         let rw = W - 48.0 - rx;
         let w = self.rom_selected_slot.min(463);
 
-        cx.caption(pos2(rx, 142.0), &format!("SELECTED SLOT  ·  INDEX {} (#{:03})", w, w + 1), MUTED);
-        cx.text(pos2(rx, 168.0), Align2::LEFT_TOP, &wave_name(w).to_uppercase(), 24.0, INK, false, 0.8);
+        cx.caption(
+            pos2(rx, 142.0),
+            &format!("SELECTED SLOT  ·  INDEX {} (#{:03})", w, w + 1),
+            MUTED,
+        );
+        cx.text(
+            pos2(rx, 168.0),
+            Align2::LEFT_TOP,
+            &wave_name(w).to_uppercase(),
+            24.0,
+            INK,
+            false,
+            0.8,
+        );
         let cat_note = if w < 341 {
-            format!("CATEGORY: {}  ·  GM BANK B ONLY (SINGLE PATCHES USE #342–#464)", wave_group_name(w))
+            format!(
+                "CATEGORY: {}  ·  GM BANK B ONLY (SINGLE PATCHES USE #342–#464)",
+                wave_group_name(w)
+            )
         } else {
-            format!("CATEGORY: {}  ·  K5000 SINGLE SYNTH PCM", wave_group_name(w))
+            format!(
+                "CATEGORY: {}  ·  K5000 SINGLE SYNTH PCM",
+                wave_group_name(w)
+            )
         };
-        cx.text(pos2(rx, 200.0), Align2::LEFT_TOP, &cat_note, 10.5, MUTED, true, 1.2);
+        cx.text(
+            pos2(rx, 200.0),
+            Align2::LEFT_TOP,
+            &cat_note,
+            10.5,
+            MUTED,
+            true,
+            1.2,
+        );
 
         // Waveform Preview Box
         let wf_r = Rect::from_min_size(pos2(rx, 232.0), vec2(rw, 112.0));
-        cx.painter().rect_stroke(wf_r, CornerRadius::same(3), st(1.0, line_ink(0.35)), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            wf_r,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.35)),
+            StrokeKind::Inside,
+        );
         cx.plot_grid(wf_r.shrink(6.0), 13, 3);
         let mid_y = wf_r.center().y;
-        cx.painter().line_segment([pos2(wf_r.min.x + 6.0, mid_y), pos2(wf_r.max.x - 6.0, mid_y)], st(1.0, line_ink(0.24)));
+        cx.painter().line_segment(
+            [pos2(wf_r.min.x + 6.0, mid_y), pos2(wf_r.max.x - 6.0, mid_y)],
+            st(1.0, line_ink(0.24)),
+        );
 
         if let Some(custom_p) = settings.custom_wav_slots.get(&w) {
             if self.rom_preview_cache.as_ref().map(|c| &c.0) != Some(custom_p) {
@@ -277,13 +420,30 @@ impl Gui {
                         let x = wf_r.min.x + 8.0 + (i as f32 + 0.5) * bw;
                         let y0 = mid_y - hi * (wf_r.height() * 0.42);
                         let y1 = mid_y - lo * (wf_r.height() * 0.42);
-                        cx.painter().line_segment([pos2(x, y0), pos2(x, y1)], st(bw.max(1.2), INK));
+                        cx.painter()
+                            .line_segment([pos2(x, y0), pos2(x, y1)], st(bw.max(1.2), INK));
                     }
                 }
             } else {
-                cx.text(wf_r.center(), Align2::CENTER_CENTER, "PREVIEW UNAVAILABLE", 11.0, MUTED, true, 1.4);
+                cx.text(
+                    wf_r.center(),
+                    Align2::CENTER_CENTER,
+                    "PREVIEW UNAVAILABLE",
+                    11.0,
+                    MUTED,
+                    true,
+                    1.4,
+                );
             }
-            cx.text(pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0), Align2::LEFT_CENTER, &shown_path(custom_p), 10.0, ACCENT, true, 0.6);
+            cx.text(
+                pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0),
+                Align2::LEFT_CENTER,
+                &shown_path(custom_p),
+                10.0,
+                ACCENT,
+                true,
+                0.6,
+            );
         } else {
             // Draw real CC0 1.0 procedural waveform preview for this slot
             if self.rom_cc0_preview_cache.as_ref().map(|c| c.0) != Some(w) {
@@ -297,16 +457,30 @@ impl Gui {
                         let x = wf_r.min.x + 8.0 + (i as f32 + 0.5) * bw;
                         let y0 = mid_y - hi * (wf_r.height() * 0.40);
                         let y1 = mid_y - lo * (wf_r.height() * 0.40);
-                        cx.painter().line_segment([pos2(x, y0), pos2(x, y1)], st(bw.max(1.2), INK));
+                        cx.painter()
+                            .line_segment([pos2(x, y0), pos2(x, y1)], st(bw.max(1.2), INK));
                     }
                 }
             }
-            cx.text(pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0), Align2::LEFT_CENTER, "CC0 1.0 PROCEDURAL WAVEFORM (BUILT BY US)", 10.0, MUTED, true, 1.0);
+            cx.text(
+                pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0),
+                Align2::LEFT_CENTER,
+                "CC0 1.0 PROCEDURAL WAVEFORM (BUILT BY US)",
+                10.0,
+                MUTED,
+                true,
+                1.0,
+            );
         }
 
         // Per-slot WAV assignment, loop mode toggle & reset buttons
         let has_custom = settings.custom_wav_slots.contains_key(&w);
-        if cx.button(Rect::from_min_size(pos2(rx, 360.0), vec2(158.0, BUTTON_H)), "LOAD .WAV...", true, "rom-load-wav") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx, 360.0), vec2(158.0, BUTTON_H)),
+            "LOAD .WAV...",
+            true,
+            "rom-load-wav",
+        ) {
             open_dialog(&self.pick, PickKind::CustomWavSlot(w), move || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
@@ -340,7 +514,12 @@ impl Gui {
                 self.shared.push_control(Control::RebuildRom(s));
             }
         }
-        if cx.button(Rect::from_min_size(pos2(rx + 296.0, 360.0), vec2(120.0, BUTTON_H)), "RESET CC0", has_custom, "rom-clr-slot") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx + 296.0, 360.0), vec2(120.0, BUTTON_H)),
+            "RESET CC0",
+            has_custom,
+            "rom-clr-slot",
+        ) {
             let s = self.update_settings(|st| {
                 st.custom_wav_slots.remove(&w);
                 st.custom_wav_loops.remove(&w);
@@ -353,10 +532,25 @@ impl Gui {
         }
 
         // Bulk Builder & Hot-Reload section
-        cx.painter().line_segment([pos2(rx, 412.0), pos2(rx + rw, 412.0)], st(1.0, line_ink(0.24)));
-        cx.caption(pos2(rx, 426.0), &format!("BUILD CUSTOM ROM  ({} CUSTOM WAVS ASSIGNED)", settings.custom_wav_slots.len()), INK);
+        cx.painter().line_segment(
+            [pos2(rx, 412.0), pos2(rx + rw, 412.0)],
+            st(1.0, line_ink(0.24)),
+        );
+        cx.caption(
+            pos2(rx, 426.0),
+            &format!(
+                "BUILD CUSTOM ROM  ({} CUSTOM WAVS ASSIGNED)",
+                settings.custom_wav_slots.len()
+            ),
+            INK,
+        );
 
-        if cx.button(Rect::from_min_size(pos2(rx, 456.0), vec2(rw, BUTTON_H)), "IMPORT WAV FOLDER (<ID>_NAME.WAV)...", false, "rom-imp-dir") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx, 456.0), vec2(rw, BUTTON_H)),
+            "IMPORT WAV FOLDER (<ID>_NAME.WAV)...",
+            false,
+            "rom-imp-dir",
+        ) {
             open_dialog(&self.pick, PickKind::CustomWavFolder, || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
@@ -365,7 +559,12 @@ impl Gui {
                 )
             });
         }
-        if cx.button(Rect::from_min_size(pos2(rx, 502.0), vec2(202.0, BUTTON_H)), "BUILD & HOT-LOAD ROM", true, "rom-build-now") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx, 502.0), vec2(202.0, BUTTON_H)),
+            "BUILD & HOT-LOAD ROM",
+            true,
+            "rom-build-now",
+        ) {
             let s = self.update_settings(|st| {
                 if !st.custom_wav_slots.is_empty() {
                     st.rom_mode = RomMode::CustomBuilt;
@@ -374,7 +573,12 @@ impl Gui {
             self.rom_msg = Some("COMPILING K5000W ROM (BOOT + PCM) & LOADING...".into());
             self.shared.push_control(Control::RebuildRom(s));
         }
-        if cx.button(Rect::from_min_size(pos2(rx + 214.0, 502.0), vec2(202.0, BUTTON_H)), "EXPORT .BIN ROMS...", false, "rom-export") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx + 214.0, 502.0), vec2(202.0, BUTTON_H)),
+            "EXPORT .BIN ROMS...",
+            false,
+            "rom-export",
+        ) {
             open_dialog(&self.pick, PickKind::ExportRomDir, || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
@@ -385,8 +589,15 @@ impl Gui {
         }
 
         // External / Physical Hardware ROM Loader section
-        cx.painter().line_segment([pos2(rx, 558.0), pos2(rx + rw, 558.0)], st(1.0, line_ink(0.24)));
-        cx.caption(pos2(rx, 572.0), "OR LOAD EXTERNAL / PHYSICAL HARDWARE ROM DUMPS", MUTED);
+        cx.painter().line_segment(
+            [pos2(rx, 558.0), pos2(rx + rw, 558.0)],
+            st(1.0, line_ink(0.24)),
+        );
+        cx.caption(
+            pos2(rx, 572.0),
+            "OR LOAD EXTERNAL / PHYSICAL HARDWARE ROM DUMPS",
+            MUTED,
+        );
 
         let boot_txt = settings
             .external_boot_rom
@@ -399,10 +610,31 @@ impl Gui {
             .map(|p| shown_path(p))
             .unwrap_or_else(|| "NOT SET (16-bit BE pcm_rom.bin)".into());
 
-        cx.text(pos2(rx, 608.0), Align2::LEFT_CENTER, &format!("BOOT: {boot_txt}"), 11.0, INK2, true, 0.8);
-        cx.text(pos2(rx, 632.0), Align2::LEFT_CENTER, &format!("PCM:  {pcm_txt}"), 11.0, INK2, true, 0.8);
+        cx.text(
+            pos2(rx, 608.0),
+            Align2::LEFT_CENTER,
+            &format!("BOOT: {boot_txt}"),
+            11.0,
+            INK2,
+            true,
+            0.8,
+        );
+        cx.text(
+            pos2(rx, 632.0),
+            Align2::LEFT_CENTER,
+            &format!("PCM:  {pcm_txt}"),
+            11.0,
+            INK2,
+            true,
+            0.8,
+        );
 
-        if cx.button(Rect::from_min_size(pos2(rx, 654.0), vec2(202.0, BUTTON_H)), "CHOOSE BOOT ROM...", false, "rom-ext-boot") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx, 654.0), vec2(202.0, BUTTON_H)),
+            "CHOOSE BOOT ROM...",
+            false,
+            "rom-ext-boot",
+        ) {
             open_dialog(&self.pick, PickKind::ExternalBootRom, || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
@@ -412,7 +644,12 @@ impl Gui {
                 )
             });
         }
-        if cx.button(Rect::from_min_size(pos2(rx + 214.0, 654.0), vec2(202.0, BUTTON_H)), "CHOOSE PCM ROM...", false, "rom-ext-pcm") {
+        if cx.button(
+            Rect::from_min_size(pos2(rx + 214.0, 654.0), vec2(202.0, BUTTON_H)),
+            "CHOOSE PCM ROM...",
+            false,
+            "rom-ext-pcm",
+        ) {
             open_dialog(&self.pick, PickKind::ExternalPcmRom, || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
@@ -434,9 +671,25 @@ impl Gui {
         );
         let eng_warn = self.shared.last_error.lock().ok().and_then(|g| g.clone());
         if let Some(ref msg) = self.rom_msg {
-            cx.text(pos2(rx, 804.0), Align2::LEFT_TOP, msg, 11.0, ACCENT, true, 1.0);
+            cx.text(
+                pos2(rx, 804.0),
+                Align2::LEFT_TOP,
+                msg,
+                11.0,
+                ACCENT,
+                true,
+                1.0,
+            );
         } else if let Some(ref warn) = eng_warn {
-            cx.text(pos2(rx, 804.0), Align2::LEFT_TOP, &warn.to_uppercase(), 11.0, ACCENT, true, 1.0);
+            cx.text(
+                pos2(rx, 804.0),
+                Align2::LEFT_TOP,
+                &warn.to_uppercase(),
+                11.0,
+                ACCENT,
+                true,
+                1.0,
+            );
         }
     }
 
@@ -457,27 +710,74 @@ impl Gui {
         );
 
         let fw_box = Rect::from_min_size(pos2(48.0, 184.0), vec2(780.0, BUTTON_H));
-        cx.painter().rect_filled(fw_box, CornerRadius::same(3), BG_PANEL);
-        cx.painter().rect_stroke(fw_box, CornerRadius::same(3), st(1.0, line_ink(0.40)), StrokeKind::Inside);
+        cx.painter()
+            .rect_filled(fw_box, CornerRadius::same(3), BG_PANEL);
+        cx.painter().rect_stroke(
+            fw_box,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.40)),
+            StrokeKind::Inside,
+        );
         let fw_path_disp = settings
             .firmware_path
             .as_ref()
             .map(|p| shown_path(p))
-            .unwrap_or_else(|| format!("AUTO-SEARCH: {} / roms/STMATE.SYS", shown_path(&data_dir())));
-        cx.text(pos2(fw_box.min.x + 12.0, fw_box.center().y), Align2::LEFT_CENTER, &fw_path_disp, 12.5, INK, true, 0.8);
+            .unwrap_or_else(|| {
+                format!("AUTO-SEARCH: {} / roms/STMATE.SYS", shown_path(&data_dir()))
+            });
+        cx.text(
+            pos2(fw_box.min.x + 12.0, fw_box.center().y),
+            Align2::LEFT_CENTER,
+            &fw_path_disp,
+            12.5,
+            INK,
+            true,
+            0.8,
+        );
 
-        if cx.button(Rect::from_min_size(pos2(844.0, 184.0), vec2(264.0, BUTTON_H)), "CHOOSE OS FILE...", true, "set-pick-fw") {
+        if cx.button(
+            Rect::from_min_size(pos2(844.0, 184.0), vec2(264.0, BUTTON_H)),
+            "CHOOSE OS FILE...",
+            true,
+            "set-pick-fw",
+        ) {
             self.trigger_firmware_dialog();
         }
-        if cx.button(Rect::from_min_size(pos2(1120.0, 184.0), vec2(112.0, BUTTON_H)), "REBOOT", false, "set-reboot") {
+        if cx.button(
+            Rect::from_min_size(pos2(1120.0, 184.0), vec2(112.0, BUTTON_H)),
+            "REBOOT",
+            false,
+            "set-reboot",
+        ) {
             let s = self.settings_clone();
             self.shared.push_control(Control::ReloadFirmware(s));
         }
 
-        let fw_lbl = self.shared.fw_label.lock().map(|s| s.clone()).unwrap_or_default();
-        cx.text(pos2(48.0, 236.0), Align2::LEFT_CENTER, &format!("ACTIVE FIRMWARE:  {fw_lbl}"), 11.5, INK2, true, 1.5);
+        let fw_lbl = self
+            .shared
+            .fw_label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        cx.text(
+            pos2(48.0, 236.0),
+            Align2::LEFT_CENTER,
+            &format!("ACTIVE FIRMWARE:  {fw_lbl}"),
+            11.5,
+            INK2,
+            true,
+            1.5,
+        );
         if let Some(ref msg) = self.fw_msg {
-            cx.text(pos2(48.0, 260.0), Align2::LEFT_CENTER, msg, 11.5, ACCENT, true, 1.4);
+            cx.text(
+                pos2(48.0, 260.0),
+                Align2::LEFT_CENTER,
+                msg,
+                11.5,
+                ACCENT,
+                true,
+                1.4,
+            );
         }
 
         cx.hline(294.0);
@@ -486,13 +786,27 @@ impl Gui {
         cx.caption(pos2(48.0, 318.0), "PREFERENCES & SILICON OPTIONS", MUTED);
 
         let opt_x = 300.0;
-        cx.text(pos2(48.0, 366.0), Align2::LEFT_CENTER, "PCM ROM SOURCE", 12.0, INK2, true, 1.8);
+        cx.text(
+            pos2(48.0, 366.0),
+            Align2::LEFT_CENTER,
+            "PCM ROM SOURCE",
+            12.0,
+            INK2,
+            true,
+            1.8,
+        );
         let rm_idx = match settings.rom_mode {
             RomMode::Cc0Default => 0,
             RomMode::CustomBuilt => 1,
             RomMode::ExternalDump => 2,
         };
-        if let Some(m) = cx.selector(pos2(opt_x, 366.0), &["CC0 DEFAULT", "CUSTOM WAV ROM", "EXTERNAL DUMP"], rm_idx, 12.0, "set-rom-m") {
+        if let Some(m) = cx.selector(
+            pos2(opt_x, 366.0),
+            &["CC0 DEFAULT", "CUSTOM WAV ROM", "EXTERNAL DUMP"],
+            rm_idx,
+            12.0,
+            "set-rom-m",
+        ) {
             let next = match m {
                 0 => RomMode::Cc0Default,
                 1 => RomMode::CustomBuilt,
@@ -502,27 +816,75 @@ impl Gui {
             self.shared.push_control(Control::RebuildRom(s));
         }
 
-        cx.text(pos2(48.0, 416.0), Align2::LEFT_CENTER, "EFFECTS RACK (FX + EQ)", 12.0, INK2, true, 1.8);
+        cx.text(
+            pos2(48.0, 416.0),
+            Align2::LEFT_CENTER,
+            "EFFECTS RACK (FX + EQ)",
+            12.0,
+            INK2,
+            true,
+            1.8,
+        );
         let fx_on = self.params.fx_enable.value();
-        if let Some(m) = cx.selector(pos2(opt_x, 416.0), &["BYPASS (DRY SILICON)", "ENABLED"], if fx_on { 1 } else { 0 }, 12.0, "set-fx-m") {
+        if let Some(m) = cx.selector(
+            pos2(opt_x, 416.0),
+            &["BYPASS (DRY SILICON)", "ENABLED"],
+            if fx_on { 1 } else { 0 },
+            12.0,
+            "set-fx-m",
+        ) {
             let en = m == 1;
             self.update_settings(|st| st.enable_fx = en);
             cx.sync_bool_param(&self.params.fx_enable, en);
             self.shared.push_control(Control::SetEnableFx(en));
         }
 
-        cx.text(pos2(48.0, 466.0), Align2::LEFT_CENTER, "3D K5000R BACKGROUND", 12.0, INK2, true, 1.8);
-        if let Some(m) = cx.selector(pos2(opt_x, 466.0), &["OFF", "ON"], if settings.bg_animation { 1 } else { 0 }, 12.0, "set-bg-m") {
+        cx.text(
+            pos2(48.0, 466.0),
+            Align2::LEFT_CENTER,
+            "3D K5000R BACKGROUND",
+            12.0,
+            INK2,
+            true,
+            1.8,
+        );
+        if let Some(m) = cx.selector(
+            pos2(opt_x, 466.0),
+            &["OFF", "ON"],
+            if settings.bg_animation { 1 } else { 0 },
+            12.0,
+            "set-bg-m",
+        ) {
             let on = m == 1;
             self.update_settings(|st| st.bg_animation = on);
             self.bg3d.set_enabled(on);
         }
 
-        cx.text(pos2(48.0, 516.0), Align2::LEFT_CENTER, "UI WINDOW SCALE", 12.0, INK2, true, 1.8);
-        let scales = [("50%", 0.50f32), ("75%", 0.75), ("100%", 1.0), ("125%", 1.25)];
+        cx.text(
+            pos2(48.0, 516.0),
+            Align2::LEFT_CENTER,
+            "UI WINDOW SCALE",
+            12.0,
+            INK2,
+            true,
+            1.8,
+        );
+        let scales = [
+            ("50%", 0.50f32),
+            ("75%", 0.75),
+            ("100%", 1.0),
+            ("125%", 1.25),
+        ];
         for (i, &(lbl, sc)) in scales.iter().enumerate() {
-            if cx.button(Rect::from_min_size(pos2(opt_x + i as f32 * 82.0, 499.0), vec2(72.0, BUTTON_H)), lbl, false, &format!("set-sc-{i}")) {
-                let _ = self.params.editor_state.set_requested_size(crate::scale::size_for(sc));
+            if cx.button(
+                Rect::from_min_size(pos2(opt_x + i as f32 * 82.0, 499.0), vec2(72.0, BUTTON_H)),
+                lbl,
+                false,
+                &format!("set-sc-{i}"),
+            ) {
+                self.params
+                    .editor_state
+                    .set_requested_size(crate::scale::size_for(sc));
             }
         }
 
@@ -547,7 +909,12 @@ impl Gui {
         let pcm_v = self.shared.pcm_voices.load(Ordering::Relaxed);
         let underruns = self.shared.underruns.load(Ordering::Relaxed);
         let i2c_tx = self.shared.mn19412_tx.load(Ordering::Relaxed);
-        let rom_lbl = self.shared.rom_label.lock().map(|s| s.clone()).unwrap_or_default();
+        let rom_lbl = self
+            .shared
+            .rom_label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
         let status = match self.shared.status() {
             EngineStatus::Running => "RUNNING",
             EngineStatus::Booting => "BOOTING",
@@ -556,17 +923,35 @@ impl Gui {
             EngineStatus::Idle => "IDLE",
         };
 
+        let lead_ms = self.shared.lead_frames.load(Ordering::Relaxed) as f32 / 44.1;
         let rows = [
             ("STATUS", status.to_string()),
             ("SPEED", format!("{rt:.2}× REAL TIME  (FR30 @ 20 MHZ)")),
-            ("ACTIVE VOICES", format!("{voices} / 64  ({add_v} K018 ADDITIVE · {pcm_v} K015 PCM)")),
+            (
+                "ACTIVE VOICES",
+                format!("{voices} / 64  ({add_v} K018 ADDITIVE · {pcm_v} K015 PCM)"),
+            ),
             ("ACTIVE PCM ROM", rom_lbl),
-            ("MN19412A I2C", format!("{i2c_tx} CAPTURED TRANSACTIONS (3× DSPs)")),
-            ("RING UNDERRUNS", format!("{underruns}  (LATENCY: 11.6 MS @ 44.1 KHZ)")),
+            (
+                "MN19412A I2C",
+                format!("{i2c_tx} CAPTURED TRANSACTIONS (3× DSPs)"),
+            ),
+            (
+                "RING UNDERRUNS",
+                format!("{underruns}  (LATENCY: {lead_ms:.1} MS @ 44.1 KHZ)"),
+            ),
         ];
         for (i, (k, v)) in rows.iter().enumerate() {
             let y = 652.0 + i as f32 * 34.0;
-            cx.text(pos2(48.0, y), Align2::LEFT_CENTER, k, 11.5, MUTED, true, 1.8);
+            cx.text(
+                pos2(48.0, y),
+                Align2::LEFT_CENTER,
+                k,
+                11.5,
+                MUTED,
+                true,
+                1.8,
+            );
             cx.text(pos2(260.0, y), Align2::LEFT_CENTER, v, 12.5, INK, true, 1.2);
         }
     }

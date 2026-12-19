@@ -27,10 +27,10 @@ use crate::engine::{
     Engine, EngineStatus, MidiEvent, Shared, AUDIO_RING_CAP, BLOCK_FRAMES, NATIVE_SAMPLE_RATE,
     TARGET_LEAD_FRAMES,
 };
-use crate::params::{K5000Params, SavedProjectState};
+use crate::params::K5000Params;
 use crate::resampler::StereoResampler;
 
-const OFFLINE_WAIT_LIMIT: Duration = Duration::from_secs(2);
+const OFFLINE_WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 pub struct K5000Plugin {
     params: Arc<K5000Params>,
@@ -92,7 +92,12 @@ impl K5000Plugin {
             return;
         }
         let start = Instant::now();
-        while self.shared.status() == EngineStatus::Booting && start.elapsed() < Duration::from_secs(5) {
+        while (matches!(
+            self.shared.status(),
+            EngineStatus::Idle | EngineStatus::Booting
+        ) || self.shared.restoring_initial.load(Ordering::Acquire))
+            && start.elapsed() < OFFLINE_WAIT_LIMIT
+        {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -115,7 +120,9 @@ impl K5000Plugin {
         let ff_bias = self.params.macro_ff_bias.value();
         if ff_bias != self.last_ff_bias {
             self.last_ff_bias = ff_bias;
-            self.shared.daw_macro_ff_bias.store(ff_bias, Ordering::Release);
+            self.shared
+                .daw_macro_ff_bias
+                .store(ff_bias, Ordering::Release);
             dirty = true;
         }
         let atk = self.params.macro_attack.value();
@@ -236,13 +243,12 @@ impl Plugin for K5000Plugin {
         self.offline = buffer_config.process_mode == ProcessMode::Offline;
         self.shared.offline.store(self.offline, Ordering::Release);
 
-        // Size ring-buffer lead to cover the host's max buffer size without underruns
-        // (staying at 512 native frames / ~11.6 ms for <=512 buffers, scaling cleanly for 1024/2048).
-        let max_buf_native = ((buffer_config.max_buffer_size as f64)
-            * (NATIVE_SAMPLE_RATE as f64)
+        // Size ring-buffer lead to cover the host's max buffer size + 128-frame scheduling headroom
+        // without underruns (512 native frames / ~11.6 ms for <=384 buffers, scaling cleanly for 512/1024/2048).
+        let max_buf_native = ((buffer_config.max_buffer_size as f64) * (NATIVE_SAMPLE_RATE as f64)
             / (self.host_rate as f64))
             .ceil() as usize;
-        let lead_native = (max_buf_native
+        let lead_native = ((max_buf_native + 128)
             .max(TARGET_LEAD_FRAMES)
             .div_ceil(BLOCK_FRAMES)
             * BLOCK_FRAMES)
@@ -264,13 +270,16 @@ impl Plugin for K5000Plugin {
             .macros_resync_needed
             .store(false, Ordering::Release);
 
-        let settings = self
+        let mut settings = self
             .params
             .settings
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let saved: SavedProjectState = self.params.saved_project.read_clone();
+        // Always honor the DAW-persisted fx_enable parameter on cold boot and re-init
+        let fx_en = self.params.fx_enable.value();
+        settings.enable_fx = fx_en;
+        let (saved_bank_a_idx, saved_patch) = self.params.saved_project.read_bank_and_patch();
 
         if self.engine.is_none() {
             // Drain any stale Control items queued before first spawn
@@ -278,12 +287,15 @@ impl Plugin for K5000Plugin {
             self.engine = Some(Engine::spawn_with_state(
                 self.shared.clone(),
                 settings,
-                saved.bank_a_idx,
-                saved.patch,
+                saved_bank_a_idx,
+                saved_patch,
             ));
             self.shared.engine_spawned.store(true, Ordering::Release);
         } else if let Some(ref eng) = self.engine {
-            // Re-initialization (e.g. host sample-rate or buffer-size change): keep live patch intact.
+            // Re-initialization (e.g. host sample-rate / buffer-size change or preset recall):
+            // keep live patch intact while ensuring fx_enable matches restored param state.
+            self.shared
+                .push_control(crate::engine::Control::SetEnableFx(fx_en));
             eng.wake();
         }
         self.wait_for_boot_if_offline();
@@ -299,8 +311,10 @@ impl Plugin for K5000Plugin {
             }
             if drained > 0 {
                 self.shared.consumed.fetch_add(drained, Ordering::Relaxed);
-                eng.wake();
             }
+            // Signal worker lock-free to flush stale MIDI, silence voices, and clear FX tails
+            self.shared.pending_reset.store(true, Ordering::Release);
+            self.shared.wake_try();
         }
     }
 
@@ -326,6 +340,11 @@ impl Plugin for K5000Plugin {
             .swap(false, Ordering::AcqRel)
         {
             self.sync_cached_macros();
+            let fx_en = self.params.fx_enable.value();
+            self.shared
+                .daw_fx_enable
+                .store(if fx_en { 1 } else { 0 }, Ordering::Release);
+            self.shared.daw_macro_dirty.store(true, Ordering::Release);
         }
         let mut woke = self.sync_daw_macros() || !self.shared.control.is_empty();
 
@@ -342,14 +361,39 @@ impl Plugin for K5000Plugin {
                 .saturating_add(offset_native);
             let midi_bytes: Option<([u8; 3], u8)> = match event {
                 NoteEvent::NoteOn { note, velocity, .. } => {
-                    let vel = ((velocity * 127.0).round() as i32).clamp(1, 127) as u8;
-                    Some(([0x90, note & 0x7F, vel], 3))
+                    if note > 127 {
+                        None
+                    } else {
+                        let vel = ((velocity * 127.0).round() as i32).clamp(1, 127) as u8;
+                        Some(([0x90, note, vel], 3))
+                    }
                 }
                 NoteEvent::NoteOff { note, velocity, .. } => {
-                    let vel = ((velocity * 127.0).round() as i32).clamp(0, 127) as u8;
-                    Some(([0x80, note & 0x7F, vel], 3))
+                    if note > 127 {
+                        // CLAP wildcard key = -1 -> All Notes Off
+                        Some(([0xB0, 123, 0], 3))
+                    } else {
+                        let vel = ((velocity * 127.0).round() as i32).clamp(0, 127) as u8;
+                        Some(([0x80, note, vel], 3))
+                    }
                 }
-                NoteEvent::Choke { note, .. } => Some(([0x80, note & 0x7F, 0], 3)),
+                NoteEvent::Choke { note, .. } => {
+                    if note > 127 {
+                        // CLAP wildcard choke all -> All Notes Off
+                        Some(([0xB0, 123, 0], 3))
+                    } else {
+                        Some(([0x80, note, 0], 3))
+                    }
+                }
+                NoteEvent::PolyPressure { note, pressure, .. } => {
+                    let val = ((pressure * 127.0).round() as i32).clamp(0, 127) as u8;
+                    if note > 127 {
+                        // CLAP wildcard poly pressure -> Channel Pressure
+                        Some(([0xD0, val, 0], 2))
+                    } else {
+                        Some(([0xA0, note, val], 3))
+                    }
+                }
                 NoteEvent::MidiProgramChange { program, .. } => {
                     self.shared
                         .pending_bank_a_pc
@@ -361,9 +405,11 @@ impl Plugin for K5000Plugin {
                     Some(MidiResult::Basic(mut bytes)) => {
                         let status = bytes[0];
                         // Map channel voice messages to MIDI Ch 1 (omni receive in K5000W Single Mode)
-                        // and prevent CLAP wildcard channel (-1) from ever becoming 0xFF System Reset.
+                        // and mask data bytes to 7-bit so CLAP wildcard values never become 0xFF Reset.
                         if (0x80..0xF0).contains(&status) {
                             bytes[0] = status & 0xF0;
+                            bytes[1] &= 0x7F;
+                            bytes[2] &= 0x7F;
                         } else if status == 0xFF {
                             continue;
                         }
@@ -386,7 +432,7 @@ impl Plugin for K5000Plugin {
 
         if frames > 0 {
             if let Some(ref eng) = self.engine {
-                if self.offline || eng.audio.slots() < frames {
+                if self.offline || eng.audio.slots() <= frames {
                     woke = true;
                 }
             }

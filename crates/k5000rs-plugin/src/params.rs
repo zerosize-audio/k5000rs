@@ -38,6 +38,12 @@ pub struct SavedProjectField {
     shared: RwLock<Option<Arc<Shared>>>,
 }
 
+impl Default for SavedProjectField {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SavedProjectField {
     pub fn new() -> Self {
         Self {
@@ -54,6 +60,19 @@ impl SavedProjectField {
 
     pub fn read_clone(&self) -> SavedProjectState {
         self.inner.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Narrow read of `(bank_a_idx, patch)` without cloning a potentially large User Bank.
+    pub fn read_bank_and_patch(&self) -> (u8, Option<SinglePatch>) {
+        self.inner
+            .read()
+            .map(|g| (g.bank_a_idx, g.patch.clone()))
+            .unwrap_or((0, None))
+    }
+
+    /// Narrow read of `imported_idx` without cloning the User Bank patches.
+    pub fn read_imported_idx(&self) -> Option<usize> {
+        self.inner.read().ok().and_then(|g| g.imported_idx)
     }
 
     pub fn write_patch(&self, bank_a_idx: u8, patch: SinglePatch) {
@@ -81,11 +100,20 @@ impl SavedProjectField {
             g.imported_idx = idx;
         }
     }
+
+    pub fn update_imported_patch(&self, idx: usize, patch: SinglePatch) {
+        if let Ok(mut g) = self.inner.write() {
+            if let Some(slot) = g.imported_bank.get_mut(idx) {
+                *slot = patch;
+            }
+        }
+    }
 }
 
 impl<'a> PersistentField<'a, SavedProjectState> for SavedProjectField {
     fn set(&self, new_value: SavedProjectState) {
-        let to_restore = new_value.patch.clone().map(|p| (new_value.bank_a_idx, p));
+        let bank_a_idx = new_value.bank_a_idx;
+        let to_restore = new_value.patch.clone();
         if let Ok(mut g) = self.inner.write() {
             *g = new_value;
         }
@@ -96,18 +124,23 @@ impl<'a> PersistentField<'a, SavedProjectState> for SavedProjectField {
                 shared
                     .macros_resync_needed
                     .store(true, std::sync::atomic::Ordering::Release);
-                // Only push Control::RestoreProject here if the worker thread is ALREADY running
-                // (DAW called set_state() after initialize()). When set_state() runs before
-                // initialize(), initialize() passes saved_project directly to spawn_with_state().
+                // Only push Control here if the worker thread is ALREADY running (DAW called
+                // set_state() after initialize()). When set_state() runs before initialize(),
+                // initialize() passes saved_project directly to spawn_with_state().
                 if shared
                     .engine_spawned
                     .load(std::sync::atomic::Ordering::Acquire)
                 {
-                    if let Some((bank_a_idx, patch)) = to_restore {
+                    if let Some(patch) = to_restore {
                         shared.push_control(Control::RestoreProject {
                             bank_a_idx,
                             patch: Box::new(patch),
                         });
+                    } else {
+                        shared
+                            .restore_rev
+                            .fetch_add(1, std::sync::atomic::Ordering::Release);
+                        shared.push_control(Control::LoadBankAPatch(bank_a_idx));
                     }
                 }
             }
@@ -122,6 +155,32 @@ impl<'a> PersistentField<'a, SavedProjectState> for SavedProjectField {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Mirror live engine active_patch & bank_a_idx so headless DAW macro automation and
+        // MIDI Program Changes persist accurately on project save even if the editor never opened.
+        if let Ok(sg) = self.shared.read() {
+            if let Some(ref shared) = *sg {
+                if shared
+                    .engine_spawned
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    if let Ok(live) = shared.active_patch.read() {
+                        let snapshot = SavedProjectState {
+                            bank_a_idx: shared
+                                .current_bank_a_idx
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                as u8,
+                            patch: Some(live.clone()),
+                            imported_bank_name: g.imported_bank_name.clone(),
+                            imported_bank: g.imported_bank.clone(),
+                            imported_idx: g.imported_idx,
+                        };
+                        drop(live);
+                        drop(g);
+                        return f(&snapshot);
+                    }
+                }
+            }
+        }
         f(&g)
     }
 }

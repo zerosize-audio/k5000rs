@@ -66,7 +66,10 @@ pub fn grip(ui: &mut Ui, state: &EguiState) {
     let corner = Pos2::new(w - 14.0, h - 14.0);
     for d in [4.0_f32, 8.0, 12.0] {
         ui.painter().line_segment(
-            [Pos2::new(corner.x - d, corner.y), Pos2::new(corner.x, corner.y - d)],
+            [
+                Pos2::new(corner.x - d, corner.y),
+                Pos2::new(corner.x, corner.y - d),
+            ],
             stroke,
         );
     }
@@ -75,7 +78,7 @@ pub fn grip(ui: &mut Ui, state: &EguiState) {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
     }
     if r.double_clicked() {
-        let _ = state.set_requested_size(size_for(DEFAULT_SCALE));
+        state.set_requested_size(size_for(DEFAULT_SCALE));
         return;
     }
     if r.dragged() {
@@ -84,7 +87,7 @@ pub fn grip(ui: &mut Ui, state: &EguiState) {
             let px = pos.x * zoom;
             let py = pos.y * zoom;
             let s = (px / w).max(py / h).clamp(MIN_SCALE, MAX_SCALE);
-            let _ = state.set_requested_size(size_for(s));
+            state.set_requested_size(size_for(s));
         }
     }
 }

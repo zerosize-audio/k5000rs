@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use k5000rs_plugin::engine::{Control, Engine, EngineStatus, MidiEvent, Shared};
 use k5000rs_plugin::os_files::{PluginSettings, RomMode};
-use k5000rs_plugin::patch::{
-    src_idx, sysex_formant, sysex_reverb, sysex_soft_harm, SinglePatch,
-};
+use k5000rs_plugin::patch::{src_idx, sysex_formant, sysex_reverb, sysex_soft_harm, SinglePatch};
 use k5000rs_plugin::resampler::StereoResampler;
 use k5000rs_plugin::K5000Plugin;
 use nih_plug::prelude::Plugin;
@@ -112,10 +110,12 @@ fn engine_boots_cc0_rom_plays_audio_edits_sysex_and_hot_rebuilds_custom_wav_rom(
 
     let shared = Shared::new();
     shared.offline.store(true, Ordering::Release);
-    let mut settings = PluginSettings::default();
-    settings.firmware_path = Some(fw);
-    settings.rom_mode = RomMode::Cc0Default;
-    settings.enable_fx = true;
+    let mut settings = PluginSettings {
+        firmware_path: Some(fw),
+        rom_mode: RomMode::Cc0Default,
+        enable_fx: true,
+        ..PluginSettings::default()
+    };
 
     let mut engine = Engine::spawn(shared.clone(), settings.clone());
 
@@ -167,7 +167,7 @@ fn engine_boots_cc0_rom_plays_audio_edits_sysex_and_hot_rebuilds_custom_wav_rom(
             shared.consumed.fetch_add(1, Ordering::Relaxed);
             max_abs = max_abs.max(l.abs()).max(r.abs());
             frames_collected += 1;
-            if frames_collected % 256 == 0 {
+            if frames_collected.is_multiple_of(256) {
                 engine.wake();
             }
         } else {
@@ -302,7 +302,12 @@ fn apply_full_patch_switches_5src_to_2src_pcm_zero_drop() {
         k5000rs_plugin::engine::apply_full_patch_to_machine(&mut cpu, &mut bus, &cur, next);
         let mut wr = k5000rs_plugin::patch::SinglePatch::default();
         wr.sync_from_work_ram(&*bus.work_ram);
-        assert_eq!(wr.common.num_sources(), 2, "source count mismatch for {}", next.name());
+        assert_eq!(
+            wr.common.num_sources(),
+            2,
+            "source count mismatch for {}",
+            next.name()
+        );
         for s in 0..2 {
             assert_eq!(
                 wr.sources[s].wave_id(),

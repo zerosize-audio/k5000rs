@@ -148,44 +148,44 @@ pub struct BuiltRomSet {
 pub fn category_for_wave(idx: usize) -> WaveCategory {
     match idx {
         // === Bank B GM / Workstation PCM Waves (`0..340` == Kawai #1..#341) ===
-        0..=9 => WaveCategory::Piano,           // OldUprit1..E.Grand3
-        10..=15 => WaveCategory::EPiano,        // Metallic1, E.Piano1..4
-        16 => WaveCategory::Clavi,              // Clavi1
-        17..=24 => WaveCategory::Organ,         // Drawbar1..ChrcOrg2
-        25..=27 | 29 | 32 => WaveCategory::Bell,// Celesta1, Vibe, Glocken1..2, TubulBel
+        0..=9 => WaveCategory::Piano,             // OldUprit1..E.Grand3
+        10..=15 => WaveCategory::EPiano,          // Metallic1, E.Piano1..4
+        16 => WaveCategory::Clavi,                // Clavi1
+        17..=24 => WaveCategory::Organ,           // Drawbar1..ChrcOrg2
+        25..=27 | 29 | 32 => WaveCategory::Bell,  // Celesta1, Vibe, Glocken1..2, TubulBel
         28 | 31 | 33 => WaveCategory::MalletPerc, // Marimba, Xylophon, Stl Drum
-        30 => WaveCategory::SynthPad,           // NewAge1
-        34..=35 => WaveCategory::PercAttack,    // Timpani1, CncertBD1
+        30 => WaveCategory::SynthPad,             // NewAge1
+        34..=35 => WaveCategory::PercAttack,      // Timpani1, CncertBD1
         36..=39 | 41 | 43..=52 | 54..=66 | 68..=78 => WaveCategory::PluckGuitar, // Guitars/Banjo/Sitar/Harp
-        40 | 42 => WaveCategory::SynthPad,      // Atmosphr1, Sci-Fi1
-        53 => WaveCategory::SynthBass,          // TubeBass1
-        67 => WaveCategory::Organ,              // RockOrgn1
+        40 | 42 => WaveCategory::SynthPad, // Atmosphr1, Sci-Fi1
+        53 => WaveCategory::SynthBass,     // TubeBass1
+        67 => WaveCategory::Organ,         // RockOrgn1
         79..=86 | 88 | 90..=91 | 94..=96 => WaveCategory::AcousticBass, // Ac.Bass1..4, FngBass, PickBass, Fretless, SlapBas
-        87 | 89 | 92..=93 => WaveCategory::PluckGuitar, // MutePlck1..2, FunkGtr1..2
-        97..=103 => WaveCategory::SynthBass,    // SynBass1..5, HouseBass1..2
+        87 | 89 | 92..=93 => WaveCategory::PluckGuitar,                 // MutePlck1..2, FunkGtr1..2
+        97..=103 => WaveCategory::SynthBass, // SynBass1..5, HouseBass1..2
         104..=116 | 119..=121 | 123 => WaveCategory::Strings, // Violin..Strings4, Pizzicto, SynStrg1..2
         117..=118 | 124 | 126..=127 => WaveCategory::SynthPad, // Atmosphr2, Sweep1, Poly Syn1, Soundtrk1..2
-        122 => WaveCategory::Brass,             // SynBras1
-        125 => WaveCategory::Crystal,           // Rain1
-        128 => WaveCategory::SynthBass,         // SynBass5
-        129..=130 => WaveCategory::Strings,     // SynStrg3..4
-        131..=132 => WaveCategory::Brass,       // SynBras2..3
+        122 => WaveCategory::Brass,                            // SynBras1
+        125 => WaveCategory::Crystal,                          // Rain1
+        128 => WaveCategory::SynthBass,                        // SynBass5
+        129..=130 => WaveCategory::Strings,                    // SynStrg3..4
+        131..=132 => WaveCategory::Brass,                      // SynBras2..3
         133..=137 | 140..=141 | 144 | 147..=149 | 152 | 154 => WaveCategory::SynthPad, // Chiff/Fifth/Sci-Fi2/Halo/Sweep2/NewAge2
         138..=139 | 142..=143 | 146 | 150..=151 | 153 | 155 => WaveCategory::VocalPad, // ChorAah/Voice1/Choir/Voi Ooh/SynVoice
-        145 => WaveCategory::Organ,             // RockOrgn2
-        156 => WaveCategory::Strings,           // Orchstra2
+        145 => WaveCategory::Organ,                                                    // RockOrgn2
+        156 => WaveCategory::Strings,                                                  // Orchstra2
         157..=172 | 179 => WaveCategory::Brass, // Oct.Bras, BrasSect, Brass, Orch hit, Trumpet, Tuba, TromBone, FrenchHr1..2
         173..=178 | 180..=182 => WaveCategory::Woodwind, // Saxes, Bassoon, EnglHorn
         183 => WaveCategory::Oboe,              // Oboe
         184..=197 | 199 => WaveCategory::Woodwind, // Winds, Shanai, BagPipe, Clarinet, Flute, Piccolo, PanFlute, Calliope, Shakhach
-        198 => WaveCategory::VocalPad,          // Voice2
-        200 => WaveCategory::MalletPerc,        // Kalimba1
-        201..=210 => WaveCategory::PercAttack,  // Agogo, WoodBlok, Toms, Syn.Drum, E.Percus, Scratch, Castanet, TaikoDrm
-        211 => WaveCategory::FxNoiseLoop,       // RevCymb1
-        212 => WaveCategory::Crystal,           // WndChime
-        213 => WaveCategory::BreathAirLoop,     // BrthNoiz
+        198 => WaveCategory::VocalPad,             // Voice2
+        200 => WaveCategory::MalletPerc,           // Kalimba1
+        201..=210 => WaveCategory::PercAttack, // Agogo, WoodBlok, Toms, Syn.Drum, E.Percus, Scratch, Castanet, TaikoDrm
+        211 => WaveCategory::FxNoiseLoop,      // RevCymb1
+        212 => WaveCategory::Crystal,          // WndChime
+        213 => WaveCategory::BreathAirLoop,    // BrthNoiz
         214..=218 | 220..=222 => WaveCategory::Woodwind, // Flute3..4, Recorder1, PanFlute2, Ocarina1, Piccolo2, TenorSax2
-        219 => WaveCategory::Organ,             // DrawBar4
+        219 => WaveCategory::Organ,                      // DrawBar4
         223..=263 => WaveCategory::FxNoiseLoop, // SeaShore, Wind, FretNoiz, SFX, Omni1..2, Rain3
         264 | 270 => WaveCategory::PluckGuitar, // MuteGtr2, FeedbkGt2
         265 => WaveCategory::Bell,              // MusicBox1
@@ -193,23 +193,23 @@ pub fn category_for_wave(idx: usize) -> WaveCategory {
         267 => WaveCategory::Strings,           // Bowed1
         268 | 271 => WaveCategory::PercAttack,  // ConcrtBD2, Timpani2
         269 => WaveCategory::AcousticBass,      // FngBass3
-        272..=283 => WaveCategory::SynthSaw,    // SawLead / Dr.Solo / DistClav / Bass&Ld / Poly Syn2
+        272..=283 => WaveCategory::SynthSaw, // SawLead / Dr.Solo / DistClav / Bass&Ld / Poly Syn2
         284..=289 => WaveCategory::SynthSquare, // SquarLd1..4, Dist.Sqr1..2
-        290..=292 => WaveCategory::EPiano,      // E.Piano5..7
-        293 => WaveCategory::Clavi,             // Clavi2
+        290..=292 => WaveCategory::EPiano,   // E.Piano5..7
+        293 => WaveCategory::Clavi,          // Clavi2
         294..=295 => WaveCategory::Harpsichord, // Hrpschrd1..2
         296..=300 | 302..=305 => WaveCategory::Organ, // PercOrg3..4, DrawBar5, DetunOr2..3, 60's Org, ChrcOrg3, ReedOrgn1..2
-        301 => WaveCategory::CheesyOrgan,       // CheseOrg
-        306..=312 => WaveCategory::Bandoneon,   // Accord.1..4, TangoAcd1..2, Harmnica
-        313..=314 | 318..=319 => WaveCategory::Bell, // Celesta2, MusicBox2, TnklBell1..2
-        315..=316 => WaveCategory::Crystal,     // Crystal1..2
-        317 => WaveCategory::MalletPerc,        // Kalimba2
-        320..=323 => WaveCategory::PluckGuitar, // JazzGtr2, MelowGt1..2, Hawaiian
-        324..=326 => WaveCategory::SynthBass,   // SynBass6..8
-        327..=328 => WaveCategory::Brass,       // SynBras4..5
+        301 => WaveCategory::CheesyOrgan,             // CheseOrg
+        306..=312 => WaveCategory::Bandoneon,         // Accord.1..4, TangoAcd1..2, Harmnica
+        313..=314 | 318..=319 => WaveCategory::Bell,  // Celesta2, MusicBox2, TnklBell1..2
+        315..=316 => WaveCategory::Crystal,           // Crystal1..2
+        317 => WaveCategory::MalletPerc,              // Kalimba2
+        320..=323 => WaveCategory::PluckGuitar,       // JazzGtr2, MelowGt1..2, Hawaiian
+        324..=326 => WaveCategory::SynthBass,         // SynBass6..8
+        327..=328 => WaveCategory::Brass,             // SynBras4..5
         329..=330 | 332..=334 => WaveCategory::SynthPad, // Warm1..2, Sweep3..4, Goblns2
-        331 => WaveCategory::Strings,           // Bowed2
-        335..=340 => WaveCategory::Woodwind,    // Whistle1..2, Ocarina2, Recorder2, BagPipe2, Shanai2
+        331 => WaveCategory::Strings,                 // Bowed2
+        335..=340 => WaveCategory::Woodwind, // Whistle1..2, Ocarina2, Recorder2, BagPipe2, Shanai2
 
         // === K5000 S/R/W Additive-Bank PCM Waves (`341..463` == Kawai #342..#464) ===
         // 341..348: #342 Piano Noise Attack .. #349 Zipper Noise Attack (8 one-shot noise/inst attacks)
@@ -332,7 +332,7 @@ fn cap_harmonics(desired: usize, mip_tier: u8) -> usize {
 /// and mip-map tier `mip_tier` (`0` = low/mid, `1` = C5, `2` = C6+).
 /// Looped waveforms use an exact integer number of C4 cycles (zero click at loop boundary!).
 fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, bool) {
-    let mut rng = Rng::new((idx as u64 + 1) * 0x517C_C1B7_2722_0A95 ^ (mip_tier as u64));
+    let mut rng = Rng::new(((idx as u64 + 1) * 0x517C_C1B7_2722_0A95) ^ (mip_tier as u64));
     let variant = (idx % 8) as f32;
 
     // Exact integer-cycle loop lengths for C4 (261.6256 Hz @ 44.1 kHz):
@@ -415,11 +415,11 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let base_w = std::f64::consts::TAU * cycles / (n as f64);
             let lfo_w = std::f64::consts::TAU / (n as f64);
             let mut amp_tbl = [0.0f32; 32];
-            for h in 1..=max_h {
+            for (h, slot) in amp_tbl.iter_mut().enumerate().take(max_h + 1).skip(1) {
                 let hf = h as f32;
-                amp_tbl[h] = (1.0 / hf) * (1.0 - (hf / (max_h as f32 + 2.0)).powi(2));
+                *slot = (1.0 / hf) * (1.0 - (hf / (max_h as f32 + 2.0)).powi(2));
             }
-            for i in 0..n {
+            for (i, sample) in out.iter_mut().enumerate() {
                 let ang = base_w * (i as f64);
                 let pw = 0.34 + 0.15 * (lfo_w * (i as f64)).sin();
                 let dphi = std::f64::consts::TAU * pw;
@@ -432,8 +432,8 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                 let (mut s1, mut c1) = (sa, ca);
                 let (mut s2, mut c2) = (sb, cb);
                 let mut sum = 0.0f64;
-                for h in 1..=max_h {
-                    sum += (amp_tbl[h] as f64) * (s1 - s2);
+                for &amp in amp_tbl.iter().take(max_h + 1).skip(1) {
+                    sum += (amp as f64) * (s1 - s2);
                     let ns1 = s1 * ca + c1 * sa;
                     c1 = c1 * ca - s1 * sa;
                     s1 = ns1;
@@ -441,7 +441,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     c2 = c2 * cb - s2 * sb;
                     s2 = ns2;
                 }
-                out[i] = sum as f32;
+                *sample = sum as f32;
             }
             (out, true)
         }
@@ -462,7 +462,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                 saw_tbl[h] = 0.68 * roll / hf.powf(1.0);
                 pwm_tbl[h] = 0.42 * roll / hf.powf(0.95);
             }
-            for i in 0..n {
+            for (i, sample) in out.iter_mut().enumerate() {
                 let ang = base_w * (i as f64);
                 let pw = 0.32 + 0.14 * (lfo_w * (i as f64)).sin();
                 let ang2 = ang - std::f64::consts::TAU * pw;
@@ -480,7 +480,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     c2 = c2 * cb - s2 * sb;
                     s2 = ns2;
                 }
-                out[i] = sum as f32;
+                *sample = sum as f32;
             }
             (out, true)
         }
@@ -554,7 +554,8 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     if cyc * (h as f64) > 256.0 * (max_h as f64) {
                         continue;
                     }
-                    let a = vg * (1.0 / hf.powf(1.05)) * (1.0 - (hf / (max_h as f32 + 2.0)).powi(2));
+                    let a =
+                        vg * (1.0 / hf.powf(1.05)) * (1.0 - (hf / (max_h as f32 + 2.0)).powi(2));
                     let w = std::f64::consts::TAU * cyc * (h as f64) / (n as f64);
                     let ph = (rng.next_f32() as f64) * std::f64::consts::PI;
                     add_sine(&mut out, a, w, ph);
@@ -624,9 +625,9 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                 &[1.0, 0.48, 0.18, 0.08, 0.03]
             };
             let max_h = cap_harmonics(weights.len(), mip_tier);
-            for h0 in 0..max_h {
+            for (h0, &weight) in weights.iter().enumerate().take(max_h) {
                 let w = std::f64::consts::TAU * cycles * ((h0 + 1) as f64) / (n as f64);
-                add_sine(&mut out, weights[h0], w, 0.0);
+                add_sine(&mut out, weight, w, 0.0);
             }
             (out, true)
         }
@@ -635,7 +636,14 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let n = loop_len_32;
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
-            let bright = cap_harmonics(if cat == WaveCategory::SynthBass { 14 } else { 8 }, mip_tier);
+            let bright = cap_harmonics(
+                if cat == WaveCategory::SynthBass {
+                    14
+                } else {
+                    8
+                },
+                mip_tier,
+            );
             for h in 1..=bright {
                 let hf = h as f32;
                 let roll = if cat == WaveCategory::SynthBass {
@@ -643,7 +651,11 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                 } else {
                     1.0 / hf.powf(1.40)
                 };
-                let even_boost = if (h & 1) == 0 && (idx & 1) == 0 { 1.15 } else { 1.0 };
+                let even_boost = if (h & 1) == 0 && (idx & 1) == 0 {
+                    1.15
+                } else {
+                    1.0
+                };
                 let a = roll * even_boost;
                 let w = std::f64::consts::TAU * cycles * (h as f64) / (n as f64);
                 add_sine(&mut out, a, w, (variant * 0.18 * hf) as f64);
@@ -682,7 +694,11 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut out = vec![0.0f32; n];
             let max_h = cap_harmonics(14, mip_tier);
             // idx 391 (#392 Noisy Voise) = open "aah", idx 392 (#393 Noisy Human) = warm "ooh/mmm"
-            let (f1, f2) = if (idx & 1) == 1 { (2.9f32, 5.4f32) } else { (1.9f32, 4.0f32) };
+            let (f1, f2) = if (idx & 1) == 1 {
+                (2.9f32, 5.4f32)
+            } else {
+                (1.9f32, 4.0f32)
+            };
             for &cyc in detunes {
                 for h in 1..=max_h {
                     let hf = h as f32;
@@ -721,11 +737,13 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let n = loop_len_32;
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
-            let weights = [0.8, 1.0, 0.95, 0.82, 0.68, 0.52, 0.38, 0.28, 0.20, 0.14, 0.09, 0.06];
+            let weights = [
+                0.8, 1.0, 0.95, 0.82, 0.68, 0.52, 0.38, 0.28, 0.20, 0.14, 0.09, 0.06,
+            ];
             let max_h = cap_harmonics(weights.len(), mip_tier);
-            for h0 in 0..max_h {
+            for (h0, &weight) in weights.iter().enumerate().take(max_h) {
                 let w = std::f64::consts::TAU * cycles * ((h0 + 1) as f64) / (n as f64);
-                add_sine(&mut out, weights[h0], w, 0.0);
+                add_sine(&mut out, weight, w, 0.0);
             }
             (out, true)
         }
@@ -734,9 +752,26 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
             let harmonics: &[(usize, f32)] = if cat == WaveCategory::CheesyOrgan {
-                &[(1, 0.9), (2, 0.75), (3, 0.95), (4, 0.65), (5, 0.55), (7, 0.40), (9, 0.28)]
+                &[
+                    (1, 0.9),
+                    (2, 0.75),
+                    (3, 0.95),
+                    (4, 0.65),
+                    (5, 0.55),
+                    (7, 0.40),
+                    (9, 0.28),
+                ]
             } else {
-                &[(1, 1.0), (2, 0.85), (3, 0.65), (4, 0.55), (6, 0.38), (8, 0.28), (10, 0.14), (12, 0.10)]
+                &[
+                    (1, 1.0),
+                    (2, 0.85),
+                    (3, 0.65),
+                    (4, 0.55),
+                    (6, 0.38),
+                    (8, 0.28),
+                    (10, 0.14),
+                    (12, 0.10),
+                ]
             };
             let max_h = cap_harmonics(12, mip_tier);
             for &(h, a) in harmonics {
@@ -764,7 +799,10 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             }
             (out, true)
         }
-        WaveCategory::Piano | WaveCategory::EPiano | WaveCategory::SoftEP | WaveCategory::DigiEP => {
+        WaveCategory::Piano
+        | WaveCategory::EPiano
+        | WaveCategory::SoftEP
+        | WaveCategory::DigiEP => {
             let n = loop_len_32;
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
@@ -781,13 +819,33 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                 let hf = h as f32;
                 let a = match cat {
                     WaveCategory::SoftEP => {
-                        if h == 1 { 1.0 } else if h == 2 { 0.32 } else if h == 3 { 0.14 } else { 0.06 / hf }
+                        if h == 1 {
+                            1.0
+                        } else if h == 2 {
+                            0.32
+                        } else if h == 3 {
+                            0.14
+                        } else {
+                            0.06 / hf
+                        }
                     }
                     WaveCategory::DigiEP => {
-                        if h == 1 { 1.0 } else if h == 7 || h == 11 { 0.24 } else { 0.35 / hf.powf(1.5) }
+                        if h == 1 {
+                            1.0
+                        } else if h == 7 || h == 11 {
+                            0.24
+                        } else {
+                            0.35 / hf.powf(1.5)
+                        }
                     }
                     WaveCategory::EPiano => {
-                        if h == 1 { 1.0 } else if h == 7 { 0.20 } else { 0.42 / hf.powf(1.7) }
+                        if h == 1 {
+                            1.0
+                        } else if h == 7 {
+                            0.20
+                        } else {
+                            0.42 / hf.powf(1.7)
+                        }
                     }
                     _ => 1.0 / hf.powf(1.30),
                 };
@@ -801,7 +859,11 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
             let max_h = cap_harmonics(18, mip_tier);
-            let pluck_pos = if cat == WaveCategory::Harpsichord { 0.12 } else { 0.20 };
+            let pluck_pos = if cat == WaveCategory::Harpsichord {
+                0.12
+            } else {
+                0.20
+            };
             for h in 1..=max_h {
                 let hf = h as f32;
                 let a = ((PI * hf * pluck_pos).sin().abs() + 0.22) / hf.powf(0.88);
@@ -814,7 +876,14 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let n = loop_len_32;
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
-            let max_h = cap_harmonics(if cat == WaveCategory::PluckGuitar { 13 } else { 6 }, mip_tier);
+            let max_h = cap_harmonics(
+                if cat == WaveCategory::PluckGuitar {
+                    13
+                } else {
+                    6
+                },
+                mip_tier,
+            );
             for h in 1..=max_h {
                 let hf = h as f32;
                 let a = if cat == WaveCategory::Woodwind && (h & 1) == 0 {
@@ -832,9 +901,21 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let n = loop_len_128;
             let mut out = vec![0.0f32; n];
             let partials: &[(f64, f32)] = if cat == WaveCategory::Crystal {
-                &[(128.0, 0.90), (256.0, 0.52), (384.0, 0.38), (640.0, 0.28), (896.0, 0.18)]
+                &[
+                    (128.0, 0.90),
+                    (256.0, 0.52),
+                    (384.0, 0.38),
+                    (640.0, 0.28),
+                    (896.0, 0.18),
+                ]
             } else {
-                &[(128.0, 1.00), (256.0, 0.40), (354.0, 0.42), (512.0, 0.24), (692.0, 0.20)]
+                &[
+                    (128.0, 1.00),
+                    (256.0, 0.40),
+                    (354.0, 0.42),
+                    (512.0, 0.24),
+                    (692.0, 0.20),
+                ]
             };
             let max_cyc = 128.0 * (cap_harmonics(12, mip_tier) as f64);
             for &(cyc, a) in partials {
@@ -870,11 +951,32 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut out = vec![0.0f32; n];
             let (modes, a_lp, a_hp, air_gain): (&[(f64, f32)], f32, f32, f32) = match idx {
                 // #358 Enhancer Noise Loop: airy harmonic shimmer (Space 01, IceDust, CM1_Sara, GasLeak)
-                357 => (&[(128.0, 0.55), (256.0, 0.38), (384.0, 0.28), (512.0, 0.20)], 0.22, 0.08, 0.34),
+                357 => (
+                    &[(128.0, 0.55), (256.0, 0.38), (384.0, 0.28), (512.0, 0.20)],
+                    0.22,
+                    0.08,
+                    0.34,
+                ),
                 // #359 Tabla Spect. Noise Loop: warm resonant tabla body + silky skin air (PowerK5K!)
-                358 => (&[(128.0, 0.85), (256.0, 0.45), (384.0, 0.32), (306.0, 0.22), (512.0, 0.16)], 0.14, 0.04, 0.24),
+                358 => (
+                    &[
+                        (128.0, 0.85),
+                        (256.0, 0.45),
+                        (384.0, 0.32),
+                        (306.0, 0.22),
+                        (512.0, 0.16),
+                    ],
+                    0.14,
+                    0.04,
+                    0.24,
+                ),
                 // #360 Cave Spect. Noise Loop: dark hollow cavernous drone + soft wind (AZOIC, Chroom)
-                _ => (&[(128.0, 0.72), (192.0, 0.40), (256.0, 0.28), (384.0, 0.16)], 0.10, 0.025, 0.32),
+                _ => (
+                    &[(128.0, 0.72), (192.0, 0.40), (256.0, 0.28), (384.0, 0.16)],
+                    0.10,
+                    0.025,
+                    0.32,
+                ),
             };
             for &(cyc, a) in modes {
                 let w = std::f64::consts::TAU * cyc / (n as f64);
@@ -921,7 +1023,12 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                 // #355 Pipe Noise Loop (@Vocodor, DaMachin): smooth hollow tube wind + faint pipe fundamental
                 354 => (&[(1, 0.16), (2, 0.06)], 0.17, 0.05, 0.95),
                 // #356 Saw Noise Loop (NoyxHit1): bright raspy filtered saw-chiff noise
-                355 => (&[(1, 0.16), (2, 0.12), (3, 0.09), (4, 0.06)], 0.34, 0.09, 0.95),
+                355 => (
+                    &[(1, 0.16), (2, 0.12), (3, 0.09), (4, 0.06)],
+                    0.34,
+                    0.09,
+                    0.95,
+                ),
                 // #357 Gorgo Noise Loop (NoyxHit1) & #214 BrthNoiz: dark guttural formant breath
                 _ => (&[(1, 0.15), (2, 0.11), (3, 0.08)], 0.14, 0.04, 0.95),
             };
@@ -955,9 +1062,13 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut lp = 0.0f32;
             let mut hp = 0.0f32;
             let f0 = ROOT_C4_HZ;
-            for i in 0..n {
+            for (i, sample) in out.iter_mut().enumerate() {
                 let t = (i as f32) / ROM_SAMPLE_RATE;
-                let fade_end = if i + 128 > n { ((n - i) as f32) / 128.0 } else { 1.0 };
+                let fade_end = if i + 128 > n {
+                    ((n - i) as f32) / 128.0
+                } else {
+                    1.0
+                };
                 let r = rng.next_f32();
                 let s = match idx {
                     // 341..348: Noise Attacks (Piano hammer, EP tine, Percus, Dist Gtr, Orch bow, Flanged, Saw, Zipper)
@@ -990,16 +1101,21 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                         let env_t = (-t * 24.0).exp();
                         let env_b = (-t * 34.0).exp();
                         let tone = if idx == 381 {
-                            (TAU * f0 * t).sin() + 0.25 * (TAU * f0 * 3.0 * t).sin() // Flute chiff
+                            (TAU * f0 * t).sin() + 0.25 * (TAU * f0 * 3.0 * t).sin()
+                        // Flute chiff
                         } else {
-                            (TAU * f0 * t).sin() + 0.55 * (TAU * f0 * 2.0 * t).sin() + 0.32 * (TAU * f0 * 3.0 * t).sin()
+                            (TAU * f0 * t).sin()
+                                + 0.55 * (TAU * f0 * 2.0 * t).sin()
+                                + 0.32 * (TAU * f0 * 3.0 * t).sin()
                         };
                         tone * env_t * 0.65 + (lp - hp) * env_b * 0.75
                     }
                     // 384..387: Voltage / BBDigi / BBDX / BBBlip — crisp FM/digital synth blip transients
                     384..=387 => {
                         let env = (-t * 44.0).exp();
-                        let fm = (TAU * f0 * (3.0 + (idx - 384) as f32) * t).sin() * 1.8 * (-t * 60.0).exp();
+                        let fm = (TAU * f0 * (3.0 + (idx - 384) as f32) * t).sin()
+                            * 1.8
+                            * (-t * 60.0).exp();
                         (TAU * f0 * t + fm).sin() * env
                     }
                     // 388..389: Techno Hit / Techno Attack — punchy fifth+octave synth chord stab
@@ -1030,7 +1146,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                         tone * env_tone * 0.82 + lp * env_click * 0.28
                     }
                 };
-                out[i] = s * fade_end;
+                *sample = s * fade_end;
             }
             (out, false)
         }
@@ -1041,9 +1157,13 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut lp = 0.0f32;
             let mut hp = 0.0f32;
             let mut ph = 0.0f32;
-            for i in 0..n {
+            for (i, sample) in out.iter_mut().enumerate() {
                 let t = (i as f32) / ROM_SAMPLE_RATE;
-                let fade_end = if i + 128 > n { ((n - i) as f32) / 128.0 } else { 1.0 };
+                let fade_end = if i + 128 > n {
+                    ((n - i) as f32) / 128.0
+                } else {
+                    1.0
+                };
                 let r = rng.next_f32();
                 let s = match idx {
                     // 424..425: BD Attack, Ana Kick — tight punchy analog kick (190 Hz -> 48 Hz)
@@ -1114,7 +1234,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                         ph.sin() * (-t * 24.0).exp() * 0.80 + lp * (-t * 60.0).exp() * 0.24
                     }
                 };
-                out[i] = s * fade_end;
+                *sample = s * fade_end;
             }
             (out, false)
         }
@@ -1126,21 +1246,90 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let max_h = cap_harmonics(10, mip_tier);
             let (partials, beats, mod_depth): (&[(f64, f32)], f32, f32) = match idx {
                 // Omnibus 1 (#457): bright rhythmic fifth arpeggio pulse
-                456 => (&[(128.0, 0.85), (192.0, 0.58), (256.0, 0.45), (384.0, 0.30)], 4.0, 0.48),
+                456 => (
+                    &[(128.0, 0.85), (192.0, 0.58), (256.0, 0.45), (384.0, 0.30)],
+                    4.0,
+                    0.48,
+                ),
                 // Omnibus 2 (#458, Gate4_#4): punchy gated octave-chord pulse
-                457 => (&[(128.0, 0.90), (256.0, 0.65), (384.0, 0.42), (512.0, 0.32), (640.0, 0.22)], 4.0, 0.58),
+                457 => (
+                    &[
+                        (128.0, 0.90),
+                        (256.0, 0.65),
+                        (384.0, 0.42),
+                        (512.0, 0.32),
+                        (640.0, 0.22),
+                    ],
+                    4.0,
+                    0.58,
+                ),
                 // Omnibus 3 (#459, ElectHvn): ethereal shimmering bell-pad texture
-                458 => (&[(128.0, 0.72), (256.0, 0.48), (384.0, 0.42), (512.0, 0.32), (768.0, 0.22)], 2.0, 0.30),
+                458 => (
+                    &[
+                        (128.0, 0.72),
+                        (256.0, 0.48),
+                        (384.0, 0.42),
+                        (512.0, 0.32),
+                        (768.0, 0.22),
+                    ],
+                    2.0,
+                    0.30,
+                ),
                 // Omnibus 4 (#460, Gruppen): metallic FM-clang rhythmic sequence
-                459 => (&[(128.0, 0.80), (180.0, 0.52), (256.0, 0.40), (360.0, 0.32), (512.0, 0.20)], 3.0, 0.52),
+                459 => (
+                    &[
+                        (128.0, 0.80),
+                        (180.0, 0.52),
+                        (256.0, 0.40),
+                        (360.0, 0.32),
+                        (512.0, 0.20),
+                    ],
+                    3.0,
+                    0.52,
+                ),
                 // Omnibus 5 (#461, Gate4_#1/#2): syncopated harmonic synth gate
-                460 => (&[(128.0, 0.88), (192.0, 0.55), (320.0, 0.44), (448.0, 0.28), (512.0, 0.22)], 3.0, 0.56),
+                460 => (
+                    &[
+                        (128.0, 0.88),
+                        (192.0, 0.55),
+                        (320.0, 0.44),
+                        (448.0, 0.28),
+                        (512.0, 0.22),
+                    ],
+                    3.0,
+                    0.56,
+                ),
                 // Omnibus 6 (#462): sweeping hollow odd-harmonic pulse
-                461 => (&[(128.0, 0.90), (384.0, 0.55), (640.0, 0.34), (896.0, 0.18)], 2.0, 0.45),
+                461 => (
+                    &[(128.0, 0.90), (384.0, 0.55), (640.0, 0.34), (896.0, 0.18)],
+                    2.0,
+                    0.45,
+                ),
                 // Omnibus 7 (#463, Cyber@FX): sci-fi crystalline FM pulse
-                462 => (&[(128.0, 0.75), (256.0, 0.48), (354.0, 0.44), (512.0, 0.30), (692.0, 0.22)], 4.0, 0.50),
+                462 => (
+                    &[
+                        (128.0, 0.75),
+                        (256.0, 0.48),
+                        (354.0, 0.44),
+                        (512.0, 0.30),
+                        (692.0, 0.22),
+                    ],
+                    4.0,
+                    0.50,
+                ),
                 // Omnibus 8 (#464, Steel & Thumper): deep pulsing metallic/sub-harmonic industrial groove
-                _ => (&[(128.0, 1.00), (192.0, 0.46), (256.0, 0.62), (384.0, 0.34), (512.0, 0.28), (640.0, 0.20)], 2.0, 0.54),
+                _ => (
+                    &[
+                        (128.0, 1.00),
+                        (192.0, 0.46),
+                        (256.0, 0.62),
+                        (384.0, 0.34),
+                        (512.0, 0.28),
+                        (640.0, 0.20),
+                    ],
+                    2.0,
+                    0.54,
+                ),
             };
             for (pi, &(cyc, a)) in partials.iter().enumerate() {
                 if pi >= max_h {
@@ -1343,7 +1532,7 @@ pub fn decode_wav_to_mono_44k(bytes: &[u8]) -> Result<DecodedWav, String> {
         pos = body_end + (sz & 1);
     }
 
-    if sample_rate < 4_000 || sample_rate > 384_000 {
+    if !(4_000..=384_000).contains(&sample_rate) {
         return Err(format!("Unsupported WAV sample rate: {sample_rate} Hz"));
     }
     let bytes_per_sample = match (fmt_tag, bits) {
@@ -1383,17 +1572,27 @@ pub fn decode_wav_to_mono_44k(bytes: &[u8]) -> Result<DecodedWav, String> {
                 (1, 8) => ((frame[o] as f32) - 128.0) * (1.0 / 128.0),
                 (1, 16) => i16::from_le_bytes([frame[o], frame[o + 1]]) as f32 * (1.0 / 32768.0),
                 (1, 24) => {
-                    let sign_ext = if (frame[o + 2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let sign_ext = if (frame[o + 2] & 0x80) != 0 {
+                        0xFF
+                    } else {
+                        0x00
+                    };
                     let v = i32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], sign_ext]);
                     (v as f32) * (1.0 / 8_388_608.0)
                 }
                 (1, 32) => {
-                    let v = i32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
+                    let v =
+                        i32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
                     (v as f32) * (1.0 / 2_147_483_648.0)
                 }
                 (3, 32) => {
-                    let v = f32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
-                    if v.is_finite() { v } else { 0.0 }
+                    let v =
+                        f32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]]);
+                    if v.is_finite() {
+                        v
+                    } else {
+                        0.0
+                    }
                 }
                 (3, 64) => {
                     let v = f64::from_le_bytes([
@@ -1406,7 +1605,11 @@ pub fn decode_wav_to_mono_44k(bytes: &[u8]) -> Result<DecodedWav, String> {
                         frame[o + 6],
                         frame[o + 7],
                     ]);
-                    if v.is_finite() { v as f32 } else { 0.0 }
+                    if v.is_finite() {
+                        v as f32
+                    } else {
+                        0.0
+                    }
                 }
                 _ => 0.0,
             };
@@ -1585,7 +1788,7 @@ pub fn build_cc0_rom_with_slots(
             firmware[ptr_off + 3],
         ]);
         all_ptrs.push(va);
-        if va >= BOOT_ROM_BASE && va < SAMPLE_HDR_TABLE_VA {
+        if (BOOT_ROM_BASE..SAMPLE_HDR_TABLE_VA).contains(&va) {
             boot_ptrs.push(va);
         }
     }
@@ -1648,14 +1851,16 @@ pub fn build_cc0_rom_with_slots(
     };
 
     // 1. Populate all 464 PCM Waves (`0..463` == Kawai #1..#464)
-    for w in 0..NUM_PCM_WAVES {
-        let desc_va = all_ptrs[w];
+    for (w, &desc_va) in all_ptrs.iter().enumerate().take(NUM_PCM_WAVES) {
         let cat = category_for_wave(w);
         let base_sample_id = (w + 1) as u16; // 1-indexed (STMATE.SYS 0x1123F6..0x112408)
 
         let mut custom_f32: Option<Vec<f32>> = None;
         let (samples_lo, looped) = if let Some(path) = custom_map.get(&w) {
-            match fs::read(path).map_err(|e| format!("{e}")).and_then(|b| decode_wav_to_mono_44k(&b)) {
+            match fs::read(path)
+                .map_err(|e| format!("{e}"))
+                .and_then(|b| decode_wav_to_mono_44k(&b))
+            {
                 Ok(decoded) => {
                     custom_wav_count += 1;
                     if decoded.truncated {
@@ -1682,19 +1887,33 @@ pub fn build_cc0_rom_with_slots(
         };
 
         let len_lo = samples_lo.len().min(65535) as u16;
-        let (start_lo, actual_len_lo) = if pcm_samples.len().saturating_add(len_lo as usize) <= MAX_K015_SAMPLES {
-            let st = pcm_samples.len() as u32;
-            pcm_samples.extend_from_slice(&samples_lo[..len_lo as usize]);
-            (st, len_lo)
-        } else {
-            if !rom_full_warned {
-                rom_full_warned = true;
-                warnings.push("PCM ROM reached K015-FP 24-bit limit (16.7M samples); reusing earlier span".into());
-            }
-            wave_spans.first().map(|&(st, ln, _)| (st, ln)).unwrap_or((0, 0))
-        };
+        let (start_lo, actual_len_lo) =
+            if pcm_samples.len().saturating_add(len_lo as usize) <= MAX_K015_SAMPLES {
+                let st = pcm_samples.len() as u32;
+                pcm_samples.extend_from_slice(&samples_lo[..len_lo as usize]);
+                (st, len_lo)
+            } else {
+                if !rom_full_warned {
+                    rom_full_warned = true;
+                    warnings.push(
+                    "PCM ROM reached K015-FP 24-bit limit (16.7M samples); reusing earlier span"
+                        .into(),
+                );
+                }
+                wave_spans
+                    .first()
+                    .map(|&(st, ln, _)| (st, ln))
+                    .unwrap_or((0, 0))
+            };
         wave_spans.push((start_lo, actual_len_lo, looped));
-        write_sample_header(boot_rom.as_mut_slice(), SAMPLE_HDR_TABLE_VA, w, start_lo, actual_len_lo, looped);
+        write_sample_header(
+            boot_rom.as_mut_slice(),
+            SAMPLE_HDR_TABLE_VA,
+            w,
+            start_lo,
+            actual_len_lo,
+            looped,
+        );
 
         // Special case: wave[397] (#398 MMBass Loop) lives in Flash @ 0x0017D628 and references
         // 1-indexed sample_ids 1183 (zones 0..8) and 1184 (zones 9..13)!
@@ -1708,7 +1927,10 @@ pub fn build_cc0_rom_with_slots(
                 looped,
             );
             let (samples_hi, looped_hi) = if let Some(ref cf32) = custom_f32 {
-                (bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()), looped)
+                (
+                    bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()),
+                    looped,
+                )
             } else {
                 generate_cc0_wave(w, cat, 1)
             };
@@ -1732,7 +1954,7 @@ pub fn build_cc0_rom_with_slots(
             continue;
         }
 
-        if desc_va >= BOOT_ROM_BASE && desc_va < SAMPLE_HDR_TABLE_VA {
+        if (BOOT_ROM_BASE..SAMPLE_HDR_TABLE_VA).contains(&desc_va) {
             let off = (desc_va - BOOT_ROM_BASE) as usize;
             let avail = slot_space.get(&desc_va).copied().unwrap_or(14);
 
@@ -1742,7 +1964,11 @@ pub fn build_cc0_rom_with_slots(
             let can_mipmap = w >= 341
                 && avail >= 92
                 && off + 92 <= boot_rom.len()
-                && if custom_f32.is_some() { looped } else { cat.supports_mipmaps() };
+                && if custom_f32.is_some() {
+                    looped
+                } else {
+                    cat.supports_mipmaps()
+                };
 
             if can_mipmap {
                 let (s_mid, l_mid, s_hi, l_hi) = if let Some(ref cf32) = custom_f32 {
@@ -1802,9 +2028,13 @@ pub fn build_cc0_rom_with_slots(
     }
 
     // 2. Populate drum/kit expansion descriptors (`464..718`) safely with single-zone percussion hits
-    for w in NUM_PCM_WAVES..NUM_TOTAL_PTRS {
-        let desc_va = all_ptrs[w];
-        if desc_va >= BOOT_ROM_BASE && desc_va < SAMPLE_HDR_TABLE_VA {
+    for (w, &desc_va) in all_ptrs
+        .iter()
+        .enumerate()
+        .take(NUM_TOTAL_PTRS)
+        .skip(NUM_PCM_WAVES)
+    {
+        if (BOOT_ROM_BASE..SAMPLE_HDR_TABLE_VA).contains(&desc_va) {
             let off = (desc_va - BOOT_ROM_BASE) as usize;
             if off + 14 <= boot_rom.len() {
                 let perc_id = (425 + ((w - NUM_PCM_WAVES) % 28)) as u16; // 1-indexed #425..#452
@@ -1820,7 +2050,14 @@ pub fn build_cc0_rom_with_slots(
             continue;
         }
         let (start_sample, len_u16, looped) = wave_spans[s % NUM_PCM_WAVES];
-        write_sample_header(&mut boot_rom, SAMPLE_HDR_TABLE_VA, s, start_sample, len_u16, looped);
+        write_sample_header(
+            &mut boot_rom,
+            SAMPLE_HDR_TABLE_VA,
+            s,
+            start_sample,
+            len_u16,
+            looped,
+        );
     }
 
     // 3. Populate 224-slot Drum/Kit table at `0x000D5A9C` with CC0 percussion transients
@@ -1828,7 +2065,14 @@ pub fn build_cc0_rom_with_slots(
     for k in 0..NUM_KIT_SAMPLES {
         let perc_idx = 424 + (k % 29);
         let (start_sample, len_u16, looped) = wave_spans[perc_idx];
-        write_sample_header(&mut boot_rom, KIT_HDR_TABLE_VA, k, start_sample, len_u16, looped);
+        write_sample_header(
+            &mut boot_rom,
+            KIT_HDR_TABLE_VA,
+            k,
+            start_sample,
+            len_u16,
+            looped,
+        );
     }
 
     // Pack 16-bit big-endian PCM Sample ROM bytes

@@ -37,16 +37,16 @@ pub struct Fr30 {
     pub mdl: u32, // DR5: Multiply/Divide Low
 
     // Program Status (PS) fields
-    pub c: bool,   // bit 0
-    pub v: bool,   // bit 1
-    pub z: bool,   // bit 2
-    pub n: bool,   // bit 3
-    pub i: bool,   // bit 4 (interrupt enable)
-    pub s: bool,   // bit 5 (0 = SSP, 1 = USP)
-    pub t: bool,   // bit 8 (trace)
-    pub d0: bool,  // bit 9 (div step 0)
-    pub d1: bool,  // bit 10 (div step 1)
-    pub ilm: u8,   // bits 16..20 (interrupt level mask 0..31)
+    pub c: bool,  // bit 0
+    pub v: bool,  // bit 1
+    pub z: bool,  // bit 2
+    pub n: bool,  // bit 3
+    pub i: bool,  // bit 4 (interrupt enable)
+    pub s: bool,  // bit 5 (0 = SSP, 1 = USP)
+    pub t: bool,  // bit 8 (trace)
+    pub d0: bool, // bit 9 (div step 0)
+    pub d1: bool, // bit 10 (div step 1)
+    pub ilm: u8,  // bits 16..20 (interrupt level mask 0..31)
 
     // Delay slot pending target (0 = none)
     delay_target: u32,
@@ -209,7 +209,9 @@ impl Fr30 {
 
     #[inline(always)]
     fn sub_flags(&mut self, a: u32, b: u32, borrow_in: u32) -> u32 {
-        let diff64 = (a as u64).wrapping_sub(b as u64).wrapping_sub(borrow_in as u64);
+        let diff64 = (a as u64)
+            .wrapping_sub(b as u64)
+            .wrapping_sub(borrow_in as u64);
         let res = diff64 as u32;
         // FR30 C flag on sub = borrow (1 if unsigned a < b + borrow_in)
         self.c = (a as u64) < (b as u64) + (borrow_in as u64);
@@ -254,22 +256,22 @@ impl Fr30 {
     #[inline(always)]
     fn eval_cc(&self, cc: u8) -> bool {
         match cc & 0xF {
-            0x0 => true,                              // BRA
-            0x1 => false,                             // BNO
-            0x2 => self.z,                            // BEQ
-            0x3 => !self.z,                           // BNE
-            0x4 => self.c,                            // BC
-            0x5 => !self.c,                           // BNC
-            0x6 => self.n,                            // BN
-            0x7 => !self.n,                           // BP
-            0x8 => self.v,                            // BV
-            0x9 => !self.v,                           // BNV
-            0xA => self.v ^ self.n,                   // BLT
-            0xB => !(self.v ^ self.n),                // BGE
-            0xC => (self.v ^ self.n) || self.z,       // BLE
-            0xD => !((self.v ^ self.n) || self.z),    // BGT
-            0xE => self.c || self.z,                  // BLS
-            0xF => !(self.c || self.z),               // BHI
+            0x0 => true,                           // BRA
+            0x1 => false,                          // BNO
+            0x2 => self.z,                         // BEQ
+            0x3 => !self.z,                        // BNE
+            0x4 => self.c,                         // BC
+            0x5 => !self.c,                        // BNC
+            0x6 => self.n,                         // BN
+            0x7 => !self.n,                        // BP
+            0x8 => self.v,                         // BV
+            0x9 => !self.v,                        // BNV
+            0xA => self.v ^ self.n,                // BLT
+            0xB => !(self.v ^ self.n),             // BGE
+            0xC => (self.v ^ self.n) || self.z,    // BLE
+            0xD => !((self.v ^ self.n) || self.z), // BGT
+            0xE => self.c || self.z,               // BLS
+            0xF => !(self.c || self.z),            // BHI
             _ => unreachable!(),
         }
     }
@@ -838,9 +840,9 @@ impl Fr30 {
                 let prod = (self.r[rj] as i32 as i64) * (self.r[ri] as i32 as i64);
                 self.mdl = prod as u32;
                 self.mdh = ((prod as u64) >> 32) as u32;
-                self.n = (self.mdl as i32) < 0;
+                self.n = (self.mdh as i32) < 0;
                 self.z = prod == 0;
-                self.v = prod > 0x7FFF_FFFF || prod < -0x8000_0000;
+                self.v = !(-0x8000_0000..=0x7FFF_FFFF).contains(&prod);
                 cyc = 5;
             }
             0xB0 => {

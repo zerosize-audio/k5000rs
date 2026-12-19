@@ -70,8 +70,20 @@ impl StereoResampler {
             self.hist[3] = next_native();
         }
         let t = self.frac as f32;
-        let l = hermite(self.hist[0].0, self.hist[1].0, self.hist[2].0, self.hist[3].0, t);
-        let r = hermite(self.hist[0].1, self.hist[1].1, self.hist[2].1, self.hist[3].1, t);
+        let l = hermite(
+            self.hist[0].0,
+            self.hist[1].0,
+            self.hist[2].0,
+            self.hist[3].0,
+            t,
+        );
+        let r = hermite(
+            self.hist[0].1,
+            self.hist[1].1,
+            self.hist[2].1,
+            self.hist[3].1,
+            t,
+        );
         self.frac += self.step;
         (l, r)
     }

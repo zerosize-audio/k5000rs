@@ -228,7 +228,11 @@ pub fn import_custom_wav(slot: usize, src: &Path) -> Result<(PathBuf, String), S
         "{} HZ · {}-BIT{}",
         decoded.orig_sample_rate,
         decoded.orig_bits,
-        if decoded.orig_sample_rate != 44_100 { " → 44.1 KHZ" } else { "" }
+        if decoded.orig_sample_rate != 44_100 {
+            " → 44.1 KHZ"
+        } else {
+            ""
+        }
     );
     if decoded.smpl_has_loop {
         info.push_str(" · SMPL LOOP");
@@ -284,7 +288,9 @@ pub fn resolve_roms(firmware: &[u8], settings: &PluginSettings) -> LoadedRomPair
                             };
                         }
                     }
-                    (Err(e), _) => format!("Cannot read external boot ROM ({e}) — fell back to CC0"),
+                    (Err(e), _) => {
+                        format!("Cannot read external boot ROM ({e}) — fell back to CC0")
+                    }
                     (_, Err(e)) => format!("Cannot read external PCM ROM ({e}) — fell back to CC0"),
                 },
                 (None, _) => "External boot ROM path not set — using CC0 default".into(),

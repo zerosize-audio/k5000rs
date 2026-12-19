@@ -3,10 +3,10 @@
 //! - Emulates K018-FP (256-pt Radix-2 IFFT additive ASIC), K015-FP (32-voice TG + DCF/DCA),
 //!   and 3× Panasonic MN19412A (Port 0x0015 bit-banged I2C capture + firmware-driven FX/EQ rack)
 //! - Modes:
-//!     k5000-rs <STMATE.SYS> <out.wav> [patch 0..63] [--dry] [--boot-rom <path>] [--pcm-rom <path>]
-//!     k5000-rs --render-all <STMATE.SYS> <out_dir> [--dry] [--boot-rom <path>] [--pcm-rom <path>]
-//!     k5000-rs --bench <STMATE.SYS> [--dry] [--boot-rom <path>] [--pcm-rom <path>]
-//!     k5000-rs --build-rom <STMATE.SYS> <out_dir> [--custom-wavs <wav_dir>]
+//!   - `k5000-rs <STMATE.SYS> <out.wav> [patch 0..63] [--dry] [--boot-rom <path>] [--pcm-rom <path>]`
+//!   - `k5000-rs --render-all <STMATE.SYS> <out_dir> [--dry] [--boot-rom <path>] [--pcm-rom <path>]`
+//!   - `k5000-rs --bench <STMATE.SYS> [--dry] [--boot-rom <path>] [--pcm-rom <path>]`
+//!   - `k5000-rs --build-rom <STMATE.SYS> <out_dir> [--custom-wavs <wav_dir>]`
 
 use k5000_rs::bus::K5000Bus;
 use k5000_rs::fr30::Fr30;
@@ -32,7 +32,11 @@ struct RenderProfile {
     synth_time: Duration,
 }
 
-fn write_wav_stereo_16(path: &Path, sample_rate: u32, samples: &[(f32, f32)]) -> std::io::Result<()> {
+fn write_wav_stereo_16(
+    path: &Path,
+    sample_rate: u32,
+    samples: &[(f32, f32)],
+) -> std::io::Result<()> {
     let mut f = BufWriter::new(File::create(path)?);
     let num_frames = samples.len() as u32;
     let data_bytes = num_frames * 4;
@@ -297,7 +301,11 @@ fn audio_stats(samples: &[(f32, f32)]) -> (f32, f32, f32) {
         prev_r = r;
     }
     let rms = (sum_sq / (samples.len().max(1) as f64 * 2.0)).sqrt() as f32;
-    let rms_db = if rms > 1e-9 { 20.0 * rms.log10() } else { -120.0 };
+    let rms_db = if rms > 1e-9 {
+        20.0 * rms.log10()
+    } else {
+        -120.0
+    };
     (peak, rms_db, max_delta)
 }
 
@@ -323,10 +331,13 @@ fn run_render_all(
     let mut pcm_only_patches = 0usize;
     let mut audible_patches = 0usize;
 
-    println!("\nRendering all 64 Bank A factory patches to '{}'...", out_dir);
     println!(
-        "{:>3} {:<10} {:>5} {:>5} {:>6} {:>7} {:>7} {:>6}  {}",
-        "Idx", "Name", "AddOn", "PcmOn", "Peak", "RMS_dB", "MaxDlt", "Speed", "FX Config"
+        "\nRendering all 64 Bank A factory patches to '{}'...",
+        out_dir
+    );
+    println!(
+        "{:>3} {:<10} {:>5} {:>5} {:>6} {:>7} {:>7} {:>6}  FX Config",
+        "Idx", "Name", "AddOn", "PcmOn", "Peak", "RMS_dB", "MaxDlt", "Speed"
     );
 
     for p in 0u8..64u8 {
@@ -389,12 +400,16 @@ fn run_render_all(
         if showcase_indices.contains(&p) {
             showcase_samples.extend_from_slice(&samples);
             // 0.25s silence gap between showcase clips
-            showcase_samples.resize(showcase_samples.len() + (SAMPLE_RATE as usize / 4), (0.0, 0.0));
+            showcase_samples.resize(
+                showcase_samples.len() + (SAMPLE_RATE as usize / 4),
+                (0.0, 0.0),
+            );
         }
     }
 
     let showcase_path = Path::new(out_dir).join("showcase_k5000w.wav");
-    write_wav_stereo_16(&showcase_path, SAMPLE_RATE, &showcase_samples).expect("write showcase wav");
+    write_wav_stereo_16(&showcase_path, SAMPLE_RATE, &showcase_samples)
+        .expect("write showcase wav");
 
     let total_audio_sec = 64.0 * duration_sec;
     let total_wall_sec = t_all.elapsed().as_secs_f64();
@@ -411,12 +426,7 @@ fn run_render_all(
     println!("Showcase reel written to '{}'", showcase_path.display());
 }
 
-fn run_bench(
-    fw_path: &str,
-    dry: bool,
-    boot_rom: Option<&[u8]>,
-    pcm_rom: Option<&[u8]>,
-) {
+fn run_bench(fw_path: &str, dry: bool, boot_rom: Option<&[u8]>, pcm_rom: Option<&[u8]>) {
     let fw = fs::read(fw_path).expect("read firmware");
     let (mut cpu, mut bus) = boot_os(fw, boot_rom, pcm_rom);
     bus.synth.enable_fx = !dry;
@@ -539,12 +549,7 @@ fn main() {
     }
     if args.len() >= 2 && args[1] == "--bench" {
         let fw = args.get(2).map(|s| s.as_str()).unwrap_or("roms/STMATE.SYS");
-        run_bench(
-            fw,
-            dry,
-            boot_rom_data.as_deref(),
-            pcm_rom_data.as_deref(),
-        );
+        run_bench(fw, dry, boot_rom_data.as_deref(), pcm_rom_data.as_deref());
         return;
     }
 

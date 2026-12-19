@@ -16,9 +16,23 @@ pub const ACTIVE_PATCH_RAM_OFFSET: usize = 0x0005_24BC; // 0x003524BC - 0x003000
 #[inline(always)]
 fn fast_lfo_sin(phase: f32) -> f32 {
     let x = phase - phase.floor(); // 0..1
-    let t = if x < 0.5 { x * 4.0 - 1.0 } else { 3.0 - x * 4.0 }; // triangle -1..1
-    // Smooth sine-like cubic shaping: 1.5*t - 0.5*t^3
+    let t = if x < 0.5 {
+        x * 4.0 - 1.0
+    } else {
+        3.0 - x * 4.0
+    }; // triangle -1..1
+       // Smooth sine-like cubic shaping: 1.5*t - 0.5*t^3
     t * (1.5 - 0.5 * t * t)
+}
+
+/// Flush subnormal / denormal floats to zero to prevent x86_64 IIR/reverb CPU spikes on silent tails.
+#[inline(always)]
+fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
 }
 
 const GEQ_FREQS: [f32; 7] = [63.0, 160.0, 400.0, 1000.0, 2500.0, 6300.0, 16000.0];
@@ -55,9 +69,9 @@ impl K5000FxConfig {
         }
         let h = &work_ram[base..base + 0x28];
         let mut efx = [EfxSlotConfig::default(); 4];
-        for i in 0..4 {
+        for (i, slot) in efx.iter_mut().enumerate() {
             let o = 8 + i * 6;
-            efx[i] = EfxSlotConfig {
+            *slot = EfxSlotConfig {
                 fx_type: h[o],
                 depth: h[o + 1].min(100),
                 p1: h[o + 2],
@@ -88,7 +102,13 @@ impl K5000FxConfig {
         }
         work_ram[base..base + 8]
             .iter()
-            .map(|&b| if (32..127).contains(&b) { b as char } else { ' ' })
+            .map(|&b| {
+                if (32..127).contains(&b) {
+                    b as char
+                } else {
+                    ' '
+                }
+            })
             .collect()
     }
 }
@@ -143,12 +163,12 @@ impl BiquadStereo {
             return (l, r);
         }
         let yl = self.b0 * l + self.zl1;
-        self.zl1 = self.b1 * l - self.a1 * yl + self.zl2;
-        self.zl2 = self.b2 * l - self.a2 * yl;
+        self.zl1 = flush_denormal(self.b1 * l - self.a1 * yl + self.zl2);
+        self.zl2 = flush_denormal(self.b2 * l - self.a2 * yl);
 
         let yr = self.b0 * r + self.zr1;
-        self.zr1 = self.b1 * r - self.a1 * yr + self.zr2;
-        self.zr2 = self.b2 * r - self.a2 * yr;
+        self.zr1 = flush_denormal(self.b1 * r - self.a1 * yr + self.zr2);
+        self.zr2 = flush_denormal(self.b2 * r - self.a2 * yr);
         (yl, yr)
     }
 
@@ -302,7 +322,8 @@ impl EfxSlot {
         let p4 = self.cfg.p4 as f32;
 
         // Check if this is one of the "... and Delay" combo effects
-        let has_combo_delay = matches!(t, 20 | 23 | 24 | 27 | 28 | 30 | 32 | 34 | 37 | 38 | 46 | 47);
+        let has_combo_delay =
+            matches!(t, 20 | 23 | 24 | 27 | 28 | 30 | 32 | 34 | 37 | 38 | 46 | 47);
 
         let (mut wl, mut wr) = match t {
             // 11, 12: Early Reflections 1 & 2
@@ -360,7 +381,9 @@ impl EfxSlot {
                 let s_l = fast_lfo_sin(self.lfo_phase);
                 let s_r = fast_lfo_sin(self.lfo_phase + 0.25);
                 let d_l = self.dl_l.read_frac((base_ms + s_l * depth_ms) * 0.001 * sr);
-                let d_r = self.dl_r.read_frac((base_ms + 2.5 + s_r * depth_ms) * 0.001 * sr);
+                let d_r = self
+                    .dl_r
+                    .read_frac((base_ms + 2.5 + s_r * depth_ms) * 0.001 * sr);
                 self.dl_l.push(l);
                 self.dl_r.push(r);
                 (d_l, d_r)
@@ -430,15 +453,15 @@ impl EfxSlot {
                 let mut xr = r + self.ph_fb_r * fb;
                 for st in 0..4 {
                     let yl = (c * xl + self.ap_l[st]).clamp(-2.0, 2.0);
-                    self.ap_l[st] = xl - c * yl;
+                    self.ap_l[st] = flush_denormal(xl - c * yl);
                     xl = yl;
 
                     let yr = (c * xr + self.ap_r[st]).clamp(-2.0, 2.0);
-                    self.ap_r[st] = xr - c * yr;
+                    self.ap_r[st] = flush_denormal(xr - c * yr);
                     xr = yr;
                 }
-                self.ph_fb_l = xl;
-                self.ph_fb_r = xr;
+                self.ph_fb_l = flush_denormal(xl);
+                self.ph_fb_r = flush_denormal(xr);
                 ((l + xl) * 0.5, (r + xr) * 0.5)
             }
             // 39: Rotary Speaker
@@ -519,6 +542,7 @@ impl EfxSlot {
 /// Stereo Schroeder / Freeverb-style Reverb covering all 11 K5000 Reverb types (0..10).
 struct K5000Reverb {
     sr: f32,
+    reverb_type: u8,
     predelay: DelayLine,
     predelay_r: DelayLine,
     combs_l: [DelayLine; 4],
@@ -569,6 +593,7 @@ impl K5000Reverb {
         ];
         Self {
             sr,
+            reverb_type: 0,
             predelay: DelayLine::new((sr * 0.55) as usize),
             predelay_r: DelayLine::new((sr * 0.55) as usize),
             combs_l,
@@ -586,7 +611,7 @@ impl K5000Reverb {
             ap_d: [(556.0 * scale) as usize, (441.0 * scale) as usize],
             feedback: 0.78,
             damp: 0.35,
-            wet: 0.25,
+            wet: 0.0,
             predelay_samp: 441,
             long_delay_samp: (sr * 0.25) as usize,
             is_long_delay: false,
@@ -600,6 +625,10 @@ impl K5000Reverb {
     }
 
     fn configure(&mut self, cfg: &K5000FxConfig) {
+        if cfg.reverb_type != self.reverb_type {
+            self.reset();
+            self.reverb_type = cfg.reverb_type;
+        }
         let scale = self.sr / 44100.0;
         self.wet = (cfg.reverb_wet as f32) * 0.0055; // tasteful studio reverb wet scale
         let time_norm = (cfg.reverb_time as f32 / 100.0).clamp(0.0, 1.0);
@@ -615,9 +644,9 @@ impl K5000Reverb {
             7 => [1381.0, 1459.0, 1531.0, 1597.0], // Plate 2
             _ => [1327.0, 1409.0, 1483.0, 1559.0], // Plate 3 / Reverse / Long Delay
         };
-        for i in 0..4 {
+        for (i, &base_c) in base_combs.iter().enumerate() {
             let max_d = self.combs_l[i].mask.saturating_sub(24);
-            self.comb_d[i] = ((base_combs[i] * scale) as usize).clamp(32, max_d);
+            self.comb_d[i] = ((base_c * scale) as usize).clamp(32, max_d);
         }
         let type_fb_bias = match cfg.reverb_type {
             0..=2 => 0.80, // Hall 1..3
@@ -647,9 +676,9 @@ impl K5000Reverb {
         // Scale reverse multi-tap span by reverb_time (90 ms .. 380 ms)
         let rev_span = (0.09 + time_norm * 0.29) * self.sr;
         const FRACS: [f32; 8] = [0.13, 0.24, 0.36, 0.49, 0.62, 0.75, 0.88, 1.00];
-        for i in 0..8 {
-            self.rev_taps_l[i] = ((rev_span * FRACS[i]) as usize).max(16);
-            self.rev_taps_r[i] = ((rev_span * (FRACS[i] * 1.031)) as usize).max(16);
+        for (i, &frac) in FRACS.iter().enumerate() {
+            self.rev_taps_l[i] = ((rev_span * frac) as usize).max(16);
+            self.rev_taps_r[i] = ((rev_span * (frac * 1.031)) as usize).max(16);
         }
         // Exact 1-pole lowpass coefficient for reverb_hicut (0 = bypass, 1..100 = 16 kHz -> 1.0 kHz)
         if cfg.reverb_hicut == 0 {
@@ -690,11 +719,15 @@ impl K5000Reverb {
         if self.is_long_delay {
             // True stereo Long Delay driven by reverb_time (delay) and feedback, with Hi-Cut return
             let dl = self.predelay.read_int(self.long_delay_samp);
-            let dr = self.predelay_r.read_int((self.long_delay_samp * 103 / 100).min(self.predelay_r.mask));
-            self.hicut_l += (dl - self.hicut_l) * self.hicut_alpha;
-            self.hicut_r += (dr - self.hicut_r) * self.hicut_alpha;
-            self.predelay.push(l + self.hicut_l * self.feedback);
-            self.predelay_r.push(r + self.hicut_r * self.feedback);
+            let dr = self
+                .predelay_r
+                .read_int((self.long_delay_samp * 103 / 100).min(self.predelay_r.mask));
+            self.hicut_l = flush_denormal(self.hicut_l + (dl - self.hicut_l) * self.hicut_alpha);
+            self.hicut_r = flush_denormal(self.hicut_r + (dr - self.hicut_r) * self.hicut_alpha);
+            self.predelay
+                .push(flush_denormal(l + self.hicut_l * self.feedback));
+            self.predelay_r
+                .push(flush_denormal(r + self.hicut_r * self.feedback));
             return (l + self.hicut_l * self.wet, r + self.hicut_r * self.wet);
         }
         let mono_in = (l + r) * 0.35;
@@ -706,10 +739,10 @@ impl K5000Reverb {
             const WEIGHTS: [f32; 8] = [0.08, 0.14, 0.22, 0.34, 0.50, 0.68, 0.86, 1.00];
             let mut rl = 0.0f32;
             let mut rr = 0.0f32;
-            for i in 0..8 {
+            for (i, &w) in WEIGHTS.iter().enumerate() {
                 let sgn = if (i & 1) == 0 { 1.0 } else { -1.0 };
-                rl += self.predelay.read_int(self.rev_taps_l[i]) * WEIGHTS[i] * sgn;
-                rr += self.predelay.read_int(self.rev_taps_r[i]) * WEIGHTS[i] * -sgn;
+                rl += self.predelay.read_int(self.rev_taps_l[i]) * w * sgn;
+                rr += self.predelay.read_int(self.rev_taps_r[i]) * w * -sgn;
             }
             (rl * 0.32, rr * 0.32)
         } else {
@@ -720,15 +753,15 @@ impl K5000Reverb {
 
             let mut acc_l = 0.0f32;
             let mut acc_r = 0.0f32;
-            for i in 0..4 {
-                let yl = self.combs_l[i].read_int(comb_d[i]);
-                self.comb_lp_l[i] = yl * d2 + self.comb_lp_l[i] * d1;
-                self.combs_l[i].push(pre + self.comb_lp_l[i] * fb);
+            for (i, &cd) in comb_d.iter().enumerate() {
+                let yl = self.combs_l[i].read_int(cd);
+                self.comb_lp_l[i] = flush_denormal(yl * d2 + self.comb_lp_l[i] * d1);
+                self.combs_l[i].push(flush_denormal(pre + self.comb_lp_l[i] * fb));
                 acc_l += yl;
 
-                let yr = self.combs_r[i].read_int(comb_d[i] + 23);
-                self.comb_lp_r[i] = yr * d2 + self.comb_lp_r[i] * d1;
-                self.combs_r[i].push(pre + self.comb_lp_r[i] * fb);
+                let yr = self.combs_r[i].read_int(cd + 23);
+                self.comb_lp_r[i] = flush_denormal(yr * d2 + self.comb_lp_r[i] * d1);
+                self.combs_r[i].push(flush_denormal(pre + self.comb_lp_r[i] * fb));
                 acc_r += yr;
             }
             (acc_l * 0.25, acc_r * 0.25)
@@ -736,21 +769,21 @@ impl K5000Reverb {
 
         // 2-stage allpass diffusion
         let ap_d = self.ap_d;
-        for i in 0..2 {
-            let bl = self.ap_l[i].read_int(ap_d[i]);
-            let vl = out_l + bl * 0.5;
+        for (i, &ad) in ap_d.iter().enumerate() {
+            let bl = self.ap_l[i].read_int(ad);
+            let vl = flush_denormal(out_l + bl * 0.5);
             self.ap_l[i].push(vl);
             out_l = bl - vl * 0.5;
 
-            let br = self.ap_r[i].read_int(ap_d[i] + 23);
-            let vr = out_r + br * 0.5;
+            let br = self.ap_r[i].read_int(ad + 23);
+            let vr = flush_denormal(out_r + br * 0.5);
             self.ap_r[i].push(vr);
             out_r = br - vr * 0.5;
         }
 
         // Apply Reverb Hi-Cut lowpass filter to wet return
-        self.hicut_l += (out_l - self.hicut_l) * self.hicut_alpha;
-        self.hicut_r += (out_r - self.hicut_r) * self.hicut_alpha;
+        self.hicut_l = flush_denormal(self.hicut_l + (out_l - self.hicut_l) * self.hicut_alpha);
+        self.hicut_r = flush_denormal(self.hicut_r + (out_r - self.hicut_r) * self.hicut_alpha);
 
         (l + self.hicut_l * self.wet, r + self.hicut_r * self.wet)
     }
@@ -803,9 +836,9 @@ impl K5000EffectsRack {
         }
         self.reverb.configure(&new_cfg);
         let mut mask = 0u8;
-        for b in 0..7 {
+        for (b, &freq) in GEQ_FREQS.iter().enumerate() {
             let db = ((new_cfg.geq_raw[b] as i32) - 64).clamp(-6, 6) as f32;
-            self.geq[b].set_peaking(self.sr, GEQ_FREQS[b], 1.4, db);
+            self.geq[b].set_peaking(self.sr, freq, 1.4, db);
             if self.geq[b].active {
                 mask |= 1 << b;
             }
@@ -946,9 +979,11 @@ mod tests {
     fn parallel_algorithms_do_not_dilute_single_active_slot() {
         let make_rack = |alg: u8| {
             let mut r = K5000EffectsRack::new(44_100.0);
-            let mut cfg = K5000FxConfig::default();
-            cfg.algorithm = alg;
-            cfg.geq_raw = [64; 7];
+            let mut cfg = K5000FxConfig {
+                algorithm: alg,
+                geq_raw: [64; 7],
+                ..K5000FxConfig::default()
+            };
             cfg.efx[0] = EfxSlotConfig {
                 fx_type: 44, // Overdrive
                 depth: 100,
@@ -973,7 +1008,11 @@ mod tests {
         for n in 0..128 {
             let x = (n as f32 * 0.17).sin() * 0.6;
             let (s_l, s_r) = serial.process(x, -x);
-            for (name, rack) in [("alg1", &mut par2), ("alg2", &mut par3), ("alg3", &mut par4)] {
+            for (name, rack) in [
+                ("alg1", &mut par2),
+                ("alg2", &mut par3),
+                ("alg3", &mut par4),
+            ] {
                 let (p_l, p_r) = rack.process(x, -x);
                 assert!(
                     (s_l - p_l).abs() < 1e-5 && (s_r - p_r).abs() < 1e-5,
@@ -986,12 +1025,14 @@ mod tests {
     #[test]
     fn reverb_long_delay_preserves_stereo_and_hicut_rolls_off_monotonically() {
         let mut rev = K5000Reverb::new(44_100.0);
-        let mut cfg = K5000FxConfig::default();
-        cfg.reverb_type = 10; // Long Delay
-        cfg.reverb_wet = 100;
-        cfg.reverb_time = 10; // ~84 ms
-        cfg.reverb_damp = 60;
-        cfg.reverb_hicut = 0;
+        let mut cfg = K5000FxConfig {
+            reverb_type: 10, // Long Delay
+            reverb_wet: 100,
+            reverb_time: 10, // ~84 ms
+            reverb_damp: 60,
+            reverb_hicut: 0,
+            ..K5000FxConfig::default()
+        };
         rev.configure(&cfg);
 
         // Feed left-only impulse; wet delay return must stay on Left channel (stereo preserved!)
@@ -1021,5 +1062,17 @@ mod tests {
             );
             prev_alpha = rev.hicut_alpha;
         }
+
+        // Verify reverb boots silent (wet == 0.0) and resets buffers on reverb_type switch
+        let fresh = K5000Reverb::new(44_100.0);
+        assert_eq!(fresh.wet, 0.0);
+        cfg.reverb_type = 0; // Hall 1 (switching from Long Delay must clear stale buffers)
+        cfg.reverb_wet = 100;
+        rev.configure(&cfg);
+        let (ol, or) = rev.process(0.0, 0.0);
+        assert!(
+            ol.abs() < 1e-6 && or.abs() < 1e-6,
+            "Reverb leaked stale Long Delay buffer after type switch: ({ol}, {or})"
+        );
     }
 }

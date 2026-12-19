@@ -37,7 +37,9 @@ fn step_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, cyc: u64) {
 #[test]
 fn inspect_silicon_k018_and_mn19412() {
     let Some(fw_path) = find_firmware_path() else {
-        eprintln!("Skipping firmware test: place STMATE.SYS in roms/STMATE.SYS or set K5000_FW_PATH");
+        eprintln!(
+            "Skipping firmware test: place STMATE.SYS in roms/STMATE.SYS or set K5000_FW_PATH"
+        );
         return;
     };
     let fw = fs::read(&fw_path).expect("STMATE.SYS");
@@ -80,8 +82,14 @@ fn inspect_silicon_k018_and_mn19412() {
                 v, p_soft, p_loud, p_ff, r_blk, &voice.k018_regs[0..10]
             );
             for h in 0..8 {
-                let s = u16::from_be_bytes([bus.k018_ram[p_soft * 0x80 + h * 2], bus.k018_ram[p_soft * 0x80 + h * 2 + 1]]);
-                let l = u16::from_be_bytes([bus.k018_ram[p_loud * 0x80 + h * 2], bus.k018_ram[p_loud * 0x80 + h * 2 + 1]]);
+                let s = u16::from_be_bytes([
+                    bus.k018_ram[p_soft * 0x80 + h * 2],
+                    bus.k018_ram[p_soft * 0x80 + h * 2 + 1],
+                ]);
+                let l = u16::from_be_bytes([
+                    bus.k018_ram[p_loud * 0x80 + h * 2],
+                    bus.k018_ram[p_loud * 0x80 + h * 2 + 1],
+                ]);
                 let rbase = r_blk * 0x200 + h * 8;
                 let w0 = u16::from_be_bytes([bus.k018_ram[rbase], bus.k018_ram[rbase + 1]]);
                 let w1 = u16::from_be_bytes([bus.k018_ram[rbase + 2], bus.k018_ram[rbase + 3]]);
@@ -125,12 +133,14 @@ fn inspect_silicon_k018_and_mn19412() {
                 let loud_bytes: Vec<u8> = (0..16)
                     .map(|h| bus.k018_ram[p_loud * 0x80 + h * 2])
                     .collect();
-                let ff_sample: Vec<u8> = (0..16)
-                    .map(|i| bus.k018_ram[p_ff * 0x80 + i * 8])
-                    .collect();
+                let ff_sample: Vec<u8> =
+                    (0..16).map(|i| bus.k018_ram[p_ff * 0x80 + i * 8]).collect();
                 println!(
                     "  v{:02} freq={:.1}Hz k015={:02X?} regs={:04X?}",
-                    v, voice.freq_hz, voice.k015_voice, &voice.k018_regs[0..6]
+                    v,
+                    voice.freq_hz,
+                    voice.k015_voice,
+                    &voice.k018_regs[0..6]
                 );
                 println!("    soft[0..16]  = {:02X?}", soft_bytes);
                 println!("    loud[0..16]  = {:02X?}", loud_bytes);
@@ -178,7 +188,11 @@ fn verify_cc0_rom_pcm_playback() {
         step_cycles(&mut cpu, &mut bus, 3_000_000);
         bus.synth.reset_voices();
         bus.synth.trace = true;
-        println!("--- Patch {:02} '{}' MIDI C4 (60) ---", p, K5000FxConfig::patch_name(&bus.work_ram[..]));
+        println!(
+            "--- Patch {:02} '{}' MIDI C4 (60) ---",
+            p,
+            K5000FxConfig::patch_name(&bus.work_ram[..])
+        );
         bus.push_midi(&[0x90, 60, 100]);
         step_cycles(&mut cpu, &mut bus, 1_500_000);
         for v in 0..8 {
@@ -204,7 +218,10 @@ fn verify_cc0_rom_pcm_playback() {
     ]);
     println!("*0x3420B0 = 0x{:08X}", ptr_3420b0);
     println!("0x346073[0..13] = {:02X?}", &bus.work_ram[0x46073..0x46080]);
-    println!("k015_ram[0][0xE0..0xF0] = {:02X?}", &bus.k015_ram[0][0xE0..0xF0]);
+    println!(
+        "k015_ram[0][0xE0..0xF0] = {:02X?}",
+        &bus.k015_ram[0][0xE0..0xF0]
+    );
     println!("k015_ram[0][0..14] = {:02X?}", &bus.k015_ram[0][0..14]);
 }
 
@@ -222,46 +239,80 @@ fn verify_sysex_and_edit_buffer() {
     // Find 'PowerK5K' in work_ram
     for i in 0x52000..0x54000 {
         if &bus.work_ram[i..i + 8] == b"PowerK5K" {
-            println!("Found 'PowerK5K' in work_ram at 0x{:06X} (VA 0x{:08X})", i, 0x300000 + i);
+            println!(
+                "Found 'PowerK5K' in work_ram at 0x{:06X} (VA 0x{:08X})",
+                i,
+                0x300000 + i
+            );
         }
     }
     let fx_off = 0x524BCusize;
     let common_off = 0x524E4usize;
     let src0_off = 0x5250Eusize;
-    println!("FX[0..16]     = {:02X?}", &bus.work_ram[fx_off..fx_off + 16]);
-    println!("Common[0..16] = {:02X?}", &bus.work_ram[common_off..common_off + 16]);
-    println!("Src0[0..32]   = {:02X?}", &bus.work_ram[src0_off..src0_off + 32]);
+    println!(
+        "FX[0..16]     = {:02X?}",
+        &bus.work_ram[fx_off..fx_off + 16]
+    );
+    println!(
+        "Common[0..16] = {:02X?}",
+        &bus.work_ram[common_off..common_off + 16]
+    );
+    println!(
+        "Src0[0..32]   = {:02X?}",
+        &bus.work_ram[src0_off..src0_off + 32]
+    );
 
     let snap_before = bus.work_ram.clone();
     let k018_before = bus.k018_ram.clone();
 
     // Send real Kawai K5000 Single Parameter Change SysEx messages!
     // 1. Source 0 DCF Cutoff (sub5 = 0x2D = 45) -> 42 (0x2A)
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0x00, 0x00, 0x2D, 0x00, 0x2A, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0x00, 0x00, 0x2D, 0x00, 0x2A, 0xF7,
+    ]);
     // 2. Common Volume (sub5 = 0x08) -> 0x66
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x66, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x66, 0xF7,
+    ]);
     // 3. Reverb Wet (sub1=3, sub2=0, sub3=1, sub4=0, sub5=1) -> 0x33
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00, 0x33, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00, 0x33, 0xF7,
+    ]);
     // 4. Soft Harmonic 0 of Source 2 (first ADD source in PowerK5K!) -> 0x55
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x41, 0x02, 0x00, 0x00, 0x00, 0x55, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x41, 0x02, 0x00, 0x00, 0x00, 0x55, 0xF7,
+    ]);
     // 5. Formant Band 0 of Source 2 -> 0x44
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x43, 0x02, 0x00, 0x00, 0x00, 0x44, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x43, 0x02, 0x00, 0x00, 0x00, 0x44, 0xF7,
+    ]);
     // 6. Harmonic Env Stage 0 Rate of Harmonic 0 of Source 2 -> 0x3A
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x44, 0x02, 0x00, 0x00, 0x00, 0x3A, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x44, 0x02, 0x00, 0x00, 0x00, 0x3A, 0xF7,
+    ]);
     step_cycles(&mut cpu, &mut bus, 4_000_000);
 
     println!("Diffs in work_ram (matching 0x33/0x66/0x2A/0x55/0x44/0x3A):");
     for i in 0..snap_before.len() {
         let now = bus.work_ram[i];
         if now != snap_before[i] && matches!(now, 0x33 | 0x66 | 0x2A | 0x55 | 0x44 | 0x3A) {
-            println!("  WRAM VA 0x{:08X} (+0x{:05X}): 0x{:02X} -> 0x{:02X}", 0x300000 + i, i, snap_before[i], now);
+            println!(
+                "  WRAM VA 0x{:08X} (+0x{:05X}): 0x{:02X} -> 0x{:02X}",
+                0x300000 + i,
+                i,
+                snap_before[i],
+                now
+            );
         }
     }
     let mut k018_diffs = 0;
     for i in 0..k018_before.len() {
         if bus.k018_ram[i] != k018_before[i] {
             if k018_diffs < 20 {
-                println!("  K018 +0x{:05X}: 0x{:02X} -> 0x{:02X}", i, k018_before[i], bus.k018_ram[i]);
+                println!(
+                    "  K018 +0x{:05X}: 0x{:02X} -> 0x{:02X}",
+                    i, k018_before[i], bus.k018_ram[i]
+                );
             }
             k018_diffs += 1;
         }
@@ -325,20 +376,38 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
 
     // Set DCF_CUTOFF (45) to 5 AND DCF_ENV_DEPTH (48) to 64 (0) on ALL 5 sources via SysEx!
     for s in 0..5u8 {
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 5, 0xF7]);
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 48, 0x00, 64, 0xF7]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 5, 0xF7,
+        ]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 48, 0x00, 64, 0xF7,
+        ]);
         step_cycles(&mut cpu, &mut bus, 500_000);
     }
-    inspect_note(&mut cpu, &mut bus, "2. PowerK5K DCF_CUTOFF=5 ENV_DEP=0 on ALL 5 sources");
+    inspect_note(
+        &mut cpu,
+        &mut bus,
+        "2. PowerK5K DCF_CUTOFF=5 ENV_DEP=0 on ALL 5 sources",
+    );
 
     // Set DCF_CUTOFF=100, DCF_RESONANCE=7, DCF_MODE=1 (Highpass!) on ALL 5 sources
     for s in 0..5u8 {
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 100, 0xF7]);
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 43, 0x00, 7, 0xF7]);
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 41, 0x00, 1, 0xF7]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 100, 0xF7,
+        ]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 43, 0x00, 7, 0xF7,
+        ]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 41, 0x00, 1, 0xF7,
+        ]);
         step_cycles(&mut cpu, &mut bus, 700_000);
     }
-    inspect_note(&mut cpu, &mut bus, "3. PowerK5K DCF_CUTOFF=100 RESO=7 MODE=HP on ALL 5 sources");
+    inspect_note(
+        &mut cpu,
+        &mut bus,
+        "3. PowerK5K DCF_CUTOFF=100 RESO=7 MODE=HP on ALL 5 sources",
+    );
 
     // Test MIDI CC 74 (Cutoff) = 0 on HELD notes (all 32 voices)!
     bus.push_midi(&[0xB0, 74, 0]);
@@ -370,7 +439,9 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
 
     // Test SysEx DCF_CUTOFF=10 on HELD notes (without retriggering!)
     for s in 0..5u8 {
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 10, 0xF7]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 45, 0x00, 10, 0xF7,
+        ]);
         step_cycles(&mut cpu, &mut bus, 300_000);
     }
 
@@ -380,18 +451,41 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
     // - GEQ Band 0 (s1=3,s2=1,s3=0,s4=0,s5=0) -> 70 (0x46 = +6dB)
     // - Source 0 Wave ID (s1=1,s2=1,s3=0,s4=0,s5=0x1C) -> 396 (hi=3, lo=12)
     // - Additive Common FF_BIAS (s1=2,s2=0x40,s3=2,s4=0,s5=19) -> 92 (0x5C)
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF7]);
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x4D, 0xF7]);
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x46, 0xF7]);
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0x00, 0x00, 0x1C, 0x03, 0x0C, 0xF7]);
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, 0x02, 0x00, 19, 0x00, 0x5C, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF7,
+    ]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x4D, 0xF7,
+    ]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x46, 0xF7,
+    ]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0x00, 0x00, 0x1C, 0x03, 0x0C, 0xF7,
+    ]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, 0x02, 0x00, 19, 0x00, 0x5C, 0xF7,
+    ]);
     step_cycles(&mut cpu, &mut bus, 3_000_000);
     bus.sync_fx();
 
-    assert_eq!(bus.work_ram[0x524BC + 1], 3, "FX Algorithm SysEx must update WRAM");
-    assert_eq!(bus.work_ram[0x524BC + 9], 77, "EFX 0 Depth SysEx must update WRAM");
-    assert_eq!(bus.work_ram[0x524BC + 32], 70, "GEQ Band 0 SysEx must update WRAM");
-    let src0_wave = ((bus.work_ram[0x5250E + 28] as u16) << 7) | (bus.work_ram[0x5250E + 29] as u16);
+    assert_eq!(
+        bus.work_ram[0x524BC + 1],
+        3,
+        "FX Algorithm SysEx must update WRAM"
+    );
+    assert_eq!(
+        bus.work_ram[0x524BC + 9],
+        77,
+        "EFX 0 Depth SysEx must update WRAM"
+    );
+    assert_eq!(
+        bus.work_ram[0x524BC + 32],
+        70,
+        "GEQ Band 0 SysEx must update WRAM"
+    );
+    let src0_wave =
+        ((bus.work_ram[0x5250E + 28] as u16) << 7) | (bus.work_ram[0x5250E + 29] as u16);
     assert_eq!(src0_wave, 396, "Source Wave SysEx must update WRAM");
     println!("ALL SysEx control families verified: FX Alg=3, EFX0 Depth=77, GEQ0=70, Src0 Wave={src0_wave}");
 }
@@ -436,27 +530,52 @@ fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
 
     // 1. Verify hard Left (PAN=1) and hard Right (PAN=127) via real K015-FP keyon[0x1A]
     for s in 0..5u8 {
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 26, 0x00, 0, 0xF7]);
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 27, 0x00, 1, 0xF7]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 26, 0x00, 0, 0xF7,
+        ]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 27, 0x00, 1, 0xF7,
+        ]);
         step_cycles(&mut cpu, &mut bus, 600_000);
     }
     let (l_left, r_left) = trigger_and_measure(&mut cpu, &mut bus);
-    assert!(l_left > 0.05 && r_left < l_left * 0.05, "PAN=1 must pan hard left: L={l_left} R={r_left}");
+    assert!(
+        l_left > 0.05 && r_left < l_left * 0.05,
+        "PAN=1 must pan hard left: L={l_left} R={r_left}"
+    );
 
     for s in 0..5u8 {
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 27, 0x00, 127, 0xF7]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, s, 0x00, 27, 0x00, 127, 0xF7,
+        ]);
         step_cycles(&mut cpu, &mut bus, 600_000);
     }
     let (l_right, r_right) = trigger_and_measure(&mut cpu, &mut bus);
-    assert!(r_right > 0.05 && l_right < r_right * 0.05, "PAN=127 must pan hard right: L={l_right} R={r_right}");
+    assert!(
+        r_right > 0.05 && l_right < r_right * 0.05,
+        "PAN=127 must pan hard right: L={l_right} R={r_right}"
+    );
 
     // 2. Verify AM Ring Modulation (`common[13] = 1` = 1+2) assigns paired Modulator/Carrier roles
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 13, 0x00, 1, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 13, 0x00, 1, 0xF7,
+    ]);
     step_cycles(&mut cpu, &mut bus, 800_000);
     let _ = trigger_and_measure(&mut cpu, &mut bus);
-    let has_mod = bus.synth.voices.iter().any(|v| v.active && v.am_role == AmRole::Modulator);
-    let has_car = bus.synth.voices.iter().any(|v| v.active && v.am_role == AmRole::Carrier);
-    assert!(has_mod && has_car, "AM=1 must pair even Modulator and odd Carrier voices");
+    let has_mod = bus
+        .synth
+        .voices
+        .iter()
+        .any(|v| v.active && v.am_role == AmRole::Modulator);
+    let has_car = bus
+        .synth
+        .voices
+        .iter()
+        .any(|v| v.active && v.am_role == AmRole::Carrier);
+    assert!(
+        has_mod && has_car,
+        "AM=1 must pair even Modulator and odd Carrier voices"
+    );
 
     // 3. Verify K018-FP Formant Filter Modes (Env, LFO Tri, LFO Saw, LFO Rand/CPU) & Loop 1 / Loop 2
     for &(sel, shp, expected) in &[
@@ -466,28 +585,48 @@ fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
         (1, 2, FfModMode::CpuDriven),
     ] {
         for s in 2..=4u8 {
-            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 20, 0x00, sel, 0xF7]);
-            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 21, 0x00, 110, 0xF7]);
-            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 34, 0x00, shp, 0xF7]);
-            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 35, 0x00, 80, 0xF7]);
+            bus.push_midi(&[
+                0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 20, 0x00, sel, 0xF7,
+            ]);
+            bus.push_midi(&[
+                0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 21, 0x00, 110, 0xF7,
+            ]);
+            bus.push_midi(&[
+                0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 34, 0x00, shp, 0xF7,
+            ]);
+            bus.push_midi(&[
+                0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x40, s, 0x00, 35, 0x00, 80, 0xF7,
+            ]);
             step_cycles(&mut cpu, &mut bus, 1_500_000);
         }
         let _ = trigger_and_measure(&mut cpu, &mut bus);
         assert!(
-            bus.synth.voices.iter().any(|v| v.active && v.is_additive && v.ff_mod_mode == expected),
+            bus.synth
+                .voices
+                .iter()
+                .any(|v| v.active && v.is_additive && v.ff_mod_mode == expected),
             "Expected K018 FF mode {expected:?} for sel={sel}, shp={shp}"
         );
     }
 
     // 4. Verify K018-FP Harmonic Env Loop 0 / Loop 1 / Loop 2 decoding
-    for &(lp, expected) in &[(0u8, HarmLoop::Off), (1, HarmLoop::Loop1), (2, HarmLoop::Loop2)] {
+    for &(lp, expected) in &[
+        (0u8, HarmLoop::Off),
+        (1, HarmLoop::Loop1),
+        (2, HarmLoop::Loop2),
+    ] {
         for s in 2..=4u8 {
-            bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x44, s, 0x00, 8, 0x00, lp, 0xF7]);
+            bus.push_midi(&[
+                0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x02, 0x44, s, 0x00, 8, 0x00, lp, 0xF7,
+            ]);
             step_cycles(&mut cpu, &mut bus, 600_000);
         }
         let _ = trigger_and_measure(&mut cpu, &mut bus);
         assert!(
-            bus.synth.voices.iter().any(|v| v.active && v.is_additive && v.harm_loop[0] == expected),
+            bus.synth
+                .voices
+                .iter()
+                .any(|v| v.active && v.is_additive && v.harm_loop[0] == expected),
             "Expected K018 harmonic loop {expected:?} for loop_mode={lp}"
         );
     }
@@ -495,9 +634,18 @@ fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
 
 #[test]
 fn verify_wav_decoder_formats_resampling_and_smpl_loop() {
-    use k5000_rs::rom_builder::{cc0_wave_preview_peaks, decode_wav_to_mono_44k, default_wave_looped};
+    use k5000_rs::rom_builder::{
+        cc0_wave_preview_peaks, decode_wav_to_mono_44k, default_wave_looped,
+    };
 
-    fn make_wav(fmt_tag: u16, channels: u16, sr: u32, bits: u16, data: &[u8], with_smpl: bool) -> Vec<u8> {
+    fn make_wav(
+        fmt_tag: u16,
+        channels: u16,
+        sr: u32,
+        bits: u16,
+        data: &[u8],
+        with_smpl: bool,
+    ) -> Vec<u8> {
         let mut chunks = Vec::new();
         // fmt chunk
         let fmt_body_len: u32 = if fmt_tag == 0xFFFE { 40 } else { 16 };
@@ -515,8 +663,10 @@ fn verify_wav_decoder_formats_resampling_and_smpl_loop() {
             chunks.extend_from_slice(&22u16.to_le_bytes()); // cbSize
             chunks.extend_from_slice(&bits.to_le_bytes()); // valid bits
             chunks.extend_from_slice(&0u32.to_le_bytes()); // channel mask
-            // SubFormat GUID for PCM (0x0001)
-            chunks.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+                                                           // SubFormat GUID for PCM (0x0001)
+            chunks.extend_from_slice(&[
+                1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+            ]);
         }
         if with_smpl {
             chunks.extend_from_slice(b"smpl");
@@ -553,7 +703,11 @@ fn verify_wav_decoder_formats_resampling_and_smpl_loop() {
     assert_eq!(dec24.orig_sample_rate, 48_000);
     assert_eq!(dec24.orig_bits, 24);
     assert!(dec24.smpl_has_loop);
-    assert!((dec24.samples_f32.len() as i32 - 4410).abs() <= 2, "Expected ~4410 resampled frames, got {}", dec24.samples_f32.len());
+    assert!(
+        (dec24.samples_f32.len() as i32 - 4410).abs() <= 2,
+        "Expected ~4410 resampled frames, got {}",
+        dec24.samples_f32.len()
+    );
 
     // 2. 96 kHz 32-bit IEEE float mono WAV (9600 frames = 0.1s -> ~4410 frames at 44.1 kHz!)
     let mut f32_data = Vec::new();
@@ -568,11 +722,20 @@ fn verify_wav_decoder_formats_resampling_and_smpl_loop() {
 
     // 3. WAVE_FORMAT_EXTENSIBLE (0xFFFE) 24-bit PCM WAV
     let wav_ext = make_wav(0xFFFE, 2, 48_000, 24, &pcm24, false);
-    assert!(decode_wav_to_mono_44k(&wav_ext).is_ok(), "WAVE_FORMAT_EXTENSIBLE 24-bit PCM must decode");
+    assert!(
+        decode_wav_to_mono_44k(&wav_ext).is_ok(),
+        "WAVE_FORMAT_EXTENSIBLE 24-bit PCM must decode"
+    );
 
     // 4. Default loop categories & CC0 preview peaks
-    assert!(!default_wave_looped(424), "PercAttack slot 424 must default to one-shot");
-    assert!(default_wave_looped(396), "TextureStrings slot 396 must default to looped");
+    assert!(
+        !default_wave_looped(424),
+        "PercAttack slot 424 must default to one-shot"
+    );
+    assert!(
+        default_wave_looped(396),
+        "TextureStrings slot 396 must default to looped"
+    );
     let peaks = cc0_wave_preview_peaks(396, 64);
     assert_eq!(peaks.len(), 64);
     assert!(peaks.iter().any(|&(lo, hi)| hi - lo > 0.2));
@@ -616,13 +779,19 @@ fn verify_reverb_hicut_and_reverse_reverb() {
     wram[base + 7] = 100; // hicut=100 (warm)
     let (e_dark, hf_dark) = measure_hf(&wram);
     assert!(e_open > 0.01 && e_dark > 0.005);
-    assert!(hf_dark < hf_open * 0.65, "reverb_hicut=100 must attenuate wet HF: open={hf_open:.3} dark={hf_dark:.3}");
+    assert!(
+        hf_dark < hf_open * 0.65,
+        "reverb_hicut=100 must attenuate wet HF: open={hf_open:.3} dark={hf_dark:.3}"
+    );
 
     // Reverse reverb (type 9)
     wram[base + 2] = 9;
     wram[base + 7] = 0;
     let (e_rev, _) = measure_hf(&wram);
-    assert!(e_rev > 0.01, "Reverse reverb (type 9) must produce multi-tap output: e={e_rev}");
+    assert!(
+        e_rev > 0.01,
+        "Reverse reverb (type 9) must produce multi-tap output: e={e_rev}"
+    );
 }
 
 #[test]
@@ -644,7 +813,9 @@ fn verify_multiple_pcm_wave_changes_on_silicon() {
     for &wid in &[341u16, 358, 396, 405, 424, 463] {
         let hi = ((wid >> 7) & 0x07) as u8;
         let lo = (wid & 0x7F) as u8;
-        bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0, 0x00, 0x1C, hi, lo, 0xF7]);
+        bus.push_midi(&[
+            0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x01, 0, 0x00, 0x1C, hi, lo, 0xF7,
+        ]);
         step_cycles(&mut cpu, &mut bus, 2_000_000);
         bus.push_midi(&[0xB0, 123, 0]);
         step_cycles(&mut cpu, &mut bus, 800_000);
@@ -664,10 +835,16 @@ fn verify_multiple_pcm_wave_changes_on_silicon() {
             .expect("PCM voice must trigger");
         seen_addrs.insert(pcm_addr);
     }
-    assert_eq!(seen_addrs.len(), 6, "All 6 consecutive S/R/W PCM wave changes must switch to distinct PCM ROM addresses");
+    assert_eq!(
+        seen_addrs.len(),
+        6,
+        "All 6 consecutive S/R/W PCM wave changes must switch to distinct PCM ROM addresses"
+    );
 
     // Verify disabling sources via common[12] bitmask actually reduces triggered hardware voices!
-    bus.push_midi(&[0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 12, 0x00, 0x01, 0xF7]);
+    bus.push_midi(&[
+        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A, 0x01, 0x00, 0x00, 0x00, 12, 0x00, 0x01, 0xF7,
+    ]);
     step_cycles(&mut cpu, &mut bus, 1_500_000);
     bus.push_midi(&[0xB0, 123, 0]);
     step_cycles(&mut cpu, &mut bus, 800_000);
@@ -675,6 +852,9 @@ fn verify_multiple_pcm_wave_changes_on_silicon() {
     bus.push_midi(&[0x90, 60, 100]);
     step_cycles(&mut cpu, &mut bus, 1_500_000);
     let active_1 = bus.synth.voices.iter().filter(|v| v.active).count();
-    println!("After common[12]=0x01: WRAM[12]=0x{:02X}, active_voices={active_1}", bus.work_ram[0x524E4 + 12]);
+    println!(
+        "After common[12]=0x01: WRAM[12]=0x{:02X}, active_voices={active_1}",
+        bus.work_ram[0x524E4 + 12]
+    );
     assert_eq!(active_1, 1, "common[12]=0x01 must enable only Source 1");
 }

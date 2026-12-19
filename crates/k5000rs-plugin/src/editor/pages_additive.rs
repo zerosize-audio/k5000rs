@@ -1,9 +1,7 @@
 //! `HARMONICS` (64-Harmonic Drawpad + 64×4-Stage Envelopes + Morph) and
 //! `FORMANT` (128-Band Formant Filter Drawpad + FF Env + FF LFO) pages for `k5000rs`.
 
-use nih_plug_egui::egui::{
-    self, Align2, CornerRadius, Rect, Sense, Shape, StrokeKind, pos2, vec2,
-};
+use nih_plug_egui::egui::{self, pos2, vec2, Align2, CornerRadius, Rect, Sense, Shape, StrokeKind};
 
 use super::{
     black_alpha, line_ink, st, Cx, Gui, Page, ACCENT, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
@@ -21,7 +19,15 @@ impl Gui {
         let s = self.src;
 
         // Top source selector & Soft/Loud toggle
-        cx.text(pos2(48.0, 94.0), Align2::LEFT_CENTER, "SOURCE", 12.0, MUTED, true, 2.2);
+        cx.text(
+            pos2(48.0, 94.0),
+            Align2::LEFT_CENTER,
+            "SOURCE",
+            12.0,
+            MUTED,
+            true,
+            2.2,
+        );
         let src_labels: Vec<&str> = ["1", "2", "3", "4", "5", "6"][..n_src].to_vec();
         if let Some(p) = cx.selector(pos2(142.0, 94.0), &src_labels, s, 13.0, "harm-src-sel") {
             self.src = p;
@@ -68,7 +74,11 @@ impl Gui {
             }
             if cx.button(
                 Rect::from_min_size(pos2(902.0, 77.0), vec2(158.0, BUTTON_H)),
-                if self.harm_loud { "COPY → SOFT" } else { "COPY → LOUD" },
+                if self.harm_loud {
+                    "COPY → SOFT"
+                } else {
+                    "COPY → LOUD"
+                },
                 false,
                 "harm-copy-sl",
             ) {
@@ -80,8 +90,8 @@ impl Gui {
                     self.patch.add_kits[s].soft_harm.clone()
                 };
                 let mut syx = Vec::with_capacity(64 * 14);
-                for h in 0..64usize {
-                    let v = src_vals[h] & 0x7F;
+                for (h, &src_v) in src_vals.iter().enumerate() {
+                    let v = src_v & 0x7F;
                     let slot = if dst_loud {
                         &mut self.patch.add_kits[s].loud_harm[h]
                     } else {
@@ -98,7 +108,8 @@ impl Gui {
                     }
                 }
                 if !syx.is_empty() {
-                    self.shared.push_control(crate::engine::Control::SendSysex(syx));
+                    self.shared
+                        .push_control(crate::engine::Control::SendSysex(syx));
                     self.persist_patch();
                 }
             }
@@ -124,21 +135,29 @@ impl Gui {
         );
 
         let plot = Rect::from_min_max(pos2(48.0, 152.0), pos2(W - 48.0, 412.0));
-        cx.painter()
-            .rect_stroke(plot, CornerRadius::same(3), st(1.0, line_ink(0.35)), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            plot,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.35)),
+            StrokeKind::Inside,
+        );
         cx.plot_grid(plot.shrink(8.0), 17, 5);
 
         let inner = plot.shrink2(vec2(10.0, 10.0));
         let bar_w = inner.width() / 64.0;
-        let resp = cx
-            .ui
-            .interact(inner, egui::Id::new("harm-drawpad"), Sense::click_and_drag());
+        let resp = cx.ui.interact(
+            inner,
+            egui::Id::new("harm-drawpad"),
+            Sense::click_and_drag(),
+        );
 
         // Handle drawing (left button drag/click) and selecting harmonic (right click or shift-click)
         if let Some(p) = resp.interact_pointer_pos() {
             let h = (((p.x - inner.min.x) / bar_w).floor() as i32).clamp(0, 63) as usize;
             let shift = cx.ui.input(|i| i.modifiers.shift);
-            let secondary = cx.ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_clicked());
+            let secondary = cx
+                .ui
+                .input(|i| i.pointer.secondary_down() || i.pointer.secondary_clicked());
             if secondary || shift {
                 self.sel_harm = h;
             } else if resp.clicked() || resp.dragged() {
@@ -169,7 +188,8 @@ impl Gui {
             let gv = ghost_hc[h] as f32 / 127.0;
             if gv > 0.01 {
                 let gy = inner.max.y - gv * inner.height();
-                cx.painter().line_segment([pos2(x0, gy), pos2(x1, gy)], st(1.0, line_ink(0.32)));
+                cx.painter()
+                    .line_segment([pos2(x0, gy), pos2(x1, gy)], st(1.0, line_ink(0.32)));
             }
 
             // Active harmonic bar
@@ -187,7 +207,10 @@ impl Gui {
             if is_sel {
                 // Vertical hairline highlight for selected harmonic envelope
                 cx.painter().line_segment(
-                    [pos2((x0 + x1) * 0.5, inner.min.y), pos2((x0 + x1) * 0.5, inner.max.y)],
+                    [
+                        pos2((x0 + x1) * 0.5, inner.min.y),
+                        pos2((x0 + x1) * 0.5, inner.max.y),
+                    ],
                     st(1.0, ACCENT),
                 );
             }
@@ -306,15 +329,20 @@ impl Gui {
                 }
             }
             if !syx.is_empty() {
-                self.shared.push_control(crate::engine::Control::SendSysex(syx));
+                self.shared
+                    .push_control(crate::engine::Control::SendSysex(syx));
                 self.persist_patch();
             }
         }
 
         // 4-stage Harmonic Envelope visual curve
         let env_r = Rect::from_min_max(pos2(48.0, 540.0), pos2(758.0, 666.0));
-        cx.painter()
-            .rect_stroke(env_r, CornerRadius::same(3), st(1.0, line_ink(0.30)), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            env_r,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.30)),
+            StrokeKind::Inside,
+        );
         cx.plot_grid(env_r.shrink(8.0), 9, 4);
         draw_4stage_env_curve(cx, env_r.shrink(12.0), env.rate, env.level);
 
@@ -322,14 +350,40 @@ impl Gui {
         let er_y = 754.0;
         let dr = 34.0;
         let xs = [88.0, 178.0, 268.0, 358.0, 448.0, 538.0, 628.0, 718.0];
-        let labels = ["R1 ATK", "L1 ATK", "R2 D1", "L2 D1", "R3 D2", "L3 D2", "R4 REL", "L4 REL"];
+        let labels = [
+            "R1 ATK", "L1 ATK", "R2 D1", "L2 D1", "R3 D2", "L3 D2", "R4 REL", "L4 REL",
+        ];
         for stg in 0..4 {
             let r_val = env.rate[stg] as i32;
-            if let Some(v) = cx.dial(pos2(xs[stg * 2], er_y), dr, labels[stg * 2], None, r_val, 0, 127, renv.rate[stg] as i32, false, None, &format!("he-r-{stg}")) {
+            if let Some(v) = cx.dial(
+                pos2(xs[stg * 2], er_y),
+                dr,
+                labels[stg * 2],
+                None,
+                r_val,
+                0,
+                127,
+                renv.rate[stg] as i32,
+                false,
+                None,
+                &format!("he-r-{stg}"),
+            ) {
                 self.set_harm_env_rate(s, self.sel_harm, stg, v as u8);
             }
             let l_val = env.level[stg] as i32;
-            if let Some(v) = cx.dial(pos2(xs[stg * 2 + 1], er_y), dr, labels[stg * 2 + 1], None, l_val, 0, 63, renv.level[stg] as i32, false, None, &format!("he-l-{stg}")) {
+            if let Some(v) = cx.dial(
+                pos2(xs[stg * 2 + 1], er_y),
+                dr,
+                labels[stg * 2 + 1],
+                None,
+                l_val,
+                0,
+                63,
+                renv.level[stg] as i32,
+                false,
+                None,
+                &format!("he-l-{stg}"),
+            ) {
                 self.set_harm_env_level(s, self.sel_harm, stg, v as u8);
             }
         }
@@ -341,12 +395,32 @@ impl Gui {
         let rp = self.reference.add_kits[s].params.clone();
         let hgrp = self.patch.add_kits[s].params[add_idx::HARM_GROUP].min(1) as i32;
         let ref_hgrp = rp[add_idx::HARM_GROUP].min(1) as i32;
-        if let Some(v) = cx.stepper(pos2(1018.0, 512.0), 102.0, "", hgrp, 0, 1, ref_hgrp, |v| if v == 0 { "GRP LO" } else { "GRP HI" }.to_string(), "ac-grp") {
+        if let Some(v) = cx.stepper(
+            pos2(1018.0, 512.0),
+            102.0,
+            "",
+            hgrp,
+            0,
+            1,
+            ref_hgrp,
+            |v| if v == 0 { "GRP LO" } else { "GRP HI" }.to_string(),
+            "ac-grp",
+        ) {
             self.set_add_common(s, add_idx::HARM_GROUP, v as u8);
         }
         let mlp = self.patch.add_kits[s].params[add_idx::MORF_LOOP].min(2) as i32;
         let ref_mlp = rp[add_idx::MORF_LOOP].min(2) as i32;
-        if let Some(v) = cx.stepper(pos2(1130.0, 512.0), 102.0, "", mlp, 0, 2, ref_mlp, |v| HARM_LOOP_NAMES[v as usize].to_string(), "ac-mlp") {
+        if let Some(v) = cx.stepper(
+            pos2(1130.0, 512.0),
+            102.0,
+            "",
+            mlp,
+            0,
+            2,
+            ref_mlp,
+            |v| HARM_LOOP_NAMES[v as usize].to_string(),
+            "ac-mlp",
+        ) {
             self.set_add_common(s, add_idx::MORF_LOOP, v as u8);
         }
 
@@ -354,36 +428,132 @@ impl Gui {
         let gy1 = 594.0;
         let gy2 = 754.0;
         let tot = self.patch.add_kits[s].params[add_idx::HARM_TOTAL_GAIN] as i32;
-        if let Some(v) = cx.dial(pos2(rx[0], gy1), dr, "TOTAL GAIN", None, tot, 0, 127, rp[add_idx::HARM_TOTAL_GAIN] as i32, false, None, "ac-gain") {
+        if let Some(v) = cx.dial(
+            pos2(rx[0], gy1),
+            dr,
+            "TOTAL GAIN",
+            None,
+            tot,
+            0,
+            127,
+            rp[add_idx::HARM_TOTAL_GAIN] as i32,
+            false,
+            None,
+            "ac-gain",
+        ) {
             self.set_add_common(s, add_idx::HARM_TOTAL_GAIN, v as u8);
         }
         let ks = self.patch.add_kits[s].params[add_idx::HARM_KS_GAIN] as i32;
-        if let Some(v) = cx.dial(pos2(rx[1], gy1), dr, "KS GAIN", None, ks, 1, 127, rp[add_idx::HARM_KS_GAIN] as i32, true, None, "ac-ks") {
+        if let Some(v) = cx.dial(
+            pos2(rx[1], gy1),
+            dr,
+            "KS GAIN",
+            None,
+            ks,
+            1,
+            127,
+            rp[add_idx::HARM_KS_GAIN] as i32,
+            true,
+            None,
+            "ac-ks",
+        ) {
             self.set_add_common(s, add_idx::HARM_KS_GAIN, v as u8);
         }
         let vc = self.patch.add_kits[s].params[add_idx::HARM_VELO_CURVE] as i32;
-        if let Some(v) = cx.dial(pos2(rx[2], gy1), dr, "VEL CURVE", None, vc, 0, 11, rp[add_idx::HARM_VELO_CURVE] as i32, false, None, "ac-vc") {
+        if let Some(v) = cx.dial(
+            pos2(rx[2], gy1),
+            dr,
+            "VEL CURVE",
+            None,
+            vc,
+            0,
+            11,
+            rp[add_idx::HARM_VELO_CURVE] as i32,
+            false,
+            None,
+            "ac-vc",
+        ) {
             self.set_add_common(s, add_idx::HARM_VELO_CURVE, v as u8);
         }
         let vd = self.patch.add_kits[s].params[add_idx::HARM_VELO_DEPTH] as i32;
-        if let Some(v) = cx.dial(pos2(rx[3], gy1), dr, "VEL DEPTH", None, vd, 1, 127, rp[add_idx::HARM_VELO_DEPTH] as i32, true, None, "ac-vd") {
+        if let Some(v) = cx.dial(
+            pos2(rx[3], gy1),
+            dr,
+            "VEL DEPTH",
+            None,
+            vd,
+            1,
+            127,
+            rp[add_idx::HARM_VELO_DEPTH] as i32,
+            true,
+            None,
+            "ac-vd",
+        ) {
             self.set_add_common(s, add_idx::HARM_VELO_DEPTH, v as u8);
         }
 
         let mt1 = self.patch.add_kits[s].params[add_idx::MORF_TIME1] as i32;
-        if let Some(v) = cx.dial(pos2(rx[0], gy2), dr, "MORPH T1", None, mt1, 0, 127, rp[add_idx::MORF_TIME1] as i32, false, None, "ac-mt1") {
+        if let Some(v) = cx.dial(
+            pos2(rx[0], gy2),
+            dr,
+            "MORPH T1",
+            None,
+            mt1,
+            0,
+            127,
+            rp[add_idx::MORF_TIME1] as i32,
+            false,
+            None,
+            "ac-mt1",
+        ) {
             self.set_add_common(s, add_idx::MORF_TIME1, v as u8);
         }
         let mt2 = self.patch.add_kits[s].params[add_idx::MORF_TIME2] as i32;
-        if let Some(v) = cx.dial(pos2(rx[1], gy2), dr, "MORPH T2", None, mt2, 0, 127, rp[add_idx::MORF_TIME2] as i32, false, None, "ac-mt2") {
+        if let Some(v) = cx.dial(
+            pos2(rx[1], gy2),
+            dr,
+            "MORPH T2",
+            None,
+            mt2,
+            0,
+            127,
+            rp[add_idx::MORF_TIME2] as i32,
+            false,
+            None,
+            "ac-mt2",
+        ) {
             self.set_add_common(s, add_idx::MORF_TIME2, v as u8);
         }
         let mt3 = self.patch.add_kits[s].params[add_idx::MORF_TIME3] as i32;
-        if let Some(v) = cx.dial(pos2(rx[2], gy2), dr, "MORPH T3", None, mt3, 0, 127, rp[add_idx::MORF_TIME3] as i32, false, None, "ac-mt3") {
+        if let Some(v) = cx.dial(
+            pos2(rx[2], gy2),
+            dr,
+            "MORPH T3",
+            None,
+            mt3,
+            0,
+            127,
+            rp[add_idx::MORF_TIME3] as i32,
+            false,
+            None,
+            "ac-mt3",
+        ) {
             self.set_add_common(s, add_idx::MORF_TIME3, v as u8);
         }
         let mt4 = self.patch.add_kits[s].params[add_idx::MORF_TIME4] as i32;
-        if let Some(v) = cx.dial(pos2(rx[3], gy2), dr, "MORPH T4", None, mt4, 0, 127, rp[add_idx::MORF_TIME4] as i32, false, None, "ac-mt4") {
+        if let Some(v) = cx.dial(
+            pos2(rx[3], gy2),
+            dr,
+            "MORPH T4",
+            None,
+            mt4,
+            0,
+            127,
+            rp[add_idx::MORF_TIME4] as i32,
+            false,
+            None,
+            "ac-mt4",
+        ) {
             self.set_add_common(s, add_idx::MORF_TIME4, v as u8);
         }
     }
@@ -393,47 +563,78 @@ impl Gui {
         match kind {
             0 => {
                 // Sawtooth
-                for h in 0..64usize {
-                    vals[h] = (124.0 / ((h + 1) as f32).powf(0.58)).round().min(127.0) as u8;
+                for (h, slot) in vals.iter_mut().enumerate() {
+                    *slot = (124.0 / ((h + 1) as f32).powf(0.58)).round().min(127.0) as u8;
                 }
             }
             1 => {
                 // Square (odd harmonics)
-                for h in 0..64usize {
+                for (h, slot) in vals.iter_mut().enumerate() {
                     if h % 2 == 0 {
-                        vals[h] = (124.0 / ((h + 1) as f32).powf(0.55)).round().min(127.0) as u8;
+                        *slot = (124.0 / ((h + 1) as f32).powf(0.55)).round().min(127.0) as u8;
                     }
                 }
             }
             2 => {
                 // Odd only (keep existing odd, zero even)
-                let cur = if loud { &self.patch.add_kits[s].loud_harm } else { &self.patch.add_kits[s].soft_harm };
+                let cur = if loud {
+                    &self.patch.add_kits[s].loud_harm
+                } else {
+                    &self.patch.add_kits[s].soft_harm
+                };
                 for h in 0..64usize {
                     vals[h] = if h % 2 == 0 { cur[h] } else { 0 };
                 }
             }
             3 => {
                 // Even only
-                let cur = if loud { &self.patch.add_kits[s].loud_harm } else { &self.patch.add_kits[s].soft_harm };
+                let cur = if loud {
+                    &self.patch.add_kits[s].loud_harm
+                } else {
+                    &self.patch.add_kits[s].soft_harm
+                };
                 for h in 0..64usize {
                     vals[h] = if h % 2 == 1 { cur[h] } else { 0 };
                 }
             }
             4 => {
                 // Drawbar Organ
-                for &(h1, v) in &[(1, 122), (2, 110), (3, 98), (4, 92), (6, 78), (8, 74), (10, 56), (12, 50), (16, 42)] {
+                for &(h1, v) in &[
+                    (1, 122),
+                    (2, 110),
+                    (3, 98),
+                    (4, 92),
+                    (6, 78),
+                    (8, 74),
+                    (10, 56),
+                    (12, 50),
+                    (16, 42),
+                ] {
                     vals[h1 - 1] = v;
                 }
             }
             5 => {
                 // Crystalline Bell
-                for &(h1, v) in &[(1, 120), (3, 88), (6, 76), (11, 82), (17, 68), (24, 58), (33, 46), (45, 34)] {
+                for &(h1, v) in &[
+                    (1, 120),
+                    (3, 88),
+                    (6, 76),
+                    (11, 82),
+                    (17, 68),
+                    (24, 58),
+                    (33, 46),
+                    (45, 34),
+                ] {
                     vals[h1 - 1] = v;
                 }
             }
             6 => {
                 // Smooth
-                let cur = if loud { &self.patch.add_kits[s].loud_harm } else { &self.patch.add_kits[s].soft_harm };
+                let cur = if loud {
+                    &self.patch.add_kits[s].loud_harm
+                } else {
+                    &self.patch.add_kits[s].soft_harm
+                };
                 for h in 0..64usize {
                     let a = cur[h.saturating_sub(1)] as u16;
                     let b = cur[h] as u16;
@@ -447,16 +648,16 @@ impl Gui {
             }
             _ => {
                 // Musical Randomize
-                for h in 0..64usize {
+                for (h, slot) in vals.iter_mut().enumerate() {
                     let cap = (127.0 / ((h + 1) as f32).powf(0.35)).round() as i32;
-                    vals[h] = self.rng.range(0, cap.max(10)) as u8;
+                    *slot = self.rng.range(0, cap.max(10)) as u8;
                 }
             }
         }
         self.undo_stack.push(self.patch.clone());
         let mut syx = Vec::with_capacity(64 * 14);
-        for h in 0..64 {
-            let v = vals[h] & 0x7F;
+        for (h, &val) in vals.iter().enumerate() {
+            let v = val & 0x7F;
             let slot = if loud {
                 &mut self.patch.add_kits[s].loud_harm[h]
             } else {
@@ -473,7 +674,8 @@ impl Gui {
             }
         }
         if !syx.is_empty() {
-            self.shared.push_control(crate::engine::Control::SendSysex(syx));
+            self.shared
+                .push_control(crate::engine::Control::SendSysex(syx));
             self.persist_patch();
         }
     }
@@ -487,7 +689,15 @@ impl Gui {
         }
         let s = self.src;
 
-        cx.text(pos2(48.0, 94.0), Align2::LEFT_CENTER, "SOURCE", 12.0, MUTED, true, 2.2);
+        cx.text(
+            pos2(48.0, 94.0),
+            Align2::LEFT_CENTER,
+            "SOURCE",
+            12.0,
+            MUTED,
+            true,
+            2.2,
+        );
         let src_labels: Vec<&str> = ["1", "2", "3", "4", "5", "6"][..n_src].to_vec();
         if let Some(p) = cx.selector(pos2(142.0, 94.0), &src_labels, s, 13.0, "ff-src-sel") {
             self.src = p;
@@ -514,8 +724,22 @@ impl Gui {
                 self.set_source_wave(s, 512);
             }
         } else {
-            cx.text(pos2(360.0, 94.0), Align2::LEFT_CENTER, "MOD MODE", 11.5, MUTED, true, 2.0);
-            if let Some(m) = cx.selector(pos2(474.0, 94.0), &FF_SEL_NAMES, ff_sel, 12.0, "ff-mode-sel") {
+            cx.text(
+                pos2(360.0, 94.0),
+                Align2::LEFT_CENTER,
+                "MOD MODE",
+                11.5,
+                MUTED,
+                true,
+                2.0,
+            );
+            if let Some(m) = cx.selector(
+                pos2(474.0, 94.0),
+                &FF_SEL_NAMES,
+                ff_sel,
+                12.0,
+                "ff-mode-sel",
+            ) {
                 self.set_add_common(s, add_idx::FF_ENV_LFO_SEL, m as u8);
             }
 
@@ -539,8 +763,12 @@ impl Gui {
             INK2,
         );
         let plot = Rect::from_min_max(pos2(48.0, 152.0), pos2(W - 48.0, 422.0));
-        cx.painter()
-            .rect_stroke(plot, CornerRadius::same(3), st(1.0, line_ink(0.35)), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            plot,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.35)),
+            StrokeKind::Inside,
+        );
         cx.plot_grid(plot.shrink(8.0), 17, 5);
 
         let inner = plot.shrink2(vec2(10.0, 10.0));
@@ -569,8 +797,10 @@ impl Gui {
 
         // Neutral center line (band = 64)
         let mid_y = inner.center().y;
-        cx.painter()
-            .line_segment([pos2(inner.min.x, mid_y), pos2(inner.max.x, mid_y)], st(1.0, line_ink(0.25)));
+        cx.painter().line_segment(
+            [pos2(inner.min.x, mid_y), pos2(inner.max.x, mid_y)],
+            st(1.0, line_ink(0.25)),
+        );
 
         // Draw 128-band filled area + crisp pitch-black polyline
         let mut pts = Vec::with_capacity(128);
@@ -579,13 +809,19 @@ impl Gui {
             let v = self.patch.add_kits[s].formant[b] as f32 / 127.0;
             let y = inner.max.y - v * inner.height();
             pts.push(pos2(x, y));
-            cx.painter().line_segment([pos2(x, inner.max.y), pos2(x, y)], st(band_w * 0.65, black_alpha(0.14)));
+            cx.painter().line_segment(
+                [pos2(x, inner.max.y), pos2(x, y)],
+                st(band_w * 0.65, black_alpha(0.14)),
+            );
         }
         cx.painter().add(Shape::line(pts, st(2.0, INK)));
 
         // Bias marker vertical line
         let bias_x = inner.min.x + (ff_bias as f32 / 127.0) * inner.width();
-        cx.painter().line_segment([pos2(bias_x, inner.min.y), pos2(bias_x, inner.max.y)], st(1.4, ACCENT));
+        cx.painter().line_segment(
+            [pos2(bias_x, inner.min.y), pos2(bias_x, inner.max.y)],
+            st(1.4, ACCENT),
+        );
 
         // Curve Presets Strip
         let py = 442.0;
@@ -602,7 +838,12 @@ impl Gui {
         ];
         for (i, &(lbl, kind)) in presets.iter().enumerate() {
             let bx = 48.0 + i as f32 * 133.0;
-            if cx.button(Rect::from_min_size(pos2(bx, py), vec2(122.0, BUTTON_H)), lbl, false, &format!("ff-pre-{kind}")) {
+            if cx.button(
+                Rect::from_min_size(pos2(bx, py), vec2(122.0, BUTTON_H)),
+                lbl,
+                false,
+                &format!("ff-pre-{kind}"),
+            ) {
                 self.apply_formant_preset(s, kind);
             }
         }
@@ -618,46 +859,202 @@ impl Gui {
 
         let p = self.patch.add_kits[s].params.clone();
         let rp = self.reference.add_kits[s].params.clone();
-        if let Some(v) = cx.dial(pos2(exs[0], y1), dr, "BIAS", None, p[add_idx::FF_BIAS] as i32, 0, 127, rp[add_idx::FF_BIAS] as i32, true, None, "ff-bias") {
+        if let Some(v) = cx.dial(
+            pos2(exs[0], y1),
+            dr,
+            "BIAS",
+            None,
+            p[add_idx::FF_BIAS] as i32,
+            0,
+            127,
+            rp[add_idx::FF_BIAS] as i32,
+            true,
+            None,
+            "ff-bias",
+        ) {
             self.set_add_common(s, add_idx::FF_BIAS, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[1], y1), dr, "ENV DEPTH", None, p[add_idx::FF_ENV_DEPTH] as i32, 1, 127, rp[add_idx::FF_ENV_DEPTH] as i32, true, None, "ff-edep") {
+        if let Some(v) = cx.dial(
+            pos2(exs[1], y1),
+            dr,
+            "ENV DEPTH",
+            None,
+            p[add_idx::FF_ENV_DEPTH] as i32,
+            1,
+            127,
+            rp[add_idx::FF_ENV_DEPTH] as i32,
+            true,
+            None,
+            "ff-edep",
+        ) {
             self.set_add_common(s, add_idx::FF_ENV_DEPTH, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[2], y1), dr, "VEL DEPTH", None, p[add_idx::FF_VELO_DEPTH] as i32, 1, 127, rp[add_idx::FF_VELO_DEPTH] as i32, true, None, "ff-vdep") {
+        if let Some(v) = cx.dial(
+            pos2(exs[2], y1),
+            dr,
+            "VEL DEPTH",
+            None,
+            p[add_idx::FF_VELO_DEPTH] as i32,
+            1,
+            127,
+            rp[add_idx::FF_VELO_DEPTH] as i32,
+            true,
+            None,
+            "ff-vdep",
+        ) {
             self.set_add_common(s, add_idx::FF_VELO_DEPTH, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[3], y1), dr, "KS DEPTH", None, p[add_idx::FF_KS_DEPTH] as i32, 1, 127, rp[add_idx::FF_KS_DEPTH] as i32, true, None, "ff-ksdep") {
+        if let Some(v) = cx.dial(
+            pos2(exs[3], y1),
+            dr,
+            "KS DEPTH",
+            None,
+            p[add_idx::FF_KS_DEPTH] as i32,
+            1,
+            127,
+            rp[add_idx::FF_KS_DEPTH] as i32,
+            true,
+            None,
+            "ff-ksdep",
+        ) {
             self.set_add_common(s, add_idx::FF_KS_DEPTH, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[4], y1), dr, "ATK RATE", None, p[add_idx::FF_ATK_RATE] as i32, 0, 127, rp[add_idx::FF_ATK_RATE] as i32, false, None, "ff-ar") {
+        if let Some(v) = cx.dial(
+            pos2(exs[4], y1),
+            dr,
+            "ATK RATE",
+            None,
+            p[add_idx::FF_ATK_RATE] as i32,
+            0,
+            127,
+            rp[add_idx::FF_ATK_RATE] as i32,
+            false,
+            None,
+            "ff-ar",
+        ) {
             self.set_add_common(s, add_idx::FF_ATK_RATE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[5], y1), dr, "ATK LVL", None, p[add_idx::FF_ATK_LVL] as i32, 0, 127, rp[add_idx::FF_ATK_LVL] as i32, true, None, "ff-al") {
+        if let Some(v) = cx.dial(
+            pos2(exs[5], y1),
+            dr,
+            "ATK LVL",
+            None,
+            p[add_idx::FF_ATK_LVL] as i32,
+            0,
+            127,
+            rp[add_idx::FF_ATK_LVL] as i32,
+            true,
+            None,
+            "ff-al",
+        ) {
             self.set_add_common(s, add_idx::FF_ATK_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[6], y1), dr, "D1 RATE", None, p[add_idx::FF_D1_RATE] as i32, 0, 127, rp[add_idx::FF_D1_RATE] as i32, false, None, "ff-d1r") {
+        if let Some(v) = cx.dial(
+            pos2(exs[6], y1),
+            dr,
+            "D1 RATE",
+            None,
+            p[add_idx::FF_D1_RATE] as i32,
+            0,
+            127,
+            rp[add_idx::FF_D1_RATE] as i32,
+            false,
+            None,
+            "ff-d1r",
+        ) {
             self.set_add_common(s, add_idx::FF_D1_RATE, v as u8);
         }
 
-        if let Some(v) = cx.dial(pos2(exs[0], y2), dr, "D1 LVL", None, p[add_idx::FF_D1_LVL] as i32, 0, 127, rp[add_idx::FF_D1_LVL] as i32, true, None, "ff-d1l") {
+        if let Some(v) = cx.dial(
+            pos2(exs[0], y2),
+            dr,
+            "D1 LVL",
+            None,
+            p[add_idx::FF_D1_LVL] as i32,
+            0,
+            127,
+            rp[add_idx::FF_D1_LVL] as i32,
+            true,
+            None,
+            "ff-d1l",
+        ) {
             self.set_add_common(s, add_idx::FF_D1_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[1], y2), dr, "D2 RATE", None, p[add_idx::FF_D2_RATE] as i32, 0, 127, rp[add_idx::FF_D2_RATE] as i32, false, None, "ff-d2r") {
+        if let Some(v) = cx.dial(
+            pos2(exs[1], y2),
+            dr,
+            "D2 RATE",
+            None,
+            p[add_idx::FF_D2_RATE] as i32,
+            0,
+            127,
+            rp[add_idx::FF_D2_RATE] as i32,
+            false,
+            None,
+            "ff-d2r",
+        ) {
             self.set_add_common(s, add_idx::FF_D2_RATE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[2], y2), dr, "D2 LVL", None, p[add_idx::FF_D2_LVL] as i32, 0, 127, rp[add_idx::FF_D2_LVL] as i32, true, None, "ff-d2l") {
+        if let Some(v) = cx.dial(
+            pos2(exs[2], y2),
+            dr,
+            "D2 LVL",
+            None,
+            p[add_idx::FF_D2_LVL] as i32,
+            0,
+            127,
+            rp[add_idx::FF_D2_LVL] as i32,
+            true,
+            None,
+            "ff-d2l",
+        ) {
             self.set_add_common(s, add_idx::FF_D2_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[3], y2), dr, "REL RATE", None, p[add_idx::FF_REL_RATE] as i32, 0, 127, rp[add_idx::FF_REL_RATE] as i32, false, None, "ff-rr") {
+        if let Some(v) = cx.dial(
+            pos2(exs[3], y2),
+            dr,
+            "REL RATE",
+            None,
+            p[add_idx::FF_REL_RATE] as i32,
+            0,
+            127,
+            rp[add_idx::FF_REL_RATE] as i32,
+            false,
+            None,
+            "ff-rr",
+        ) {
             self.set_add_common(s, add_idx::FF_REL_RATE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[4], y2), dr, "REL LVL", None, p[add_idx::FF_REL_LVL] as i32, 0, 127, rp[add_idx::FF_REL_LVL] as i32, true, None, "ff-rl") {
+        if let Some(v) = cx.dial(
+            pos2(exs[4], y2),
+            dr,
+            "REL LVL",
+            None,
+            p[add_idx::FF_REL_LVL] as i32,
+            0,
+            127,
+            rp[add_idx::FF_REL_LVL] as i32,
+            true,
+            None,
+            "ff-rl",
+        ) {
             self.set_add_common(s, add_idx::FF_REL_LVL, v as u8);
         }
         let ffloop = p[add_idx::FF_LOOP].min(2) as i32;
         let ref_ffloop = rp[add_idx::FF_LOOP].min(2) as i32;
-        if let Some(v) = cx.dial_with_labels(pos2(exs[5], y2), dr, "ENV LOOP", None, ffloop, 0, 2, ref_ffloop, false, |v| HARM_LOOP_NAMES[v as usize].to_string(), "ff-loop") {
+        if let Some(v) = cx.dial_with_labels(
+            pos2(exs[5], y2),
+            dr,
+            "ENV LOOP",
+            None,
+            ffloop,
+            0,
+            2,
+            ref_ffloop,
+            false,
+            |v| HARM_LOOP_NAMES[v as usize].to_string(),
+            "ff-loop",
+        ) {
             self.set_add_common(s, add_idx::FF_LOOP, v as u8);
         }
 
@@ -666,13 +1063,43 @@ impl Gui {
         cx.caption(pos2(870.0, 510.0), "FORMANT FILTER LFO", MUTED);
 
         let lfo_sh = p[add_idx::FF_LFO_SHAPE].min(2) as usize;
-        if let Some(v) = cx.selector(pos2(870.0, 558.0), &FF_LFO_SHAPE_NAMES, lfo_sh, 12.0, "ff-lfo-sh") {
+        if let Some(v) = cx.selector(
+            pos2(870.0, 558.0),
+            &FF_LFO_SHAPE_NAMES,
+            lfo_sh,
+            12.0,
+            "ff-lfo-sh",
+        ) {
             self.set_add_common(s, add_idx::FF_LFO_SHAPE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(954.0, 686.0), 48.0, "LFO SPEED", None, p[add_idx::FF_LFO_SPEED] as i32, 0, 127, rp[add_idx::FF_LFO_SPEED] as i32, false, None, "ff-lfo-spd") {
+        if let Some(v) = cx.dial(
+            pos2(954.0, 686.0),
+            48.0,
+            "LFO SPEED",
+            None,
+            p[add_idx::FF_LFO_SPEED] as i32,
+            0,
+            127,
+            rp[add_idx::FF_LFO_SPEED] as i32,
+            false,
+            None,
+            "ff-lfo-spd",
+        ) {
             self.set_add_common(s, add_idx::FF_LFO_SPEED, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(1134.0, 686.0), 48.0, "LFO DEPTH", None, p[add_idx::FF_LFO_DEPTH] as i32, 0, 127, rp[add_idx::FF_LFO_DEPTH] as i32, false, None, "ff-lfo-dep") {
+        if let Some(v) = cx.dial(
+            pos2(1134.0, 686.0),
+            48.0,
+            "LFO DEPTH",
+            None,
+            p[add_idx::FF_LFO_DEPTH] as i32,
+            0,
+            127,
+            rp[add_idx::FF_LFO_DEPTH] as i32,
+            false,
+            None,
+            "ff-lfo-dep",
+        ) {
             self.set_add_common(s, add_idx::FF_LFO_DEPTH, v as u8);
         }
     }
@@ -730,15 +1157,16 @@ impl Gui {
         }
         self.undo_stack.push(self.patch.clone());
         let mut syx = Vec::with_capacity(128 * 14);
-        for b in 0..128usize {
-            let v = vals[b] & 0x7F;
+        for (b, &val) in vals.iter().enumerate() {
+            let v = val & 0x7F;
             if self.patch.add_kits[s].formant[b] != v {
                 self.patch.add_kits[s].formant[b] = v;
                 syx.extend_from_slice(&crate::patch::sysex_formant(s as u8, b as u8, v));
             }
         }
         if !syx.is_empty() {
-            self.shared.push_control(crate::engine::Control::SendSysex(syx));
+            self.shared
+                .push_control(crate::engine::Control::SendSysex(syx));
             self.persist_patch();
         }
     }

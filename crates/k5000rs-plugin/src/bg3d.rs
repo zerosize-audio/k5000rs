@@ -151,7 +151,11 @@ impl IntensityValues {
     }
 
     const fn for_enabled(enabled: bool) -> Self {
-        if enabled { Self::subtle() } else { Self::off() }
+        if enabled {
+            Self::subtle()
+        } else {
+            Self::off()
+        }
     }
 }
 
@@ -404,40 +408,28 @@ fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
 
 fn mat4_translate(x: f32, y: f32, z: f32) -> Mat4 {
     [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        x, y, z, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0,
     ]
 }
 
 fn mat4_rot_x(rad: f32) -> Mat4 {
     let (s, c) = rad.sin_cos();
     [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, c, s, 0.0,
-        0.0, -s, c, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]
 }
 
 fn mat4_rot_y(rad: f32) -> Mat4 {
     let (s, c) = rad.sin_cos();
     [
-        c, 0.0, -s, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        s, 0.0, c, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]
 }
 
 fn mat4_rot_z(rad: f32) -> Mat4 {
     let (s, c) = rad.sin_cos();
     [
-        c, s, 0.0, 0.0,
-        -s, c, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]
 }
 
@@ -470,10 +462,22 @@ fn mat4_perspective(fov_deg: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = 1.0 / (fov_deg.to_radians() * 0.5).tan();
     let nf = 1.0 / (near - far);
     [
-        f / aspect.max(1e-4), 0.0, 0.0, 0.0,
-        0.0, f, 0.0, 0.0,
-        0.0, 0.0, (far + near) * nf, -1.0,
-        0.0, 0.0, 2.0 * far * near * nf, 0.0,
+        f / aspect.max(1e-4),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        (far + near) * nf,
+        -1.0,
+        0.0,
+        0.0,
+        2.0 * far * near * nf,
+        0.0,
     ]
 }
 
@@ -482,10 +486,22 @@ fn mat4_look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
     let s = vec3_normalize(vec3_cross(f, up));
     let u = vec3_cross(s, f);
     [
-        s[0], u[0], -f[0], 0.0,
-        s[1], u[1], -f[1], 0.0,
-        s[2], u[2], -f[2], 0.0,
-        -vec3_dot(s, eye), -vec3_dot(u, eye), vec3_dot(f, eye), 1.0,
+        s[0],
+        u[0],
+        -f[0],
+        0.0,
+        s[1],
+        u[1],
+        -f[1],
+        0.0,
+        s[2],
+        u[2],
+        -f[2],
+        0.0,
+        -vec3_dot(s, eye),
+        -vec3_dot(u, eye),
+        vec3_dot(f, eye),
+        1.0,
     ]
 }
 
@@ -940,13 +956,25 @@ fn build_hardware_geometry() -> HardwareGeometry {
 
     // 2. Orthogonal floor datum lines + registration crosshairs
     let mut floor_rules = Vec::with_capacity(4 + 4 * 2 * 4);
-    push_seg(&mut floor_rules, [-12.0, FLOOR_Y, 0.0], [12.0, FLOOR_Y, 0.0]);
+    push_seg(
+        &mut floor_rules,
+        [-12.0, FLOOR_Y, 0.0],
+        [12.0, FLOOR_Y, 0.0],
+    );
     push_seg(&mut floor_rules, [0.0, FLOOR_Y, -8.5], [0.0, FLOOR_Y, 8.5]);
     let cross = 0.25_f32;
     for gx in [-8.0_f32, -4.0, 4.0, 8.0] {
         for gz in [-5.5_f32, 5.5] {
-            push_seg(&mut floor_rules, [gx - cross, FLOOR_Y, gz], [gx + cross, FLOOR_Y, gz]);
-            push_seg(&mut floor_rules, [gx, FLOOR_Y, gz - cross], [gx, FLOOR_Y, gz + cross]);
+            push_seg(
+                &mut floor_rules,
+                [gx - cross, FLOOR_Y, gz],
+                [gx + cross, FLOOR_Y, gz],
+            );
+            push_seg(
+                &mut floor_rules,
+                [gx, FLOOR_Y, gz - cross],
+                [gx, FLOOR_Y, gz + cross],
+            );
         }
     }
 
@@ -961,12 +989,36 @@ fn build_hardware_geometry() -> HardwareGeometry {
     push_seg(&mut dim_lines, [hw, foot_y, -hd], [hw, foot_y, hd]);
     push_seg(&mut dim_lines, [hw, foot_y, hd], [-hw, foot_y, hd]);
     push_seg(&mut dim_lines, [-hw, foot_y, hd], [-hw, foot_y, -hd]);
-    push_seg(&mut dim_lines, [-hw, foot_y, hd + dim_gap], [hw, foot_y, hd + dim_gap]);
-    push_seg(&mut dim_lines, [-hw, foot_y, hd + 0.18], [-hw, foot_y, hd + dim_gap + tick]);
-    push_seg(&mut dim_lines, [hw, foot_y, hd + 0.18], [hw, foot_y, hd + dim_gap + tick]);
-    push_seg(&mut dim_lines, [hw + dim_gap, foot_y, -hd], [hw + dim_gap, foot_y, hd]);
-    push_seg(&mut dim_lines, [hw + 0.18, foot_y, -hd], [hw + dim_gap + tick, foot_y, -hd]);
-    push_seg(&mut dim_lines, [hw + 0.18, foot_y, hd], [hw + dim_gap + tick, foot_y, hd]);
+    push_seg(
+        &mut dim_lines,
+        [-hw, foot_y, hd + dim_gap],
+        [hw, foot_y, hd + dim_gap],
+    );
+    push_seg(
+        &mut dim_lines,
+        [-hw, foot_y, hd + 0.18],
+        [-hw, foot_y, hd + dim_gap + tick],
+    );
+    push_seg(
+        &mut dim_lines,
+        [hw, foot_y, hd + 0.18],
+        [hw, foot_y, hd + dim_gap + tick],
+    );
+    push_seg(
+        &mut dim_lines,
+        [hw + dim_gap, foot_y, -hd],
+        [hw + dim_gap, foot_y, hd],
+    );
+    push_seg(
+        &mut dim_lines,
+        [hw + 0.18, foot_y, -hd],
+        [hw + dim_gap + tick, foot_y, -hd],
+    );
+    push_seg(
+        &mut dim_lines,
+        [hw + 0.18, foot_y, hd],
+        [hw + dim_gap + tick, foot_y, hd],
+    );
     for &(cx, cz) in &[(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd)] {
         push_seg(&mut dim_lines, [cx, -BOX_H * 0.5, cz], [cx, foot_y, cz]);
     }
@@ -975,11 +1027,31 @@ fn build_hardware_geometry() -> HardwareGeometry {
     let slice_h = BOX_H * 0.72;
     let slice_d = hd + 0.25;
     let mut cutoff_slice = Vec::with_capacity(10);
-    push_seg(&mut cutoff_slice, [0.0, -slice_h, -slice_d], [0.0, slice_h, -slice_d]);
-    push_seg(&mut cutoff_slice, [0.0, slice_h, -slice_d], [0.0, slice_h, slice_d]);
-    push_seg(&mut cutoff_slice, [0.0, slice_h, slice_d], [0.0, -slice_h, slice_d]);
-    push_seg(&mut cutoff_slice, [0.0, -slice_h, slice_d], [0.0, -slice_h, -slice_d]);
-    push_seg(&mut cutoff_slice, [0.0, -slice_h, slice_d], [0.0, foot_y, slice_d]);
+    push_seg(
+        &mut cutoff_slice,
+        [0.0, -slice_h, -slice_d],
+        [0.0, slice_h, -slice_d],
+    );
+    push_seg(
+        &mut cutoff_slice,
+        [0.0, slice_h, -slice_d],
+        [0.0, slice_h, slice_d],
+    );
+    push_seg(
+        &mut cutoff_slice,
+        [0.0, slice_h, slice_d],
+        [0.0, -slice_h, slice_d],
+    );
+    push_seg(
+        &mut cutoff_slice,
+        [0.0, -slice_h, slice_d],
+        [0.0, -slice_h, -slice_d],
+    );
+    push_seg(
+        &mut cutoff_slice,
+        [0.0, -slice_h, slice_d],
+        [0.0, foot_y, slice_d],
+    );
 
     HardwareGeometry {
         occluder_verts,
@@ -1176,8 +1248,14 @@ impl Bg3d {
     }
 
     pub fn reset_gl_context(&self) {
-        *self.gl_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.gl_failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .gl_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .gl_failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub fn set_view(&mut self, view: BgView) {
@@ -1283,12 +1361,36 @@ impl Bg3d {
         self.params.speed = lerp(self.params.speed, self.target_params.speed, smooth);
         self.params.pointer_parallax = self.target_params.pointer_parallax;
 
-        self.intensity.primary_alpha = lerp(self.intensity.primary_alpha, self.target_intensity.primary_alpha, smooth);
-        self.intensity.control_alpha = lerp(self.intensity.control_alpha, self.target_intensity.control_alpha, smooth);
-        self.intensity.detail_alpha = lerp(self.intensity.detail_alpha, self.target_intensity.detail_alpha, smooth);
-        self.intensity.xray_alpha = lerp(self.intensity.xray_alpha, self.target_intensity.xray_alpha, smooth);
-        self.intensity.floor_alpha = lerp(self.intensity.floor_alpha, self.target_intensity.floor_alpha, smooth);
-        self.intensity.callout_alpha = lerp(self.intensity.callout_alpha, self.target_intensity.callout_alpha, smooth);
+        self.intensity.primary_alpha = lerp(
+            self.intensity.primary_alpha,
+            self.target_intensity.primary_alpha,
+            smooth,
+        );
+        self.intensity.control_alpha = lerp(
+            self.intensity.control_alpha,
+            self.target_intensity.control_alpha,
+            smooth,
+        );
+        self.intensity.detail_alpha = lerp(
+            self.intensity.detail_alpha,
+            self.target_intensity.detail_alpha,
+            smooth,
+        );
+        self.intensity.xray_alpha = lerp(
+            self.intensity.xray_alpha,
+            self.target_intensity.xray_alpha,
+            smooth,
+        );
+        self.intensity.floor_alpha = lerp(
+            self.intensity.floor_alpha,
+            self.target_intensity.floor_alpha,
+            smooth,
+        );
+        self.intensity.callout_alpha = lerp(
+            self.intensity.callout_alpha,
+            self.target_intensity.callout_alpha,
+            smooth,
+        );
         self.intensity.occluder_enabled = self.target_intensity.occluder_enabled;
 
         let view_smooth = 1.0 - (-dt * 3.0).exp();
@@ -1305,7 +1407,11 @@ impl Bg3d {
         self.hover_tilt_x = lerp(self.hover_tilt_x, tv.hover_tilt_x, view_smooth);
 
         let has_focus = tv.focus_box.is_some();
-        self.focus_alpha = lerp(self.focus_alpha, if has_focus { 1.0 } else { 0.0 }, view_smooth);
+        self.focus_alpha = lerp(
+            self.focus_alpha,
+            if has_focus { 1.0 } else { 0.0 },
+            view_smooth,
+        );
         if let Some(b) = tv.focus_box {
             self.fx = lerp(self.fx, b.x, view_smooth);
             self.fy = lerp(self.fy, b.y, view_smooth);
@@ -1386,8 +1492,11 @@ impl Bg3d {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
-                let matches = |w: &Weak<glow::Context>| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, gl));
-                let mut guard = gl_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let matches =
+                    |w: &Weak<glow::Context>| w.upgrade().is_some_and(|a| Arc::ptr_eq(&a, gl));
+                let mut guard = gl_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let needs_init = guard.as_ref().is_none_or(|s| !s.matches_ctx(gl));
                 if needs_init {
                     *guard = None;
@@ -1400,7 +1509,9 @@ impl Bg3d {
                         match GlScene::new(gl) {
                             Ok(scene) => *guard = Some(scene),
                             Err(_) => {
-                                *gl_failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                *gl_failed
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                     Some(Arc::downgrade(gl));
                             }
                         }
@@ -1410,9 +1521,8 @@ impl Bg3d {
                     if scene.matches_ctx(gl) {
                         use glow::HasContext as _;
                         let target_fbo = painter.intermediate_fbo().or_else(|| {
-                            let id = unsafe {
-                                gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING)
-                            } as u32;
+                            let id = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) }
+                                as u32;
                             std::num::NonZeroU32::new(id).map(glow::NativeFramebuffer)
                         });
                         scene.render(gl, &info, target_fbo, &snap);
@@ -1677,7 +1787,11 @@ unsafe fn upload_indexed(
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
     gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_as_bytes(verts), glow::STATIC_DRAW);
     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, slice_as_bytes(indices), glow::STATIC_DRAW);
+    gl.buffer_data_u8_slice(
+        glow::ELEMENT_ARRAY_BUFFER,
+        slice_as_bytes(indices),
+        glow::STATIC_DRAW,
+    );
     gl.enable_vertex_attrib_array(0);
     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, size_of::<PosVertex>() as i32, 0);
     gl.bind_vertex_array(None);
@@ -1853,26 +1967,43 @@ impl GlScene {
             gl.bind_renderbuffer(glow::RENDERBUFFER, Some(color_rbo));
             if samples >= 2 {
                 gl.renderbuffer_storage_multisample(
-                    glow::RENDERBUFFER, samples, glow::RGBA8, spec.width, spec.height,
+                    glow::RENDERBUFFER,
+                    samples,
+                    glow::RGBA8,
+                    spec.width,
+                    spec.height,
                 );
             } else {
                 gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, spec.width, spec.height);
             }
             gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(color_rbo),
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(color_rbo),
             );
             gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
             if samples >= 2 {
                 gl.renderbuffer_storage_multisample(
-                    glow::RENDERBUFFER, samples, glow::DEPTH_COMPONENT24, spec.width, spec.height,
+                    glow::RENDERBUFFER,
+                    samples,
+                    glow::DEPTH_COMPONENT24,
+                    spec.width,
+                    spec.height,
                 );
             } else {
                 gl.renderbuffer_storage(
-                    glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, spec.width, spec.height,
+                    glow::RENDERBUFFER,
+                    glow::DEPTH_COMPONENT24,
+                    spec.width,
+                    spec.height,
                 );
             }
             gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth_rbo),
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                Some(depth_rbo),
             );
             gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
         };
@@ -1898,7 +2029,11 @@ impl GlScene {
 
         let (resolve_fbo, resolve_color_rbo) = if spec.scaled && samples >= 2 {
             let (Ok(rfbo), Ok(rcol)) = (gl.create_framebuffer(), gl.create_renderbuffer()) else {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                gl.delete_framebuffer(fbo);
+                gl.delete_renderbuffer(color_rbo);
+                gl.delete_renderbuffer(depth_rbo);
                 self.msaa_failed = true;
                 return;
             };
@@ -1906,8 +2041,22 @@ impl GlScene {
             gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rcol));
             gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, spec.width, spec.height);
             gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rcol),
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(rcol),
             );
+            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
+                gl.delete_framebuffer(rfbo);
+                gl.delete_renderbuffer(rcol);
+                gl.delete_framebuffer(fbo);
+                gl.delete_renderbuffer(color_rbo);
+                gl.delete_renderbuffer(depth_rbo);
+                self.msaa_failed = true;
+                return;
+            }
             (Some(rfbo), Some(rcol))
         } else {
             (None, None)
@@ -1993,7 +2142,12 @@ impl GlScene {
                 gl.polygon_offset(2.0, 2.5);
                 self.bind_solid(gl, &mv_model, &proj, 0.0, SILVER_BG, 1.0, 0.0);
                 gl.bind_vertex_array(Some(self.occluder.vao));
-                gl.draw_elements(glow::TRIANGLES, self.occluder.index_count, glow::UNSIGNED_INT, 0);
+                gl.draw_elements(
+                    glow::TRIANGLES,
+                    self.occluder.index_count,
+                    glow::UNSIGNED_INT,
+                    0,
+                );
                 gl.disable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(0.0, 0.0);
             }
@@ -2024,12 +2178,26 @@ impl GlScene {
                 gl.draw_arrays(glow::POINTS, 0, self.floor_dots.vert_count);
                 gl.disable(glow::PROGRAM_POINT_SIZE);
 
-                self.bind_solid(gl, &mv_root, &proj, 0.0, LINE_MID, snap.floor_alpha, FOG_DENSITY);
+                self.bind_solid(
+                    gl,
+                    &mv_root,
+                    &proj,
+                    0.0,
+                    LINE_MID,
+                    snap.floor_alpha,
+                    FOG_DENSITY,
+                );
                 gl.bind_vertex_array(Some(self.floor_rules.vao));
                 gl.draw_arrays(glow::LINES, 0, self.floor_rules.vert_count);
 
                 self.bind_solid(
-                    gl, &mv_turntable, &proj, 0.0, LINE_MID, snap.floor_alpha * 1.15, FOG_DENSITY,
+                    gl,
+                    &mv_turntable,
+                    &proj,
+                    0.0,
+                    LINE_MID,
+                    snap.floor_alpha * 1.15,
+                    FOG_DENSITY,
                 );
                 gl.bind_vertex_array(Some(self.dim_lines.vao));
                 gl.draw_arrays(glow::LINES, 0, self.dim_lines.vert_count);
@@ -2038,7 +2206,15 @@ impl GlScene {
             // Pass 3: Ultra-faint X-ray hidden-line hint on outer chassis
             if snap.xray_alpha > 0.001 {
                 gl.depth_func(glow::GREATER);
-                self.bind_solid(gl, &mv_model, &proj, 0.0, LINE_MID, snap.xray_alpha, FOG_DENSITY);
+                self.bind_solid(
+                    gl,
+                    &mv_model,
+                    &proj,
+                    0.0,
+                    LINE_MID,
+                    snap.xray_alpha,
+                    FOG_DENSITY,
+                );
                 gl.bind_vertex_array(Some(self.xray_creases.vao));
                 gl.draw_arrays(glow::LINES, 0, self.xray_creases.vert_count);
             }
@@ -2047,21 +2223,39 @@ impl GlScene {
             gl.depth_func(glow::LEQUAL);
             if snap.primary_alpha > 0.001 {
                 self.bind_solid(
-                    gl, &mv_model, &proj, 0.0012, LINE_DARK, snap.primary_alpha, FOG_DENSITY,
+                    gl,
+                    &mv_model,
+                    &proj,
+                    0.0012,
+                    LINE_DARK,
+                    snap.primary_alpha,
+                    FOG_DENSITY,
                 );
                 gl.bind_vertex_array(Some(self.primary_creases.vao));
                 gl.draw_arrays(glow::LINES, 0, self.primary_creases.vert_count);
             }
             if snap.control_alpha > 0.001 {
                 self.bind_solid(
-                    gl, &mv_model, &proj, 0.0014, LINE_INK, snap.control_alpha, FOG_DENSITY,
+                    gl,
+                    &mv_model,
+                    &proj,
+                    0.0014,
+                    LINE_INK,
+                    snap.control_alpha,
+                    FOG_DENSITY,
                 );
                 gl.bind_vertex_array(Some(self.control_creases.vao));
                 gl.draw_arrays(glow::LINES, 0, self.control_creases.vert_count);
             }
             if snap.detail_alpha > 0.001 {
                 self.bind_solid(
-                    gl, &mv_model, &proj, 0.0011, LINE_MID, snap.detail_alpha, FOG_DENSITY,
+                    gl,
+                    &mv_model,
+                    &proj,
+                    0.0011,
+                    LINE_MID,
+                    snap.detail_alpha,
+                    FOG_DENSITY,
                 );
                 gl.bind_vertex_array(Some(self.detail_creases.vao));
                 gl.draw_arrays(glow::LINES, 0, self.detail_creases.vert_count);
@@ -2069,21 +2263,42 @@ impl GlScene {
 
             if snap.primary_alpha > 0.001 && self.primary_sils.vert_count > 0 {
                 self.bind_sil(
-                    gl, &model, &view, &proj, snap.cam_pos, 0.0018, LINE_DARK, snap.primary_alpha,
+                    gl,
+                    &model,
+                    &view,
+                    &proj,
+                    snap.cam_pos,
+                    0.0018,
+                    LINE_DARK,
+                    snap.primary_alpha,
                 );
                 gl.bind_vertex_array(Some(self.primary_sils.vao));
                 gl.draw_arrays(glow::LINES, 0, self.primary_sils.vert_count);
             }
             if snap.control_alpha > 0.001 && self.control_sils.vert_count > 0 {
                 self.bind_sil(
-                    gl, &model, &view, &proj, snap.cam_pos, 0.0020, LINE_INK, snap.control_alpha,
+                    gl,
+                    &model,
+                    &view,
+                    &proj,
+                    snap.cam_pos,
+                    0.0020,
+                    LINE_INK,
+                    snap.control_alpha,
                 );
                 gl.bind_vertex_array(Some(self.control_sils.vao));
                 gl.draw_arrays(glow::LINES, 0, self.control_sils.vert_count);
             }
             if snap.detail_alpha > 0.001 && self.detail_sils.vert_count > 0 {
                 self.bind_sil(
-                    gl, &model, &view, &proj, snap.cam_pos, 0.0015, LINE_MID, snap.detail_alpha,
+                    gl,
+                    &model,
+                    &view,
+                    &proj,
+                    snap.cam_pos,
+                    0.0015,
+                    LINE_MID,
+                    snap.detail_alpha,
                 );
                 gl.bind_vertex_array(Some(self.detail_sils.vao));
                 gl.draw_arrays(glow::LINES, 0, self.detail_sils.vert_count);
@@ -2093,7 +2308,13 @@ impl GlScene {
             if snap.cutoff_slice_alpha > 0.005 {
                 let slice_mv = mat4_mul(&mv_turntable, &mat4_translate(snap.cutoff_x, 0.0, 0.0));
                 self.bind_solid(
-                    gl, &slice_mv, &proj, 0.0, CALLOUT, snap.cutoff_slice_alpha, FOG_DENSITY,
+                    gl,
+                    &slice_mv,
+                    &proj,
+                    0.0,
+                    CALLOUT,
+                    snap.cutoff_slice_alpha,
+                    FOG_DENSITY,
                 );
                 gl.bind_vertex_array(Some(self.cutoff_slice.vao));
                 gl.draw_arrays(glow::LINES, 0, self.cutoff_slice.vert_count);
@@ -2106,20 +2327,38 @@ impl GlScene {
                 gl.polygon_offset(-1.5, -1.5);
                 if self.lit_accent.index_count > 0 {
                     self.bind_solid(
-                        gl, &mv_model, &proj, 0.0, CALLOUT, snap.lit_accent_alpha, FOG_DENSITY,
+                        gl,
+                        &mv_model,
+                        &proj,
+                        0.0,
+                        CALLOUT,
+                        snap.lit_accent_alpha,
+                        FOG_DENSITY,
                     );
                     gl.bind_vertex_array(Some(self.lit_accent.vao));
                     gl.draw_elements(
-                        glow::TRIANGLES, self.lit_accent.index_count, glow::UNSIGNED_INT, 0,
+                        glow::TRIANGLES,
+                        self.lit_accent.index_count,
+                        glow::UNSIGNED_INT,
+                        0,
                     );
                 }
                 if self.lit_lcd.index_count > 0 {
                     self.bind_solid(
-                        gl, &mv_model, &proj, 0.0, LCD_TINT, snap.lit_lcd_alpha, FOG_DENSITY,
+                        gl,
+                        &mv_model,
+                        &proj,
+                        0.0,
+                        LCD_TINT,
+                        snap.lit_lcd_alpha,
+                        FOG_DENSITY,
                     );
                     gl.bind_vertex_array(Some(self.lit_lcd.vao));
                     gl.draw_elements(
-                        glow::TRIANGLES, self.lit_lcd.index_count, glow::UNSIGNED_INT, 0,
+                        glow::TRIANGLES,
+                        self.lit_lcd.index_count,
+                        glow::UNSIGNED_INT,
+                        0,
                     );
                 }
                 gl.disable(glow::POLYGON_OFFSET_FILL);
@@ -2144,7 +2383,13 @@ impl GlScene {
                 );
                 gl.depth_func(glow::LEQUAL);
                 self.bind_solid(
-                    gl, &focus_mv, &proj, 0.0, CALLOUT, snap.focus_bracket_alpha, FOG_DENSITY,
+                    gl,
+                    &focus_mv,
+                    &proj,
+                    0.0,
+                    CALLOUT,
+                    snap.focus_bracket_alpha,
+                    FOG_DENSITY,
                 );
                 gl.bind_vertex_array(Some(self.focus_bracket.vao));
                 gl.draw_arrays(glow::LINES, 0, self.focus_bracket.vert_count);
@@ -2159,37 +2404,70 @@ impl GlScene {
                         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
                         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(rfbo));
                         gl.blit_framebuffer(
-                            0, 0, m.width, m.height, 0, 0, m.width, m.height,
-                            glow::COLOR_BUFFER_BIT, glow::NEAREST,
+                            0,
+                            0,
+                            m.width,
+                            m.height,
+                            0,
+                            0,
+                            m.width,
+                            m.height,
+                            glow::COLOR_BUFFER_BIT,
+                            glow::NEAREST,
                         );
                         rfbo
                     } else {
                         m.fbo
                     };
                     gl.enable(glow::SCISSOR_TEST);
-                    gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+                    gl.scissor(
+                        clip.left_px,
+                        clip.from_bottom_px,
+                        clip.width_px,
+                        clip.height_px,
+                    );
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src_fbo));
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
                     gl.blit_framebuffer(
-                        0, 0, m.width, m.height,
-                        vp.left_px, vp.from_bottom_px, vp.left_px + w, vp.from_bottom_px + h,
-                        glow::COLOR_BUFFER_BIT, glow::LINEAR,
+                        0,
+                        0,
+                        m.width,
+                        m.height,
+                        vp.left_px,
+                        vp.from_bottom_px,
+                        vp.left_px + w,
+                        vp.from_bottom_px + h,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::LINEAR,
                     );
                 } else {
                     gl.enable(glow::SCISSOR_TEST);
-                    gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+                    gl.scissor(
+                        clip.left_px,
+                        clip.from_bottom_px,
+                        clip.width_px,
+                        clip.height_px,
+                    );
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
                     gl.blit_framebuffer(
-                        0, 0, m.width, m.height,
-                        vp.left_px, vp.from_bottom_px, vp.left_px + w, vp.from_bottom_px + h,
-                        glow::COLOR_BUFFER_BIT, glow::NEAREST,
+                        0,
+                        0,
+                        m.width,
+                        m.height,
+                        vp.left_px,
+                        vp.from_bottom_px,
+                        vp.left_px + w,
+                        vp.from_bottom_px + h,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::NEAREST,
                     );
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             }
 
-            // Restore clean GL state for egui_glow
+            // Restore clean GL state (including viewport!) for egui_glow
+            gl.viewport(vp.left_px, vp.from_bottom_px, w, h);
             gl.depth_mask(false);
             gl.depth_func(glow::LESS);
             gl.disable(glow::DEPTH_TEST);

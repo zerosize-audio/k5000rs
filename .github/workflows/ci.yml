@@ -59,10 +59,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.name }}
+
+      - name: Check formatting (rustfmt)
+        if: matrix.name == 'linux-x86_64'
+        run: cargo fmt --all -- --check
 
       - name: Fetch Kawai K5000W OS v4.03 for silicon tests
         run: |
@@ -70,8 +76,10 @@ jobs:
           fw_dir="$(cd "$RUNNER_TEMP/os-files" && (pwd -W 2>/dev/null || pwd))"
           echo "K5000_FW_PATH=$fw_dir/STMATE.SYS" >> "$GITHUB_ENV"
 
-      - name: Check all targets
-        run: cargo check --workspace --all-targets --locked
+      - name: Check all targets & Clippy (-D warnings)
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Debug unit tests (assert_process_allocs active)
         run: cargo test --workspace --locked --lib --no-fail-fast

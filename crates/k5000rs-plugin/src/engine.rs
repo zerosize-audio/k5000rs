@@ -4,7 +4,7 @@
 //! 32-voice tone generator + PCM ROM reader, and MN19412A FX/EQ rack off the DAW audio thread.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -71,8 +71,13 @@ pub enum Control {
         next: Box<SinglePatch>,
     },
     SetEnableFx(bool),
-    AuditionNote { note: u8, velocity: u8 },
-    AuditionOff { note: u8 },
+    AuditionNote {
+        note: u8,
+        velocity: u8,
+    },
+    AuditionOff {
+        note: u8,
+    },
     Panic,
     Stop,
 }
@@ -89,9 +94,20 @@ pub struct AnalyzerRing {
     sample_rate_hz: AtomicU32,
 }
 
+impl Default for AnalyzerRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnalyzerRing {
     pub fn new() -> Self {
-        let make = || (0..ANALYZER_RING_LEN).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let make = || {
+            (0..ANALYZER_RING_LEN)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        };
         Self {
             l: make(),
             r: make(),
@@ -151,6 +167,10 @@ pub struct Shared {
     pub lead_frames: AtomicU32,
     /// True once `Engine::spawn_with_state` has launched the worker thread.
     pub engine_spawned: AtomicBool,
+    /// True while initial boot + optional initial `RestoreProject` are still completing.
+    pub restoring_initial: AtomicBool,
+    /// Lock-free reset signal set by `Plugin::reset()` so the worker flushes MIDI/voices/FX.
+    pub pending_reset: AtomicBool,
     /// Set by `SavedProjectField::set()` so `process()` re-syncs cached DAW macro values
     /// without overwriting the restored patch's per-source parameters.
     pub macros_resync_needed: AtomicBool,
@@ -159,6 +179,8 @@ pub struct Shared {
     pub patch_rev: AtomicU64,
     /// Bumped ONLY when a new program is loaded / booted (resets the editor's "reference" baseline).
     pub program_rev: AtomicU64,
+    /// Bumped ONLY on DAW project/preset state restore so the editor unconditionally syncs User Bank.
+    pub restore_rev: AtomicU64,
     pub current_bank_a_idx: AtomicU32,
     pub daw_macro_dirty: AtomicBool,
     pub daw_macro_cutoff: AtomicI32,
@@ -178,8 +200,7 @@ pub struct Shared {
     pub firmware_bytes: RwLock<Option<Vec<u8>>>,
     pub analyzer: AnalyzerRing,
     wake_flag: AtomicBool,
-    wake_mu: Mutex<bool>,
-    wake_cv: Condvar,
+    worker_thread: OnceLock<thread::Thread>,
 }
 
 impl Shared {
@@ -198,10 +219,13 @@ impl Shared {
             offline: AtomicBool::new(false),
             lead_frames: AtomicU32::new(TARGET_LEAD_FRAMES as u32),
             engine_spawned: AtomicBool::new(false),
+            restoring_initial: AtomicBool::new(false),
+            pending_reset: AtomicBool::new(false),
             macros_resync_needed: AtomicBool::new(false),
             pending_bank_a_pc: AtomicI32::new(-1),
             patch_rev: AtomicU64::new(1),
             program_rev: AtomicU64::new(1),
+            restore_rev: AtomicU64::new(1),
             current_bank_a_idx: AtomicU32::new(0),
             daw_macro_dirty: AtomicBool::new(false),
             daw_macro_cutoff: AtomicI32::new(-1),
@@ -221,8 +245,7 @@ impl Shared {
             firmware_bytes: RwLock::new(None),
             analyzer: AnalyzerRing::new(),
             wake_flag: AtomicBool::new(false),
-            wake_mu: Mutex::new(false),
-            wake_cv: Condvar::new(),
+            worker_thread: OnceLock::new(),
         })
     }
 
@@ -236,41 +259,29 @@ impl Shared {
         self.wake();
     }
 
+    /// Lock-free, allocation-free wakeup via `Thread::unpark()` (zero mutexes, zero lost wakeups).
+    #[inline]
     pub fn wake(&self) {
         self.wake_flag.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.wake_mu.lock() {
-            *guard = true;
-            self.wake_cv.notify_one();
+        if let Some(t) = self.worker_thread.get() {
+            t.unpark();
         }
     }
 
-    /// Non-blocking wakeup safe for the DAW audio thread (never blocks, sleeps, or allocates).
-    /// Setting `wake_flag` before `try_lock()` prevents lost wakeups under mutex contention.
+    /// Non-blocking wakeup safe for the DAW audio thread (zero locks, allocations, or lost wakeups).
     #[inline]
     pub fn wake_try(&self) {
-        self.wake_flag.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.wake_mu.try_lock() {
-            *guard = true;
-            self.wake_cv.notify_one();
-        }
+        self.wake();
     }
 
     fn wait_timeout(&self, dur: Duration) {
         if self.wake_flag.swap(false, Ordering::AcqRel) {
             return;
         }
-        if let Ok(mut guard) = self.wake_mu.lock() {
-            if !*guard && !self.wake_flag.swap(false, Ordering::AcqRel) {
-                let (mut g, _) = self
-                    .wake_cv
-                    .wait_timeout(guard, dur)
-                    .unwrap_or_else(|e| e.into_inner());
-                *g = false;
-                self.wake_flag.store(false, Ordering::Relaxed);
-            } else {
-                *guard = false;
-            }
-        }
+        thread::park_timeout(dur);
+        // Consume any wake token that woke us cleanly, without overwriting future wakeups if
+        // another wake arrives after park_timeout returns (next iteration checks wake_flag).
+        self.wake_flag.swap(false, Ordering::AcqRel);
     }
 }
 
@@ -295,12 +306,20 @@ impl Engine {
         let (audio_prod, audio_cons) = RingBuffer::<(f32, f32)>::new(AUDIO_RING_CAP);
         let (midi_prod, midi_cons) = RingBuffer::<MidiEvent>::new(MIDI_RING_CAP);
 
+        // Mark Booting synchronously before spawning so offline bounces never race on Idle
+        shared
+            .status
+            .store(EngineStatus::Booting as u8, Ordering::Release);
         shared.push_control(Control::ReloadFirmware(initial_settings));
         if let Some(patch) = saved_patch {
+            shared.restoring_initial.store(true, Ordering::Release);
             shared.push_control(Control::RestoreProject {
                 bank_a_idx: saved_bank_a_idx,
                 patch: Box::new(patch),
             });
+        } else if saved_bank_a_idx != 0 {
+            shared.restoring_initial.store(true, Ordering::Release);
+            shared.push_control(Control::LoadBankAPatch(saved_bank_a_idx));
         }
 
         let s_clone = shared.clone();
@@ -371,7 +390,11 @@ pub fn send_sysex_drained_paced(
     if bytes.is_empty() {
         return;
     }
-    let chunk_sz = if bytes.len() % 14 == 0 { 14 } else { 56 };
+    let chunk_sz = if bytes.len().is_multiple_of(14) {
+        14
+    } else {
+        56
+    };
     for chunk in bytes.chunks(chunk_sz) {
         bus.push_midi(chunk);
         // 31,250 baud @ 20 MHz = 6,400 cycles/byte; drain UART0 FIFO + give main loop headroom
@@ -417,7 +440,7 @@ pub fn apply_full_patch_to_machine(
         phase1.extend_from_slice(&sysex_common(11, next_nsrc as u8));
     }
     let mut force_add_kit = [false; 6];
-    for s in 0..next_nsrc {
+    for (s, force_slot) in force_add_kit.iter_mut().enumerate().take(next_nsrc) {
         let was_active = s < prev_live_nsrc;
         let prev_wave = live_before.sources[s].wave_id();
         let next_wave = next.sources[s].wave_id();
@@ -427,7 +450,7 @@ pub fn apply_full_patch_to_machine(
         // Whenever a source newly becomes Additive (or newly activates as Additive), `STMATE.SYS`
         // initializes its Work RAM kit buffer — force sending the full additive kit in Phase 2.
         if next.sources[s].is_additive() && (!was_active || prev_wave < 512) {
-            force_add_kit[s] = true;
+            *force_slot = true;
         }
     }
     if !phase1.is_empty() {
@@ -439,8 +462,8 @@ pub fn apply_full_patch_to_machine(
     // Phase 2: Re-read live Work RAM after reallocation and send the exact parameter diff.
     let mut base = prev.clone();
     base.sync_from_work_ram(&*bus.work_ram);
-    for s in 0..next_nsrc {
-        if force_add_kit[s] {
+    for (s, &force) in force_add_kit.iter().enumerate().take(next_nsrc) {
+        if force {
             // Sentinel invalid bytes guarantee `diff_sysex_stream` emits every additive kit byte.
             base.add_kits[s] = AdditiveKit {
                 params: vec![0xFF; 36],
@@ -519,7 +542,13 @@ fn boot_machine(
         *e = roms.warning;
     }
     if let Ok(mut s) = shared.fw_label.lock() {
-        *s = format!("OS v4.03 · {}", fw_path.file_name().and_then(|n| n.to_str()).unwrap_or("STMATE.SYS"));
+        *s = format!(
+            "OS v4.03 · {}",
+            fw_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("STMATE.SYS")
+        );
     }
 
     let mut cpu = Fr30::new();
@@ -562,6 +591,7 @@ fn worker_main(
     mut audio_out: Producer<(f32, f32)>,
     mut midi_in: Consumer<MidiEvent>,
 ) {
+    let _ = shared.worker_thread.set(thread::current());
     let mut machine: Option<(Fr30, K5000Bus, Vec<u8>)> = None;
     let mut produced_frames: u64 = 0;
     let mut cycle_accum: f64 = 0.0;
@@ -584,6 +614,9 @@ fn worker_main(
                     machine = boot_machine(&shared, &settings);
                     cycle_accum = 0.0;
                     pending_midi = None;
+                    if machine.is_none() {
+                        shared.restoring_initial.store(false, Ordering::Release);
+                    }
                 }
                 Control::RebuildRom(settings) => {
                     if let Some((ref mut _cpu, ref mut bus, ref fw_bytes)) = machine {
@@ -605,15 +638,8 @@ fn worker_main(
                         let idx = idx.min(63);
                         // Real MIDI All Notes Off + reset performance CCs + Bank Select A + Program Change
                         bus.push_midi(&[
-                            0xB0, 123, 0,
-                            0xB0, 74, 64,
-                            0xB0, 71, 64,
-                            0xB0, 73, 64,
-                            0xB0, 75, 64,
-                            0xB0, 72, 64,
-                            0xB0, 0, 100,
-                            0xB0, 32, 0,
-                            0xC0, idx,
+                            0xB0, 123, 0, 0xB0, 74, 64, 0xB0, 71, 64, 0xB0, 73, 64, 0xB0, 75, 64,
+                            0xB0, 72, 64, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, idx,
                         ]);
                         step_cpu_cycles(cpu, bus, 3_000_000);
                         bus.synth.reset_voices();
@@ -627,25 +653,21 @@ fn worker_main(
                                 }
                             }
                         }
-                        shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                        shared
+                            .current_bank_a_idx
+                            .store(idx as u32, Ordering::Relaxed);
                         shared.program_rev.fetch_add(1, Ordering::Release);
                         shared.patch_rev.fetch_add(1, Ordering::Release);
                     }
+                    shared.restoring_initial.store(false, Ordering::Release);
                 }
                 Control::RestoreProject { bank_a_idx, patch } => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
                         let idx = bank_a_idx.min(63);
                         // First load the base Bank A program so all K018/K015 kit pointers & source counts match
                         bus.push_midi(&[
-                            0xB0, 123, 0,
-                            0xB0, 74, 64,
-                            0xB0, 71, 64,
-                            0xB0, 73, 64,
-                            0xB0, 75, 64,
-                            0xB0, 72, 64,
-                            0xB0, 0, 100,
-                            0xB0, 32, 0,
-                            0xC0, idx,
+                            0xB0, 123, 0, 0xB0, 74, 64, 0xB0, 71, 64, 0xB0, 73, 64, 0xB0, 75, 64,
+                            0xB0, 72, 64, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, idx,
                         ]);
                         step_cpu_cycles(cpu, bus, 3_000_000);
                         bus.synth.reset_voices();
@@ -661,10 +683,14 @@ fn worker_main(
                         if let Ok(mut ap) = shared.active_patch.write() {
                             *ap = *patch;
                         }
-                        shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                        shared
+                            .current_bank_a_idx
+                            .store(idx as u32, Ordering::Relaxed);
+                        shared.restore_rev.fetch_add(1, Ordering::Release);
                         shared.program_rev.fetch_add(1, Ordering::Release);
                         shared.patch_rev.fetch_add(1, Ordering::Release);
                     }
+                    shared.restoring_initial.store(false, Ordering::Release);
                 }
                 Control::SendSysex(bytes) => {
                     if let Some((ref mut cpu, ref mut bus, _)) = machine {
@@ -713,21 +739,27 @@ fn worker_main(
             }
         }
 
+        // 1.0 Handle lock-free audio-thread reset (transport seek / start_processing / offline start):
+        // flush queued MIDI, stop hanging voices, and clear FX reverb/delay tails.
+        if shared.pending_reset.swap(false, Ordering::AcqRel) {
+            pending_midi = None;
+            while midi_in.pop().is_ok() {}
+            if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                bus.push_midi(&[0xB0, 123, 0, 0xB0, 120, 0]);
+                step_cpu_cycles(cpu, bus, 500_000);
+                bus.synth.reset_voices();
+                bus.synth.fx.reset();
+            }
+        }
+
         // 1a. Handle lock-free MIDI Program Change queued from the audio thread
         let pc = shared.pending_bank_a_pc.swap(-1, Ordering::AcqRel);
         if pc >= 0 {
             if let Some((ref mut cpu, ref mut bus, _)) = machine {
                 let idx = (pc as u8).min(63);
                 bus.push_midi(&[
-                    0xB0, 123, 0,
-                    0xB0, 74, 64,
-                    0xB0, 71, 64,
-                    0xB0, 73, 64,
-                    0xB0, 75, 64,
-                    0xB0, 72, 64,
-                    0xB0, 0, 100,
-                    0xB0, 32, 0,
-                    0xC0, idx,
+                    0xB0, 123, 0, 0xB0, 74, 64, 0xB0, 71, 64, 0xB0, 73, 64, 0xB0, 75, 64, 0xB0, 72,
+                    64, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, idx,
                 ]);
                 step_cpu_cycles(cpu, bus, 3_000_000);
                 bus.synth.reset_voices();
@@ -741,7 +773,9 @@ fn worker_main(
                         }
                     }
                 }
-                shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                shared
+                    .current_bank_a_idx
+                    .store(idx as u32, Ordering::Relaxed);
                 shared.program_rev.fetch_add(1, Ordering::Release);
                 shared.patch_rev.fetch_add(1, Ordering::Release);
             }
@@ -760,10 +794,9 @@ fn worker_main(
                 let cut = shared.daw_macro_cutoff.swap(-1, Ordering::AcqRel);
                 if cut >= 0 {
                     let v = (cut as u8).min(127);
-                    let already = shared
-                        .active_patch
-                        .read()
-                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCF_CUTOFF) == v));
+                    let already = shared.active_patch.read().is_ok_and(|ap| {
+                        (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCF_CUTOFF) == v)
+                    });
                     if !already {
                         let mut syx = Vec::with_capacity(num_src as usize * 14);
                         for s in 0..num_src {
@@ -782,14 +815,18 @@ fn worker_main(
                 let reso = shared.daw_macro_reso.swap(-1, Ordering::AcqRel);
                 if reso >= 0 {
                     let v = (reso as u8).min(7);
-                    let already = shared
-                        .active_patch
-                        .read()
-                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCF_RESONANCE) == v));
+                    let already = shared.active_patch.read().is_ok_and(|ap| {
+                        (0..num_src as usize)
+                            .all(|s| ap.sources[s].get(src_idx::DCF_RESONANCE) == v)
+                    });
                     if !already {
                         let mut syx = Vec::with_capacity(num_src as usize * 14);
                         for s in 0..num_src {
-                            syx.extend_from_slice(&sysex_source(s, src_idx::DCF_RESONANCE as u8, v));
+                            syx.extend_from_slice(&sysex_source(
+                                s,
+                                src_idx::DCF_RESONANCE as u8,
+                                v,
+                            ));
                         }
                         send_sysex_drained(cpu, bus, &syx);
                         bus.push_midi(&[0xB0, 71, (v as u16 * 127 / 7) as u8]);
@@ -810,26 +847,40 @@ fn worker_main(
                             .all(|s| ap.add_kits[s].params[add_idx::FF_BIAS] == v)
                     });
                     if !already {
-                        let mut syx = Vec::with_capacity(num_src as usize * 14);
-                        for s in 0..num_src {
-                            syx.extend_from_slice(&sysex_add_common(s, add_idx::FF_BIAS as u8, v));
-                        }
-                        send_sysex_drained(cpu, bus, &syx);
-                        if let Ok(mut ap) = shared.active_patch.write() {
-                            for s in 0..num_src as usize {
-                                ap.add_kits[s].params[add_idx::FF_BIAS] = v;
+                        let add_srcs: Vec<usize> = shared
+                            .active_patch
+                            .read()
+                            .map(|ap| {
+                                (0..num_src as usize)
+                                    .filter(|&s| ap.sources[s].is_additive())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !add_srcs.is_empty() {
+                            let mut syx = Vec::with_capacity(add_srcs.len() * 14);
+                            for &s in &add_srcs {
+                                syx.extend_from_slice(&sysex_add_common(
+                                    s as u8,
+                                    add_idx::FF_BIAS as u8,
+                                    v,
+                                ));
                             }
+                            send_sysex_drained(cpu, bus, &syx);
+                            if let Ok(mut ap) = shared.active_patch.write() {
+                                for &s in &add_srcs {
+                                    ap.add_kits[s].params[add_idx::FF_BIAS] = v;
+                                }
+                            }
+                            sent = true;
                         }
-                        sent = true;
                     }
                 }
                 let atk = shared.daw_macro_attack.swap(-1, Ordering::AcqRel);
                 if atk >= 0 {
                     let v = (atk as u8).min(127);
-                    let already = shared
-                        .active_patch
-                        .read()
-                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_ATK_TIME) == v));
+                    let already = shared.active_patch.read().is_ok_and(|ap| {
+                        (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_ATK_TIME) == v)
+                    });
                     if !already {
                         let mut syx = Vec::with_capacity(num_src as usize * 14);
                         for s in 0..num_src {
@@ -848,10 +899,9 @@ fn worker_main(
                 let dec = shared.daw_macro_decay.swap(-1, Ordering::AcqRel);
                 if dec >= 0 {
                     let v = (dec as u8).min(127);
-                    let already = shared
-                        .active_patch
-                        .read()
-                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_D1_TIME) == v));
+                    let already = shared.active_patch.read().is_ok_and(|ap| {
+                        (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_D1_TIME) == v)
+                    });
                     if !already {
                         let mut syx = Vec::with_capacity(num_src as usize * 14);
                         for s in 0..num_src {
@@ -870,10 +920,9 @@ fn worker_main(
                 let rel = shared.daw_macro_release.swap(-1, Ordering::AcqRel);
                 if rel >= 0 {
                     let v = (rel as u8).min(127);
-                    let already = shared
-                        .active_patch
-                        .read()
-                        .is_ok_and(|ap| (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_REL_TIME) == v));
+                    let already = shared.active_patch.read().is_ok_and(|ap| {
+                        (0..num_src as usize).all(|s| ap.sources[s].get(src_idx::DCA_REL_TIME) == v)
+                    });
                     if !already {
                         let mut syx = Vec::with_capacity(num_src as usize * 14);
                         for s in 0..num_src {

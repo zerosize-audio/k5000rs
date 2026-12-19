@@ -132,22 +132,27 @@ impl Mn19412DspState {
 }
 
 pub struct K5000Bus {
-    pub flash: Box<[u8; 0x10_0000]>,      // 0x0010_0000 .. 0x001F_FFFF (1 MiB STMATE.SYS)
-    pub flash_u16: Box<[u16; 0x8_0000]>,  // Pre-byteswapped 512K × 16-bit Flash ROM (zero bounds check!)
-    pub work_ram: Box<[u8; 0x10_0000]>,   // 0x0030_0000 .. 0x003F_FFFF (1 MiB Work + User Patch SRAM)
-    pub me1_ram: Box<[u8; 0x08_0000]>,    // 0x0020_0000 .. 0x0027_FFFF (512 KiB ME-1 Expansion RAM)
-    pub boot_rom: Box<[u8; 0x04_0000]>,   // 0x000C_0000 .. 0x000F_FFFF (256 KiB Mask ROM stub)
-    pub style_rom: Box<[u8; 0x04_0000]>,  // 0x0060_0000 .. 0x0063_FFFF (Demo/Style ROM stub)
-    pub io: [u8; 0x800],                  // 0x0000_0000 .. 0x0000_07FF (MB91101 internal I/O)
-    pub k015_ram: [[u8; 0x100]; 2],       // 0x0009_0000 (Chip 0), 0x000B_0000 (Chip 1)
-    pub k015_ctrl: [[u8; 4]; 2],          // 0x0008_0000 (Chip 0), 0x000A_0000 (Chip 1)
-    pub k018_ram: Box<[u8; 0x02_0000]>,   // 0x0080_0000 .. 0x0081_FFFF (128 KiB Additive ASIC)
-    pub mn19412: [Mn19412DspState; 3],    // 3× Panasonic MN19412A Effects DSPs on Port 0x0015 I2C
+    pub flash: Box<[u8; 0x10_0000]>, // 0x0010_0000 .. 0x001F_FFFF (1 MiB STMATE.SYS)
+    pub flash_u16: Box<[u16; 0x8_0000]>, // Pre-byteswapped 512K × 16-bit Flash ROM (zero bounds check!)
+    pub work_ram: Box<[u8; 0x10_0000]>, // 0x0030_0000 .. 0x003F_FFFF (1 MiB Work + User Patch SRAM)
+    pub me1_ram: Box<[u8; 0x08_0000]>,  // 0x0020_0000 .. 0x0027_FFFF (512 KiB ME-1 Expansion RAM)
+    pub boot_rom: Box<[u8; 0x04_0000]>, // 0x000C_0000 .. 0x000F_FFFF (256 KiB Mask ROM stub)
+    pub style_rom: Box<[u8; 0x04_0000]>, // 0x0060_0000 .. 0x0063_FFFF (Demo/Style ROM stub)
+    pub io: [u8; 0x800],                // 0x0000_0000 .. 0x0000_07FF (MB91101 internal I/O)
+    pub k015_ram: [[u8; 0x100]; 2],     // 0x0009_0000 (Chip 0), 0x000B_0000 (Chip 1)
+    pub k015_ctrl: [[u8; 4]; 2],        // 0x0008_0000 (Chip 0), 0x000A_0000 (Chip 1)
+    pub k018_ram: Box<[u8; 0x02_0000]>, // 0x0080_0000 .. 0x0081_FFFF (128 KiB Additive ASIC)
+    pub mn19412: [Mn19412DspState; 3],  // 3× Panasonic MN19412A Effects DSPs on Port 0x0015 I2C
 
     // Peripheral / Interrupt state
     pub midi_rx_queue: VecDeque<u8>,
     pub uart0_rdr: u8,
     pub uart0_rx_ready: bool,
+    // Stateful MIDI parser tracking Note-On velocity in lockstep with FR30 UART0 RX consumption
+    midi_running_status: u8,
+    midi_in_sysex: bool,
+    midi_data_expect: u8,
+    midi_data_pos: u8,
     pub pending_ext_irq: u8, // bitmask for ExtIRQ 0..7 (mirrors EIRR 0x0094)
     pub timer0_pending: bool,
     pub timer0_cycles: u64,
@@ -210,6 +215,10 @@ impl K5000Bus {
             midi_rx_queue: VecDeque::new(),
             uart0_rdr: 0,
             uart0_rx_ready: false,
+            midi_running_status: 0,
+            midi_in_sysex: false,
+            midi_data_expect: 0,
+            midi_data_pos: 0,
             pending_ext_irq: 0,
             timer0_pending: false,
             timer0_cycles: 0,
@@ -236,15 +245,60 @@ impl K5000Bus {
 
     #[inline]
     pub fn push_midi(&mut self, bytes: &[u8]) {
-        // Track MIDI Note-On velocity so K018-FP Soft/Loud harmonic crossfade uses real velocity
-        // even on slow-attack patches whose live DCA gain starts near 0.
-        if bytes.len() >= 3 && (bytes[0] & 0xF0) == 0x90 && (bytes[2] & 0x7F) > 0 {
-            self.synth.last_midi_velocity = bytes[2] & 0x7F;
-        }
         for &b in bytes {
             self.midi_rx_queue.push_back(b);
         }
         self.irq_dirty = true;
+    }
+
+    /// Track Note-On velocity in lockstep with bytes actually read by the FR30 from UART0 (`0x001D`),
+    /// properly handling chords, multi-message buffers, running status, SysEx, and realtime bytes.
+    #[inline]
+    fn track_uart0_midi_byte(&mut self, b: u8) {
+        if b >= 0xF8 {
+            return;
+        }
+        if b == 0xF0 {
+            self.midi_in_sysex = true;
+            self.midi_running_status = 0;
+            self.midi_data_expect = 0;
+            self.midi_data_pos = 0;
+            return;
+        }
+        if b == 0xF7 {
+            self.midi_in_sysex = false;
+            return;
+        }
+        if b >= 0x80 {
+            self.midi_in_sysex = false;
+            if b < 0xF0 {
+                self.midi_running_status = b;
+                self.midi_data_expect = match b & 0xF0 {
+                    0xC0 | 0xD0 => 1,
+                    _ => 2,
+                };
+            } else {
+                self.midi_running_status = 0;
+                self.midi_data_expect = match b {
+                    0xF1 | 0xF3 => 1,
+                    0xF2 => 2,
+                    _ => 0,
+                };
+            }
+            self.midi_data_pos = 0;
+            return;
+        }
+        if self.midi_in_sysex || self.midi_data_expect == 0 {
+            return;
+        }
+        if self.midi_data_pos == 0 {
+            self.midi_data_pos = if self.midi_data_expect == 1 { 0 } else { 1 };
+        } else {
+            if (self.midi_running_status & 0xF0) == 0x90 && b > 0 {
+                self.synth.last_midi_velocity = b;
+            }
+            self.midi_data_pos = 0;
+        }
     }
 
     #[inline(always)]
@@ -306,43 +360,43 @@ impl K5000Bus {
 
         self.irq_dirty = false;
 
-        // 3. Deliver highest-priority pending interrupt (lower ICR level = higher priority)
+        // 3. Deliver highest-priority pending interrupt according to programmed MB91101 ICR levels
+        // (lower ICR level = higher priority; ties broken by lower hardware vector number).
         if !cpu.i {
             return;
         }
 
-        // Check ExtIRQ1 (Chip 0, vec 19, ICR3 at 0x403) and ExtIRQ2 (Chip 1, vec 20, ICR4 at 0x404)
+        let mut best: Option<(u8, u8)> = None; // (icr_level, vector)
+        let mut consider = |vec: u8, lvl: u8| {
+            if lvl < cpu.ilm {
+                let better = match best {
+                    None => true,
+                    Some((bl, bv)) => lvl < bl || (lvl == bl && vec < bv),
+                };
+                if better {
+                    best = Some((lvl, vec));
+                }
+            }
+        };
+
         let enir = self.io[0x095];
         let active_ext = self.pending_ext_irq & enir;
-        if active_ext != 0 {
-            if (active_ext & 0x02) != 0 {
-                let lvl = self.io[0x403] & 0x1F;
-                if cpu.raise_irq(self, 19, lvl) {
-                    return;
-                }
-            }
-            if (active_ext & 0x04) != 0 {
-                let lvl = self.io[0x404] & 0x1F;
-                if cpu.raise_irq(self, 20, lvl) {
-                    return;
-                }
-            }
+        if (active_ext & 0x02) != 0 {
+            consider(19, self.io[0x403] & 0x1F);
         }
-
-        // Check UART0 RX (vec 27, ICR11 at 0x40B)
+        if (active_ext & 0x04) != 0 {
+            consider(20, self.io[0x404] & 0x1F);
+        }
         if self.uart0_rx_ready && (self.io[0x01C] & 0x02) != 0 {
-            let lvl = self.io[0x40B] & 0x1F;
-            if cpu.raise_irq(self, 27, lvl) {
-                return;
-            }
+            consider(27, self.io[0x40B] & 0x1F);
+        }
+        if self.timer0_pending {
+            consider(43, self.io[0x41B] & 0x1F);
         }
 
-        // Check Reload Timer 0 (vec 43, ICR27 at 0x41B)
-        if self.timer0_pending {
-            let lvl = self.io[0x41B] & 0x1F;
-            if cpu.raise_irq(self, 43, lvl) {
+        if let Some((lvl, vec)) = best {
+            if cpu.raise_irq(self, vec, lvl) && vec == 43 {
                 self.timer0_pending = false;
-                return;
             }
         }
     }
@@ -399,7 +453,9 @@ impl K5000Bus {
                         0x001D => {
                             self.uart0_rx_ready = false;
                             self.io[0x01C] &= !0x10;
-                            self.uart0_rdr
+                            let b = self.uart0_rdr;
+                            self.track_uart0_midi_byte(b);
+                            b
                         }
                         0x0020 => (self.io[0x020] & 0x07) | 0x08,
                         0x0094 => self.pending_ext_irq,
@@ -574,13 +630,11 @@ impl K5000Bus {
                         }
                     }
                 }
-                0xB => {
-                    if addr <= 0x000B_00FF {
-                        let off = (addr & 0xFF) as usize;
-                        self.k015_ram[1][off] = val;
-                        self.k015_writes += 1;
-                        self.synth.on_k015_voice_write(1, off, val);
-                    }
+                0xB if addr <= 0x000B_00FF => {
+                    let off = (addr & 0xFF) as usize;
+                    self.k015_ram[1][off] = val;
+                    self.k015_writes += 1;
+                    self.synth.on_k015_voice_write(1, off, val);
                 }
                 _ => {}
             },

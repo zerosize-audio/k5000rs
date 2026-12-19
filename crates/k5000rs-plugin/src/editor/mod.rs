@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 
 use nih_plug::prelude::{BoolParam, Editor, IntParam, ParamSetter};
 use nih_plug_egui::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
-    Sense, Shape, Stroke, StrokeKind, pos2, text::LayoutJob, vec2,
+    self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions,
+    FontFamily, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
 };
 use nih_plug_egui::{create_egui_editor, EguiState};
 
@@ -97,7 +97,11 @@ pub(crate) fn shown_path(p: &std::path::Path) -> String {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .and_then(|h| p.strip_prefix(&h).ok().map(|r| format!("~/{}", r.display())))
+        .and_then(|h| {
+            p.strip_prefix(&h)
+                .ok()
+                .map(|r| format!("~/{}", r.display()))
+        })
         .unwrap_or_else(|| p.display().to_string())
 }
 
@@ -170,7 +174,9 @@ pub const PAGES: [(Page, &str); 12] = [
     (Page::Setup, "SETUP"),
 ];
 
-pub(crate) const SCOPES: [&str; 8] = ["ALL", "SRC", "HARM", "FORMANT", "FILTER", "AMP", "MOD", "FX"];
+pub(crate) const SCOPES: [&str; 8] = [
+    "ALL", "SRC", "HARM", "FORMANT", "FILTER", "AMP", "MOD", "FX",
+];
 
 // --------------------------------------------------------------------------- Non-blocking file dialogs
 
@@ -241,6 +247,8 @@ impl Rng {
 
 // --------------------------------------------------------------------------- GUI State
 
+pub(crate) type WavPreviewCache = (PathBuf, Option<Vec<(f32, f32)>>);
+
 pub(crate) struct Gui {
     pub(crate) params: Arc<K5000Params>,
     pub(crate) shared: Arc<Shared>,
@@ -249,19 +257,21 @@ pub(crate) struct Gui {
     pub(crate) reference: SinglePatch,
     pub(crate) last_patch_rev: u64,
     pub(crate) last_program_rev: u64,
+    pub(crate) last_restore_rev: u64,
 
     // Active sub-selections
     pub(crate) src: usize,             // 0..5
     pub(crate) edit_all_sources: bool, // true = ALL sources on FILTER & AMP (default!)
     pub(crate) harm_loud: bool,        // false = Soft HC, true = Loud HC
-    pub(crate) sel_harm: usize,    // 0..63 for per-harmonic envelope
-    pub(crate) fx_slot: usize,     // 0..3 for EFX 1..4
-    pub(crate) prog_page: usize,   // 0..N for active bank
-    pub(crate) prog_sel: usize,    // selected slot in active bank
+    pub(crate) sel_harm: usize,        // 0..63 for per-harmonic envelope
+    pub(crate) fx_slot: usize,         // 0..3 for EFX 1..4
+    pub(crate) prog_page: usize,       // 0..N for active bank
+    pub(crate) prog_sel: usize,        // selected slot in active bank
     pub(crate) imported_bank: Option<crate::patch::ImportedBank>,
     pub(crate) showing_imported_bank: bool,
     pub(crate) imported_loaded_idx: Option<usize>,
     pub(crate) renaming: Option<String>,
+    pub(crate) rename_just_opened: bool,
 
     // Source PCM wave picker filter
     pub(crate) wave_search: String,
@@ -280,7 +290,7 @@ pub(crate) struct Gui {
     pub(crate) rom_group_filter: usize, // 0 = ALL, 1 = S/R/W (341..463), 2 = GM (0..340), 3 = CUSTOM ONLY
     pub(crate) rom_selected_slot: usize,
     pub(crate) rom_scroll_page: usize,
-    pub(crate) rom_preview_cache: Option<(PathBuf, Option<Vec<(f32, f32)>>)>,
+    pub(crate) rom_preview_cache: Option<WavPreviewCache>,
     pub(crate) rom_cc0_preview_cache: Option<(usize, Vec<(f32, f32)>)>,
     pub(crate) rom_msg: Option<String>,
 
@@ -318,6 +328,7 @@ impl Gui {
             .unwrap_or_default();
         let rev = shared.patch_rev.load(Ordering::Acquire);
         let prog_rev = shared.program_rev.load(Ordering::Acquire);
+        let rest_rev = shared.restore_rev.load(Ordering::Acquire);
         let saved = params.saved_project.read_clone();
         let imported_bank = if !saved.imported_bank.is_empty() {
             Some(crate::patch::ImportedBank {
@@ -329,11 +340,9 @@ impl Gui {
         } else {
             None
         };
-        let imported_loaded_idx = saved.imported_idx.filter(|&i| {
-            imported_bank
-                .as_ref()
-                .is_some_and(|b| i < b.patches.len())
-        });
+        let imported_loaded_idx = saved
+            .imported_idx
+            .filter(|&i| imported_bank.as_ref().is_some_and(|b| i < b.patches.len()));
         let showing_imported_bank = imported_loaded_idx.is_some();
         let prog_sel = imported_loaded_idx
             .unwrap_or_else(|| shared.current_bank_a_idx.load(Ordering::Relaxed) as usize);
@@ -345,6 +354,7 @@ impl Gui {
             patch,
             last_patch_rev: rev,
             last_program_rev: prog_rev,
+            last_restore_rev: rest_rev,
             src: 0,
             edit_all_sources: true,
             harm_loud: true,
@@ -356,6 +366,7 @@ impl Gui {
             showing_imported_bank,
             imported_loaded_idx,
             renaming: None,
+            rename_just_opened: false,
             wave_search: String::new(),
             wave_picker_open: false,
             rand_amt: 0.25,
@@ -420,8 +431,9 @@ impl Gui {
         let v = val & 0x7F;
         if src < 6 && idx < 86 && self.patch.sources[src].raw[idx] != v {
             self.patch.sources[src].raw[idx] = v;
-            self.shared
-                .push_control(Control::SendSysex(sysex_source(src as u8, idx as u8, v).to_vec()));
+            self.shared.push_control(Control::SendSysex(
+                sysex_source(src as u8, idx as u8, v).to_vec(),
+            ));
             self.persist_patch();
         }
     }
@@ -451,7 +463,8 @@ impl Gui {
                 _ => None,
             };
             if let Some((cc, cc_val)) = live_cc {
-                self.shared.push_control(Control::SendMidi([0xB0, cc, cc_val]));
+                self.shared
+                    .push_control(Control::SendMidi([0xB0, cc, cc_val]));
             }
             self.persist_patch();
         }
@@ -488,35 +501,19 @@ impl Gui {
         };
         if src < 6 && self.patch.sources[src].wave_id() != hw_wave {
             let was_pcm = !self.patch.sources[src].is_additive();
-            self.patch.sources[src].set_wave_id(hw_wave);
-            let mut syx = Vec::new();
-            syx.extend_from_slice(&sysex_source_wave(src as u8, hw_wave));
-            // When switching PCM -> K018 Additive, push the UI's AdditiveKit right after the
-            // structural wave change (which gets 450k settle cycles in send_sysex_drained_paced)
-            // so STMATE.SYS's freshly allocated kit matches the editor's drawbars & formant.
             if hw_wave == 512 && was_pcm {
-                let kit = &self.patch.add_kits[src];
-                for i in 0..36 {
-                    syx.extend_from_slice(&sysex_add_common(src as u8, i as u8, kit.params[i]));
-                }
-                for h in 0..64 {
-                    syx.extend_from_slice(&sysex_soft_harm(src as u8, h as u8, kit.soft_harm[h]));
-                    syx.extend_from_slice(&sysex_loud_harm(src as u8, h as u8, kit.loud_harm[h]));
-                }
-                for b in 0..128 {
-                    syx.extend_from_slice(&sysex_formant(src as u8, b as u8, kit.formant[b]));
-                }
-                for h in 0..64 {
-                    let e = kit.harm_env[h];
-                    for stg in 0..4 {
-                        syx.extend_from_slice(&sysex_harm_env(src as u8, h as u8, (stg * 2) as u8, e.rate[stg]));
-                        syx.extend_from_slice(&sysex_harm_env(src as u8, h as u8, (stg * 2 + 1) as u8, e.level[stg]));
-                    }
-                    syx.extend_from_slice(&sysex_harm_env(src as u8, h as u8, 8, e.loop_mode));
-                }
+                // Route PCM -> K018 Additive through apply_full_patch so STMATE.SYS performs
+                // clean structural reallocation with All Notes Off + diffed AdditiveKit sync.
+                let mut next = self.patch.clone();
+                next.sources[src].set_wave_id(512);
+                self.apply_full_patch(next, false);
+            } else {
+                self.patch.sources[src].set_wave_id(hw_wave);
+                self.shared.push_control(Control::SendSysex(
+                    sysex_source_wave(src as u8, hw_wave).to_vec(),
+                ));
+                self.persist_patch();
             }
-            self.shared.push_control(Control::SendSysex(syx));
-            self.persist_patch();
         }
     }
 
@@ -718,7 +715,10 @@ impl Gui {
             return;
         };
         let kind = *kind;
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Pending => {
                 ctx.request_repaint_after(Duration::from_millis(80));
             }
@@ -842,7 +842,8 @@ impl Gui {
                                 self.prog_page = 0;
                                 self.prog_sel = 0;
                                 self.imported_loaded_idx = Some(0);
-                                self.fw_msg = Some(format!("IMPORTED BANK: {title} ({count} PATCHES)"));
+                                self.fw_msg =
+                                    Some(format!("IMPORTED BANK: {title} ({count} PATCHES)"));
                             }
                             Err(err) => {
                                 self.fw_msg = Some(err);
@@ -854,7 +855,8 @@ impl Gui {
                         let dump = self.patch.to_sysex_dump();
                         match std::fs::write(&path, dump) {
                             Ok(()) => {
-                                self.fw_msg = Some(format!("EXPORTED .SYX TO {}", shown_path(&path)));
+                                self.fw_msg =
+                                    Some(format!("EXPORTED .SYX TO {}", shown_path(&path)));
                             }
                             Err(e) => {
                                 self.fw_msg = Some(format!("EXPORT FAILED: {e}"));
@@ -866,8 +868,11 @@ impl Gui {
                             if let Some(ref fw) = *fw_guard {
                                 let settings = self.settings_clone();
                                 let roms = crate::os_files::resolve_roms(fw, &settings);
-                                let b_ok = std::fs::write(path.join("boot_rom.bin"), &roms.boot_rom).is_ok();
-                                let p_ok = std::fs::write(path.join("pcm_rom.bin"), &roms.pcm_rom).is_ok();
+                                let b_ok =
+                                    std::fs::write(path.join("boot_rom.bin"), &roms.boot_rom)
+                                        .is_ok();
+                                let p_ok =
+                                    std::fs::write(path.join("pcm_rom.bin"), &roms.pcm_rom).is_ok();
                                 if b_ok && p_ok {
                                     self.rom_msg = Some(format!(
                                         "EXPORTED boot_rom.bin + pcm_rom.bin TO {}",
@@ -887,44 +892,68 @@ impl Gui {
     fn sync_from_engine(&mut self) {
         let rev = self.shared.patch_rev.load(Ordering::Acquire);
         let prog_rev = self.shared.program_rev.load(Ordering::Acquire);
-        if rev != self.last_patch_rev || prog_rev != self.last_program_rev {
+        let rest_rev = self.shared.restore_rev.load(Ordering::Acquire);
+        if rev != self.last_patch_rev
+            || prog_rev != self.last_program_rev
+            || rest_rev != self.last_restore_rev
+        {
             let new_program = prog_rev != self.last_program_rev;
+            let project_restored = rest_rev != self.last_restore_rev;
             self.last_patch_rev = rev;
             self.last_program_rev = prog_rev;
+            self.last_restore_rev = rest_rev;
             let active = self.shared.active_patch.read().ok().map(|p| p.clone());
             if let Some(p) = active {
                 self.patch = p.clone();
-                if new_program {
+                if new_program || project_restored {
                     self.release_audition();
+                    self.renaming = None;
+                    self.rename_just_opened = false;
                     self.reference = p.clone();
                     self.undo_stack.clear();
-                    let saved = self.params.saved_project.read_clone();
-                    if !saved.imported_bank.is_empty() && self.imported_bank.is_none() {
-                        self.imported_bank = Some(crate::patch::ImportedBank {
-                            title: saved
-                                .imported_bank_name
-                                .unwrap_or_else(|| "USER BANK".into()),
-                            patches: saved.imported_bank,
+                    if project_restored {
+                        // DAW project/preset recall: unconditionally sync or clear User Bank
+                        let saved = self.params.saved_project.read_clone();
+                        self.imported_bank = if !saved.imported_bank.is_empty() {
+                            Some(crate::patch::ImportedBank {
+                                title: saved
+                                    .imported_bank_name
+                                    .unwrap_or_else(|| "USER BANK".into()),
+                                patches: saved.imported_bank,
+                            })
+                        } else {
+                            None
+                        };
+                        let valid_imp = saved.imported_idx.filter(|&i| {
+                            self.imported_bank
+                                .as_ref()
+                                .is_some_and(|b| i < b.patches.len())
                         });
-                    }
-                    let valid_imp = saved.imported_idx.filter(|&i| {
-                        self.imported_bank
-                            .as_ref()
-                            .is_some_and(|b| i < b.patches.len())
-                    });
-                    if let Some(imp_i) = valid_imp {
-                        self.imported_loaded_idx = Some(imp_i);
-                        self.showing_imported_bank = true;
-                        self.prog_sel = imp_i;
-                        self.prog_page = imp_i / 28;
+                        if let Some(imp_i) = valid_imp {
+                            self.imported_loaded_idx = Some(imp_i);
+                            self.showing_imported_bank = true;
+                            self.prog_sel = imp_i;
+                            self.prog_page = imp_i / 28;
+                        } else {
+                            self.imported_loaded_idx = None;
+                            self.showing_imported_bank = false;
+                            self.prog_sel =
+                                self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                            self.prog_page = self.prog_sel / 28;
+                        }
                     } else {
+                        // Non-restore Bank A load (UI LoadBankAPatch or MIDI Program Change):
+                        // clear User Bank loaded badge without deep-cloning imported_bank.
                         self.imported_loaded_idx = None;
-                        self.prog_sel = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                        self.params.saved_project.write_imported_idx(None);
+                        self.prog_sel =
+                            self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
                         self.prog_page = self.prog_sel / 28;
                     }
-                    self.params
-                        .saved_project
-                        .write_patch(self.shared.current_bank_a_idx.load(Ordering::Relaxed) as u8, p);
+                    self.params.saved_project.write_patch(
+                        self.shared.current_bank_a_idx.load(Ordering::Relaxed) as u8,
+                        p,
+                    );
                 }
                 // Ensure active source index points to an existing source
                 let n = self.patch.common.num_sources() as usize;
@@ -945,9 +974,11 @@ impl Gui {
         let cutoff = self.patch.sources[s].get(src_idx::DCF_CUTOFF) as f32 / 127.0;
         let reso = self.patch.sources[s].get(src_idx::DCF_RESONANCE) as f32 / 7.0;
         let ff_bias = self.patch.add_kits[s].params[add_idx::FF_BIAS] as f32 / 127.0;
-        let pk = self.shared.peak_l_x1000.load(Ordering::Relaxed).max(
-            self.shared.peak_r_x1000.load(Ordering::Relaxed),
-        ) as f32
+        let pk = self
+            .shared
+            .peak_l_x1000
+            .load(Ordering::Relaxed)
+            .max(self.shared.peak_r_x1000.load(Ordering::Relaxed)) as f32
             / 1000.0;
         self.bg3d.set_params(BgParams {
             cutoff,
@@ -959,7 +990,8 @@ impl Gui {
         });
 
         if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
-            self.bg3d.set_pointer((p.x / W) * 2.0 - 1.0, (p.y / H) * 2.0 - 1.0);
+            self.bg3d
+                .set_pointer((p.x / W) * 2.0 - 1.0, (p.y / H) * 2.0 - 1.0);
         } else {
             self.bg3d.set_pointer(0.0, 0.0);
         }
@@ -979,7 +1011,8 @@ impl Gui {
         let moved = pointer_pos != self.last_pointer_pos;
         self.last_pointer_pos = pointer_pos;
         let now = Instant::now();
-        if has_input || moved || page_changed || ctx.dragged_id().is_some() || has_inline_edit(ctx) {
+        if has_input || moved || page_changed || ctx.dragged_id().is_some() || has_inline_edit(ctx)
+        {
             self.last_interaction = Some(now);
             return true;
         }
@@ -1077,7 +1110,15 @@ impl Gui {
         let y = HEADER / 2.0;
         let top = y - BUTTON_H / 2.0;
 
-        cx.text(pos2(36.0, y), Align2::LEFT_CENTER, "K5000RS", 16.0, INK, true, 5.0);
+        cx.text(
+            pos2(36.0, y),
+            Align2::LEFT_CENTER,
+            "K5000RS",
+            16.0,
+            INK,
+            true,
+            5.0,
+        );
 
         let prog_str = if let Some(idx) = self
             .imported_loaded_idx
@@ -1089,7 +1130,15 @@ impl Gui {
             format!("A·{:02}", prog_idx + 1)
         };
         let r = cx.caption(pos2(190.0, y - 7.0), "PROG", MUTED);
-        cx.text(pos2(r.max.x + 10.0, y), Align2::LEFT_CENTER, &prog_str, 17.0, INK, true, 1.5);
+        cx.text(
+            pos2(r.max.x + 10.0, y),
+            Align2::LEFT_CENTER,
+            &prog_str,
+            17.0,
+            INK,
+            true,
+            1.5,
+        );
 
         let voices = self.shared.active_voices.load(Ordering::Relaxed);
         let r = cx.caption(pos2(325.0, y - 7.0), "VOICES", MUTED);
@@ -1117,10 +1166,23 @@ impl Gui {
             EngineStatus::NoFirmware => ("NO OS — LOAD STMATE.SYS".to_string(), ACCENT),
             EngineStatus::Failed => ("OS LOAD FAILED".to_string(), ACCENT),
         };
-        cx.text(pos2(490.0, y), Align2::LEFT_CENTER, &status_txt, 12.0, status_col, true, 2.0);
+        cx.text(
+            pos2(490.0, y),
+            Align2::LEFT_CENTER,
+            &status_txt,
+            12.0,
+            status_col,
+            true,
+            2.0,
+        );
 
         // Header action buttons (right-aligned, matching Bluebox layout)
-        if cx.button(Rect::from_min_size(pos2(834.0, top), vec2(66.0, BUTTON_H)), "INIT", false, "hdr-init") {
+        if cx.button(
+            Rect::from_min_size(pos2(834.0, top), vec2(66.0, BUTTON_H)),
+            "INIT",
+            false,
+            "hdr-init",
+        ) {
             clear_inline_edit(cx.ui.ctx());
             self.undo_stack.push(self.patch.clone());
             self.apply_full_patch(SinglePatch::init_patch(), false);
@@ -1128,26 +1190,43 @@ impl Gui {
 
         let aud_rect = Rect::from_min_size(pos2(912.0, top), vec2(120.0, BUTTON_H));
         let aud_held = self.audition_note.is_some();
-        if cx.capsule(aud_rect, if aud_held { "STOP NOTE" } else { "AUDITION" }, aud_held, "hdr-aud") {
+        if cx.capsule(
+            aud_rect,
+            if aud_held { "STOP NOTE" } else { "AUDITION" },
+            aud_held,
+            "hdr-aud",
+        ) {
             if let Some(note) = self.audition_note.take() {
                 self.shared.push_control(Control::AuditionOff { note });
             } else {
                 let note = crate::patch::audition_note_for_patch(&self.patch);
                 self.audition_note = Some(note);
-                self.shared
-                    .push_control(Control::AuditionNote { note, velocity: 105 });
+                self.shared.push_control(Control::AuditionNote {
+                    note,
+                    velocity: 105,
+                });
             }
         }
 
         let fx_on = self.params.fx_enable.value();
-        if cx.capsule(Rect::from_min_size(pos2(1044.0, top), vec2(112.0, BUTTON_H)), if fx_on { "FX RACK" } else { "DRY ASIC" }, fx_on, "hdr-fx") {
+        if cx.capsule(
+            Rect::from_min_size(pos2(1044.0, top), vec2(112.0, BUTTON_H)),
+            if fx_on { "FX RACK" } else { "DRY ASIC" },
+            fx_on,
+            "hdr-fx",
+        ) {
             let next = !fx_on;
             self.update_settings(|s| s.enable_fx = next);
             cx.sync_bool_param(&self.params.fx_enable, next);
             self.shared.push_control(Control::SetEnableFx(next));
         }
 
-        if cx.button(Rect::from_min_size(pos2(1168.0, top), vec2(76.0, BUTTON_H)), "PANIC", false, "hdr-panic") {
+        if cx.button(
+            Rect::from_min_size(pos2(1168.0, top), vec2(76.0, BUTTON_H)),
+            "PANIC",
+            false,
+            "hdr-panic",
+        ) {
             self.audition_note = None;
             self.shared.push_control(Control::Panic);
         }
@@ -1155,7 +1234,10 @@ impl Gui {
 
     fn draw_tabs(&mut self, cx: &mut Cx) {
         let bar_top = TAB_BAR_Y;
-        cx.painter().line_segment([pos2(12.0, bar_top), pos2(W - 12.0, bar_top)], st(1.0, line_ink(0.35)));
+        cx.painter().line_segment(
+            [pos2(12.0, bar_top), pos2(W - 12.0, bar_top)],
+            st(1.0, line_ink(0.35)),
+        );
 
         let n = PAGES.len() as f32;
         let span = W - 64.0;
@@ -1166,7 +1248,9 @@ impl Gui {
             let x = 32.0 + step * (i as f32 + 0.5);
             let active = self.page == page;
             let hit = Rect::from_center_size(pos2(x, y), vec2(step - 4.0, 48.0));
-            let resp = cx.ui.interact(hit, egui::Id::new(("tab", i)), Sense::click());
+            let resp = cx
+                .ui
+                .interact(hit, egui::Id::new(("tab", i)), Sense::click());
             let col = if active {
                 INK
             } else if resp.hovered() {
@@ -1175,9 +1259,18 @@ impl Gui {
                 MUTED
             };
             if active {
-                cx.painter().circle_filled(pos2(x, bar_top + 14.0), 3.6, ACCENT);
+                cx.painter()
+                    .circle_filled(pos2(x, bar_top + 14.0), 3.6, ACCENT);
             }
-            cx.text(pos2(x, y + 4.0), Align2::CENTER_CENTER, label, 12.0, col, true, 1.8);
+            cx.text(
+                pos2(x, y + 4.0),
+                Align2::CENTER_CENTER,
+                label,
+                12.0,
+                col,
+                true,
+                1.8,
+            );
             if resp.clicked() {
                 self.page = page;
             }
@@ -1202,8 +1295,16 @@ pub fn setup_context(ctx: &egui::Context) {
             "../../assets/fonts/GeistMono-VariableFont_wght.ttf"
         ))),
     );
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "geist".into());
-    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "geist-mono".into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "geist".into());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "geist-mono".into());
     ctx.set_fonts(fonts);
     ctx.style_mut(|s| {
         s.visuals = egui::Visuals::light();
@@ -1231,7 +1332,12 @@ fn draw_background(cx: &Cx, bg3d: &Bg3d) {
     }
     // Outer architectural blueprint hairline frame (12px inset, below 60px header)
     let frame = Rect::from_min_max(pos2(12.0, HEADER), pos2(W - 12.0, H - 12.0));
-    cx.painter().rect_stroke(frame, CornerRadius::same(4), st(1.0, line_ink(0.38)), StrokeKind::Inside);
+    cx.painter().rect_stroke(
+        frame,
+        CornerRadius::same(4),
+        st(1.0, line_ink(0.38)),
+        StrokeKind::Inside,
+    );
 }
 
 // --------------------------------------------------------------------------- Typed Value Entry (Bluebox-Synchronised)
@@ -1254,15 +1360,26 @@ const ENTRY: &str = "value-entry";
 const BAD: Color32 = Color32::from_rgb(0xC6, 0x1F, 0x1F);
 
 pub(crate) fn has_inline_edit(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| m.data.get_temp::<Option<Entry>>(egui::Id::new(ENTRY)).flatten().is_some())
+    ctx.memory(|m| {
+        m.data
+            .get_temp::<Option<Entry>>(egui::Id::new(ENTRY))
+            .flatten()
+            .is_some()
+    })
 }
 
 pub(crate) fn clear_inline_edit(ctx: &egui::Context) {
-    ctx.memory_mut(|m| m.data.insert_temp::<Option<Entry>>(egui::Id::new(ENTRY), None));
+    ctx.memory_mut(|m| {
+        m.data
+            .insert_temp::<Option<Entry>>(egui::Id::new(ENTRY), None)
+    });
 }
 
 fn norm_label(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase()
 }
 
 fn strip_unit(s: &str) -> &str {
@@ -1305,7 +1422,10 @@ pub(crate) fn parse_label_range(
     let labels: Vec<(i32, String)> = (lo..=hi)
         .map(|v| (v, norm_label(strip_unit(&format(v)))))
         .collect();
-    if let Some((v, _)) = labels.iter().find(|(_, l)| *l == typed || name_part(l) == typed) {
+    if let Some((v, _)) = labels
+        .iter()
+        .find(|(_, l)| *l == typed || name_part(l) == typed)
+    {
         return Some(*v);
     }
     if let Ok(x) = typed.replace(' ', "").parse::<f64>() {
@@ -1536,11 +1656,18 @@ impl Cx<'_> {
             line_ink(0.45)
         };
         if r.is_pointer_button_down_on() {
-            self.painter().rect_filled(rect, CornerRadius::same(3), black_alpha(0.10));
+            self.painter()
+                .rect_filled(rect, CornerRadius::same(3), black_alpha(0.10));
         } else if r.hovered() {
-            self.painter().rect_filled(rect, CornerRadius::same(3), black_alpha(0.04));
+            self.painter()
+                .rect_filled(rect, CornerRadius::same(3), black_alpha(0.04));
         }
-        self.painter().rect_stroke(rect, CornerRadius::same(3), st(1.0, border), StrokeKind::Inside);
+        self.painter().rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            st(1.0, border),
+            StrokeKind::Inside,
+        );
         self.text(
             rect.center() + vec2(0.0, 12.0 * CAP_DROP),
             Align2::CENTER_CENTER,
@@ -1567,7 +1694,11 @@ impl Cx<'_> {
             line_ink(0.42)
         };
         if r.hovered() {
-            self.painter().rect_filled(rect, CornerRadius::same((BUTTON_H / 2.0) as u8), black_alpha(0.04));
+            self.painter().rect_filled(
+                rect,
+                CornerRadius::same((BUTTON_H / 2.0) as u8),
+                black_alpha(0.04),
+            );
         }
         self.painter().rect_stroke(
             rect,
@@ -1608,15 +1739,33 @@ impl Cx<'_> {
         let mut out = None;
         for (i, o) in options.iter().enumerate() {
             let color = if i == selected { INK } else { MUTED };
-            let r = self.text(pos2(x, pos.y), Align2::LEFT_CENTER, o, size, color, true, 1.8);
-            let hit = self.ui.interact(r.expand(6.0), egui::Id::new((id, i)), Sense::click());
+            let r = self.text(
+                pos2(x, pos.y),
+                Align2::LEFT_CENTER,
+                o,
+                size,
+                color,
+                true,
+                1.8,
+            );
+            let hit = self
+                .ui
+                .interact(r.expand(6.0), egui::Id::new((id, i)), Sense::click());
             if i == selected {
                 self.painter().line_segment(
                     [pos2(r.min.x, r.max.y + 4.0), pos2(r.max.x, r.max.y + 4.0)],
                     st(2.0, ACCENT),
                 );
             } else if hit.hovered() {
-                self.text(pos2(x, pos.y), Align2::LEFT_CENTER, o, size, INK2, true, 1.8);
+                self.text(
+                    pos2(x, pos.y),
+                    Align2::LEFT_CENTER,
+                    o,
+                    size,
+                    INK2,
+                    true,
+                    1.8,
+                );
             }
             if hit.clicked() {
                 out = Some(i);
@@ -1910,7 +2059,8 @@ impl Cx<'_> {
         } else {
             line_ink(0.48)
         };
-        self.painter().circle_stroke(center, radius, st(1.1, ring_col));
+        self.painter()
+            .circle_stroke(center, radius, st(1.1, ring_col));
 
         // Active sweep arc (270° sweep: from 135° bottom-left to 405° bottom-right)
         let a_start = 0.75 * PI; // bottom-left (in screen coords, +Y down)
@@ -1938,7 +2088,10 @@ impl Cx<'_> {
         }
 
         // Outer rim indicator dot
-        let dot_pos = pos2(center.x + a_val.cos() * radius, center.y + a_val.sin() * radius);
+        let dot_pos = pos2(
+            center.x + a_val.cos() * radius,
+            center.y + a_val.sin() * radius,
+        );
         let dot_col = if dragging {
             ACCENT
         } else if changed {
@@ -1946,7 +2099,8 @@ impl Cx<'_> {
         } else {
             INK2
         };
-        self.painter().circle_filled(dot_pos, if radius >= 42.0 { 4.2 } else { 3.3 }, dot_col);
+        self.painter()
+            .circle_filled(dot_pos, if radius >= 42.0 { 4.2 } else { 3.3 }, dot_col);
 
         // Value text inside circle
         let font_sz = if val_str.len() > 5 {
@@ -1974,7 +2128,11 @@ impl Cx<'_> {
             Align2::CENTER_CENTER,
             label,
             if radius >= 40.0 { 11.5 } else { 10.5 },
-            if resp.hovered() || dragging { INK } else { INK2 },
+            if resp.hovered() || dragging {
+                INK
+            } else {
+                INK2
+            },
             true,
             1.8,
         );
@@ -1995,10 +2153,17 @@ impl Cx<'_> {
         if dragging {
             let dy = -resp.drag_delta().y;
             let span = (max - min).max(1) as f32;
-            let fine = if self.ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
+            let fine = if self.ui.input(|i| i.modifiers.shift) {
+                0.25
+            } else {
+                1.0
+            };
             let delta = dy * fine * (span / 140.0).max(0.25);
             let mem_id = egui::Id::new((id, "drag_acc"));
-            let prev_f = self.ui.memory(|m| m.data.get_temp::<f32>(mem_id)).unwrap_or(value as f32);
+            let prev_f = self
+                .ui
+                .memory(|m| m.data.get_temp::<f32>(mem_id))
+                .unwrap_or(value as f32);
             let next_f = (prev_f + delta).clamp(min as f32, max as f32);
             self.ui.memory_mut(|m| m.data.insert_temp(mem_id, next_f));
             let next_i = next_f.round() as i32;
@@ -2007,7 +2172,8 @@ impl Cx<'_> {
             }
         } else {
             let mem_id = egui::Id::new((id, "drag_acc"));
-            self.ui.memory_mut(|m| m.data.insert_temp(mem_id, value as f32));
+            self.ui
+                .memory_mut(|m| m.data.insert_temp(mem_id, value as f32));
             if resp.hovered() {
                 let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
                 if scroll.abs() > 0.5 {
@@ -2092,21 +2258,62 @@ impl Cx<'_> {
         id: &str,
     ) -> Option<i32> {
         if !label.is_empty() {
-            self.text(pos2(pos.x, pos.y - 18.0), Align2::LEFT_CENTER, label, 10.5, MUTED, true, 1.8);
+            self.text(
+                pos2(pos.x, pos.y - 18.0),
+                Align2::LEFT_CENTER,
+                label,
+                10.5,
+                MUTED,
+                true,
+                1.8,
+            );
         }
         let rect = Rect::from_min_size(pos2(pos.x, pos.y - 12.0), vec2(width, 26.0));
-        self.painter().rect_stroke(rect, CornerRadius::same(3), st(1.0, line_ink(0.38)), StrokeKind::Inside);
+        self.painter().rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.38)),
+            StrokeKind::Inside,
+        );
 
         let left_r = Rect::from_min_size(rect.min, vec2(24.0, rect.height()));
-        let right_r = Rect::from_min_size(pos2(rect.max.x - 24.0, rect.min.y), vec2(24.0, rect.height()));
-        let mid_r = Rect::from_min_max(pos2(left_r.max.x, rect.min.y), pos2(right_r.min.x, rect.max.y));
+        let right_r = Rect::from_min_size(
+            pos2(rect.max.x - 24.0, rect.min.y),
+            vec2(24.0, rect.height()),
+        );
+        let mid_r = Rect::from_min_max(
+            pos2(left_r.max.x, rect.min.y),
+            pos2(right_r.min.x, rect.max.y),
+        );
 
-        let lr = self.ui.interact(left_r, egui::Id::new((id, "l")), Sense::click());
-        let rr = self.ui.interact(right_r, egui::Id::new((id, "r")), Sense::click());
-        let mr = self.ui.interact(mid_r, egui::Id::new((id, "m")), Sense::click());
+        let lr = self
+            .ui
+            .interact(left_r, egui::Id::new((id, "l")), Sense::click());
+        let rr = self
+            .ui
+            .interact(right_r, egui::Id::new((id, "r")), Sense::click());
+        let mr = self
+            .ui
+            .interact(mid_r, egui::Id::new((id, "m")), Sense::click());
 
-        self.text(left_r.center(), Align2::CENTER_CENTER, "‹", 16.0, if lr.hovered() { INK } else { INK2 }, false, 0.0);
-        self.text(right_r.center(), Align2::CENTER_CENTER, "›", 16.0, if rr.hovered() { INK } else { INK2 }, false, 0.0);
+        self.text(
+            left_r.center(),
+            Align2::CENTER_CENTER,
+            "‹",
+            16.0,
+            if lr.hovered() { INK } else { INK2 },
+            false,
+            0.0,
+        );
+        self.text(
+            right_r.center(),
+            Align2::CENTER_CENTER,
+            "›",
+            16.0,
+            if rr.hovered() { INK } else { INK2 },
+            false,
+            0.0,
+        );
         self.text(
             mid_r.center() + vec2(0.0, 12.0 * CAP_DROP),
             Align2::CENTER_CENTER,
@@ -2155,14 +2362,20 @@ impl Cx<'_> {
     ) -> Option<f32> {
         let pct = (val.clamp(0.0, 1.0) * 100.0).round() as i32;
         let hit = Rect::from_min_size(pos2(pos.x, pos.y - 12.0), vec2(width, 24.0));
-        let resp = self.ui.interact(hit, egui::Id::new(id), Sense::click_and_drag());
+        let resp = self
+            .ui
+            .interact(hit, egui::Id::new(id), Sense::click_and_drag());
         let x_fill = pos.x + val.clamp(0.0, 1.0) * width;
-        self.painter().line_segment([pos, pos2(pos.x + width, pos.y)], st(1.5, line_ink(0.32)));
-        self.painter().line_segment([pos, pos2(x_fill, pos.y)], st(2.2, ACCENT));
+        self.painter()
+            .line_segment([pos, pos2(pos.x + width, pos.y)], st(1.5, line_ink(0.32)));
+        self.painter()
+            .line_segment([pos, pos2(x_fill, pos.y)], st(2.2, ACCENT));
         self.painter().circle_filled(pos2(x_fill, pos.y), 5.0, INK);
 
         let readout_r = Rect::from_min_size(pos2(readout_x - 4.0, pos.y - 12.0), vec2(58.0, 24.0));
-        let lbl_resp = self.ui.interact(readout_r, egui::Id::new((id, "lbl")), Sense::click());
+        let lbl_resp = self
+            .ui
+            .interact(readout_r, egui::Id::new((id, "lbl")), Sense::click());
         self.text(
             pos2(readout_x, pos.y),
             Align2::LEFT_CENTER,
@@ -2197,12 +2410,9 @@ impl Cx<'_> {
 
         let open_val = before.or_else(|| lbl_resp.double_clicked().then_some(pct));
         let open = open_val.map(|p| format!("{p}%"));
-        if let Some(typed_pct) = self.entry(
-            egui::Id::new((id, "entry")),
-            open,
-            readout_r,
-            |t| parse_label_range(0, 100, t, |v| format!("{v}%")),
-        ) {
+        if let Some(typed_pct) = self.entry(egui::Id::new((id, "entry")), open, readout_r, |t| {
+            parse_label_range(0, 100, t, |v| format!("{v}%"))
+        }) {
             out = Some(typed_pct as f32 / 100.0);
         }
         out
@@ -2214,7 +2424,8 @@ impl Cx<'_> {
             let y = rect.min.y + rect.height() * (r as f32 / (rows - 1).max(1) as f32);
             for c in 0..cols {
                 let x = rect.min.x + rect.width() * (c as f32 / (cols - 1).max(1) as f32);
-                self.painter().circle_filled(pos2(x, y), 1.1, line_ink(0.30));
+                self.painter()
+                    .circle_filled(pos2(x, y), 1.1, line_ink(0.30));
             }
         }
     }
@@ -2236,19 +2447,51 @@ impl Cx<'_> {
         self.painter().circle_stroke(
             center,
             r,
-            st(if resp.hovered() { 1.8 } else { 1.2 }, if active { INK } else { line_ink(0.45) }),
+            st(
+                if resp.hovered() { 1.8 } else { 1.2 },
+                if active { INK } else { line_ink(0.45) },
+            ),
         );
-        self.painter().circle_filled(
-            center,
-            4.5,
-            if active { ACCENT } else { line_ink(0.35) },
-        );
+        self.painter()
+            .circle_filled(center, 4.5, if active { ACCENT } else { line_ink(0.35) });
         if below {
-            self.text(pos2(center.x, center.y + r + 14.0), Align2::CENTER_CENTER, title, 11.5, INK, true, 2.0);
-            self.text(pos2(center.x, center.y + r + 30.0), Align2::CENTER_CENTER, subtitle, 10.5, MUTED, true, 1.0);
+            self.text(
+                pos2(center.x, center.y + r + 14.0),
+                Align2::CENTER_CENTER,
+                title,
+                11.5,
+                INK,
+                true,
+                2.0,
+            );
+            self.text(
+                pos2(center.x, center.y + r + 30.0),
+                Align2::CENTER_CENTER,
+                subtitle,
+                10.5,
+                MUTED,
+                true,
+                1.0,
+            );
         } else {
-            self.text(pos2(center.x + r + 14.0, center.y - 7.0), Align2::LEFT_CENTER, title, 12.0, INK, true, 2.0);
-            self.text(pos2(center.x + r + 14.0, center.y + 10.0), Align2::LEFT_CENTER, subtitle, 10.5, MUTED, true, 1.0);
+            self.text(
+                pos2(center.x + r + 14.0, center.y - 7.0),
+                Align2::LEFT_CENTER,
+                title,
+                12.0,
+                INK,
+                true,
+                2.0,
+            );
+            self.text(
+                pos2(center.x + r + 14.0, center.y + 10.0),
+                Align2::LEFT_CENTER,
+                subtitle,
+                10.5,
+                MUTED,
+                true,
+                1.0,
+            );
         }
         resp.clicked()
     }
@@ -2356,8 +2599,8 @@ mod tests {
             for v in 0..=hi {
                 let lbl = fmt(v);
                 let first = (0..=hi).find(|&w| fmt(w).eq_ignore_ascii_case(&lbl));
-                assert_eq!(parse_label_range(0, hi, &lbl, &fmt), first, "{lbl:?}");
-                assert_eq!(parse_label_range(0, hi, &lbl.to_lowercase(), &fmt), first);
+                assert_eq!(parse_label_range(0, hi, &lbl, fmt), first, "{lbl:?}");
+                assert_eq!(parse_label_range(0, hi, &lbl.to_lowercase(), fmt), first);
             }
         };
         check_list(&AM_NAMES);
@@ -2375,20 +2618,29 @@ mod tests {
         for v in 11..=47 {
             let lbl = efx_fmt(v);
             assert_eq!(parse_label_range(11, 47, &lbl, efx_fmt), Some(v));
-            assert_eq!(parse_label_range(11, 47, &lbl.to_lowercase(), efx_fmt), Some(v));
+            assert_eq!(
+                parse_label_range(11, 47, &lbl.to_lowercase(), efx_fmt),
+                Some(v)
+            );
         }
         let rev_fmt = |v: i32| format!("{:02}  {}", v + 1, reverb_name(v as u8).to_uppercase());
         for v in 0..=10 {
             let lbl = rev_fmt(v);
             assert_eq!(parse_label_range(0, 10, &lbl, rev_fmt), Some(v));
-            assert_eq!(parse_label_range(0, 10, &lbl.to_lowercase(), rev_fmt), Some(v));
+            assert_eq!(
+                parse_label_range(0, 10, &lbl.to_lowercase(), rev_fmt),
+                Some(v)
+            );
         }
 
         // MIDI notes C-1..G9 & FIXED KEY (0 = TRACK)
         for v in 0..=127 {
             let lbl = note_name(v as u8);
             assert_eq!(parse_midi_note_range(0, 127, false, &lbl), Some(v));
-            assert_eq!(parse_midi_note_range(0, 127, false, &lbl.to_lowercase()), Some(v));
+            assert_eq!(
+                parse_midi_note_range(0, 127, false, &lbl.to_lowercase()),
+                Some(v)
+            );
         }
         assert_eq!(parse_midi_note_range(0, 108, true, "TRACK"), Some(0));
         assert_eq!(parse_midi_note_range(0, 108, true, "tr"), Some(0));
@@ -2407,17 +2659,32 @@ mod tests {
         assert_eq!(parse_label_range(40, 88, "loud", bip), None);
 
         // Tail/lead numeric labels: CURVE 1..12, HARM 01..64, 1..6 SRC
-        assert_eq!(parse_label_range(0, 11, "5", |v| format!("CURVE {}", v + 1)), Some(4));
-        assert_eq!(parse_label_range(0, 11, "99", |v| format!("CURVE {}", v + 1)), Some(11));
-        assert_eq!(parse_label_range(0, 63, "16", |v| format!("HARM {:02}", v + 1)), Some(15));
-        assert_eq!(parse_label_range(1, 6, "4", |v| format!("{v} SRC")), Some(4));
+        assert_eq!(
+            parse_label_range(0, 11, "5", |v| format!("CURVE {}", v + 1)),
+            Some(4)
+        );
+        assert_eq!(
+            parse_label_range(0, 11, "99", |v| format!("CURVE {}", v + 1)),
+            Some(11)
+        );
+        assert_eq!(
+            parse_label_range(0, 63, "16", |v| format!("HARM {:02}", v + 1)),
+            Some(15)
+        );
+        assert_eq!(
+            parse_label_range(1, 6, "4", |v| format!("{v} SRC")),
+            Some(4)
+        );
 
         // GEQ dB (-6..+6 -> 58..70) and percent (0..100%)
         let geq_fmt = |v: i32| format!("{:+}dB", v - 64);
         assert_eq!(parse_label_range(58, 70, "-3dB", geq_fmt), Some(61));
         assert_eq!(parse_label_range(58, 70, "+6", geq_fmt), Some(70));
         assert_eq!(parse_label_range(58, 70, "-20", geq_fmt), Some(58));
-        assert_eq!(parse_label_range(0, 100, "35%", |v| format!("{v}%")), Some(35));
+        assert_eq!(
+            parse_label_range(0, 100, "35%", |v| format!("{v}%")),
+            Some(35)
+        );
 
         // Unique prefix vs ambiguous prefix on word lists
         let loop_fmt = |v: i32| HARM_LOOP_NAMES[v as usize].to_string();
@@ -2463,7 +2730,9 @@ mod tests {
             let _ = ctx.run(raw, |c| {
                 egui::CentralPanel::default().show(c, |ui| {
                     let mut cx = Cx { ui, setter: None };
-                    if let Some(v) = cx.dial(dial_c, 44.0, "CUTOFF", None, *dial_v, 0, 127, 105, false, None, "t-dial") {
+                    if let Some(v) = cx.dial(
+                        dial_c, 44.0, "CUTOFF", None, *dial_v, 0, 127, 105, false, None, "t-dial",
+                    ) {
                         *dial_v = v;
                     }
                     if let Some(v) = cx.stepper(
@@ -2479,7 +2748,9 @@ mod tests {
                     ) {
                         *step_v = v;
                     }
-                    if let Some(v) = cx.slider_h_pct(slider_p, 140.0, *slider_v, 0.25, 204.0, "t-slider") {
+                    if let Some(v) =
+                        cx.slider_h_pct(slider_p, 140.0, *slider_v, 0.25, 204.0, "t-slider")
+                    {
                         *slider_v = v;
                     }
                 });
@@ -2501,86 +2772,353 @@ mod tests {
         };
 
         let (mut dv, mut sv, mut av) = (50, 0, 0.25);
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
 
         // 1. Double-click dial -> opens field without changing value; type "42" + Enter sets 42
-        run(&mut time, vec![egui::Event::PointerMoved(dial_c)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![egui::Event::PointerMoved(dial_c)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         for _ in 0..2 {
-            run(&mut time, vec![press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-            run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(
+                &mut time,
+                vec![press(dial_c, true, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
+            run(
+                &mut time,
+                vec![press(dial_c, false, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
         }
         assert!(has_inline_edit(&ctx));
         assert_eq!(dv, 50);
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![egui::Event::Text("42".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![egui::Event::Text("42".into())],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![key(egui::Key::Enter)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         assert_eq!(dv, 42);
         assert!(!has_inline_edit(&ctx));
 
         // 2. Bad text ("loud") + Enter -> stays open, value unchanged; Escape closes it
         time += 0.5;
         for _ in 0..2 {
-            run(&mut time, vec![press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-            run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(
+                &mut time,
+                vec![press(dial_c, true, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
+            run(
+                &mut time,
+                vec![press(dial_c, false, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
         }
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![egui::Event::Text("loud".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![egui::Event::Text("loud".into())],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![key(egui::Key::Enter)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         assert_eq!(dv, 42);
         assert!(has_inline_edit(&ctx), "bad text must keep the field open");
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![key(egui::Key::Escape)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![key(egui::Key::Escape)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         assert_eq!(dv, 42);
         assert!(!has_inline_edit(&ctx));
 
         // 3. Clicking elsewhere cancels (leaves value unchanged)
         time += 0.5;
         for _ in 0..2 {
-            run(&mut time, vec![press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-            run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(
+                &mut time,
+                vec![press(dial_c, true, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
+            run(
+                &mut time,
+                vec![press(dial_c, false, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
         }
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![egui::Event::Text("99".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![egui::Event::Text("99".into())],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         let away = pos2(450.0, 350.0);
-        run(&mut time, vec![egui::Event::PointerMoved(away), press(away, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![press(away, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![
+                egui::Event::PointerMoved(away),
+                press(away, true, egui::Modifiers::NONE),
+            ],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![press(away, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         assert_eq!(dv, 42, "clicking elsewhere must cancel, not commit");
         assert!(!has_inline_edit(&ctx));
 
         // 4. Plain click doesn't reset; Alt-click resets dial to reference/default (105)
         time += 0.5;
-        run(&mut time, vec![egui::Event::PointerMoved(dial_c), press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![
+                egui::Event::PointerMoved(dial_c),
+                press(dial_c, true, egui::Modifiers::NONE),
+            ],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![press(dial_c, false, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         assert_eq!(dv, 42);
         time += 0.5;
-        run(&mut time, vec![press(dial_c, true, egui::Modifiers::ALT)], egui::Modifiers::ALT, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![press(dial_c, false, egui::Modifiers::ALT)], egui::Modifiers::ALT, &mut dv, &mut sv, &mut av);
-        assert_eq!(dv, 105, "Alt-click should reset dial to loaded program value");
+        run(
+            &mut time,
+            vec![press(dial_c, true, egui::Modifiers::ALT)],
+            egui::Modifiers::ALT,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![press(dial_c, false, egui::Modifiers::ALT)],
+            egui::Modifiers::ALT,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        assert_eq!(
+            dv, 105,
+            "Alt-click should reset dial to loaded program value"
+        );
 
         // 5. Double-click enum stepper and type lowercase prefix ("rev" -> Reverse = 9)
         time += 0.5;
-        run(&mut time, vec![egui::Event::PointerMoved(step_mid)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![egui::Event::PointerMoved(step_mid)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         for _ in 0..2 {
-            run(&mut time, vec![press(step_mid, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-            run(&mut time, vec![press(step_mid, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(
+                &mut time,
+                vec![press(step_mid, true, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
+            run(
+                &mut time,
+                vec![press(step_mid, false, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
         }
         assert!(has_inline_edit(&ctx));
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![egui::Event::Text("rev".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        assert_eq!(sv, 9, "typing 'rev' on Reverb stepper should select Reverse (9)");
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![egui::Event::Text("rev".into())],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![key(egui::Key::Enter)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        assert_eq!(
+            sv, 9,
+            "typing 'rev' on Reverb stepper should select Reverse (9)"
+        );
 
         // 6. Double-click slider readout and type "35%" -> 0.35
         time += 0.5;
-        run(&mut time, vec![egui::Event::PointerMoved(readout_c)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(
+            &mut time,
+            vec![egui::Event::PointerMoved(readout_c)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
         for _ in 0..2 {
-            run(&mut time, vec![press(readout_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-            run(&mut time, vec![press(readout_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(
+                &mut time,
+                vec![press(readout_c, true, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
+            run(
+                &mut time,
+                vec![press(readout_c, false, egui::Modifiers::NONE)],
+                egui::Modifiers::NONE,
+                &mut dv,
+                &mut sv,
+                &mut av,
+            );
         }
         assert!(has_inline_edit(&ctx));
-        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![egui::Event::Text("35%".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
-        assert!((av - 0.35).abs() < 1e-4, "typing 35% on AMOUNT should set 0.35, got {av}");
+        run(
+            &mut time,
+            vec![],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![egui::Event::Text("35%".into())],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        run(
+            &mut time,
+            vec![key(egui::Key::Enter)],
+            egui::Modifiers::NONE,
+            &mut dv,
+            &mut sv,
+            &mut av,
+        );
+        assert!(
+            (av - 0.35).abs() < 1e-4,
+            "typing 35% on AMOUNT should set 0.35, got {av}"
+        );
     }
 }

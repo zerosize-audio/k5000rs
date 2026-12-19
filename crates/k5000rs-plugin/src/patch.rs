@@ -130,11 +130,16 @@ pub fn efx_name(fx_type: u8) -> &'static str {
 
 #[inline]
 pub fn reverb_name(rev_type: u8) -> &'static str {
-    REVERB_NAMES.get(rev_type as usize).copied().unwrap_or("Hall 1")
+    REVERB_NAMES
+        .get(rev_type as usize)
+        .copied()
+        .unwrap_or("Hall 1")
 }
 
 pub fn note_name(midi: u8) -> String {
-    const NOTES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    const NOTES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
     let oct = (midi as i32 / 12) - 1;
     format!("{}{}", NOTES[(midi % 12) as usize], oct)
 }
@@ -158,12 +163,12 @@ impl Default for EfxSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FxSection {
-    pub algorithm: u8,       // 0..3 (Alg 1..4)
-    pub reverb_type: u8,     // 0..10
-    pub reverb_wet: u8,      // 0..100
-    pub reverb_p: [u8; 4],   // time, damp, predelay, hicut
-    pub efx: [EfxSlot; 4],   // EFX 1..4
-    pub geq: [u8; 7],        // 58..70 (-6..+6 dB around 64)
+    pub algorithm: u8,     // 0..3 (Alg 1..4)
+    pub reverb_type: u8,   // 0..10
+    pub reverb_wet: u8,    // 0..100
+    pub reverb_p: [u8; 4], // time, damp, predelay, hicut
+    pub efx: [EfxSlot; 4], // EFX 1..4
+    pub geq: [u8; 7],      // 58..70 (-6..+6 dB around 64)
 }
 
 impl Default for FxSection {
@@ -174,7 +179,11 @@ impl Default for FxSection {
             reverb_wet: 28,
             reverb_p: [30, 20, 10, 0],
             efx: [
-                EfxSlot { fx_type: 21, depth: 30, p: [40, 30, 20, 0] },
+                EfxSlot {
+                    fx_type: 21,
+                    depth: 30,
+                    p: [40, 30, 20, 0],
+                },
                 EfxSlot::default(),
                 EfxSlot::default(),
                 EfxSlot::default(),
@@ -194,14 +203,12 @@ impl Default for CommonSection {
         let mut raw = vec![0u8; 42];
         raw[0..8].copy_from_slice(b"Init K5K");
         raw[8] = 110; // volume
-        raw[9] = 0;   // poly
-        raw[11] = 2;  // 2 sources
+        raw[9] = 0; // poly
+        raw[11] = 2; // 2 sources
         raw[12] = 0x03; // src 1+2 active
         raw[16] = 64; // efx ctrl 1 depth neutral
         raw[19] = 64; // efx ctrl 2 depth neutral
-        for i in 30..38 {
-            raw[i] = 64; // macro depths neutral
-        }
+        raw[30..38].fill(64); // macro depths neutral
         Self { raw }
     }
 }
@@ -210,7 +217,13 @@ impl CommonSection {
     pub fn name(&self) -> String {
         self.raw[0..8]
             .iter()
-            .map(|&b| if (32..127).contains(&b) { b as char } else { ' ' })
+            .map(|&b| {
+                if (32..127).contains(&b) {
+                    b as char
+                } else {
+                    ' '
+                }
+            })
             .collect::<String>()
             .trim_end()
             .to_string()
@@ -220,19 +233,47 @@ impl CommonSection {
         let mut buf = [b' '; 8];
         for (i, ch) in s.chars().take(8).enumerate() {
             let b = ch as u32;
-            buf[i] = if (32..127).contains(&b) { b as u8 } else { b' ' };
+            buf[i] = if (32..127).contains(&b) {
+                b as u8
+            } else {
+                b' '
+            };
         }
         self.raw[0..8].copy_from_slice(&buf);
     }
 
-    #[inline] pub fn volume(&self) -> u8 { self.raw[8] }
-    #[inline] pub fn poly_mode(&self) -> u8 { self.raw[9].min(2) }
-    #[inline] pub fn num_sources(&self) -> u8 { self.raw[11].clamp(1, 6) }
-    #[inline] pub fn src_enable_mask(&self) -> u8 { self.raw[12] }
-    #[inline] pub fn is_src_enabled(&self, s: usize) -> bool { (self.raw[12] & (1 << s)) != 0 }
-    #[inline] pub fn am(&self) -> u8 { self.raw[13].min(5) }
-    #[inline] pub fn portamento(&self) -> u8 { self.raw[20] & 1 }
-    #[inline] pub fn porta_speed(&self) -> u8 { self.raw[21] }
+    #[inline]
+    pub fn volume(&self) -> u8 {
+        self.raw[8]
+    }
+    #[inline]
+    pub fn poly_mode(&self) -> u8 {
+        self.raw[9].min(2)
+    }
+    #[inline]
+    pub fn num_sources(&self) -> u8 {
+        self.raw[11].clamp(1, 6)
+    }
+    #[inline]
+    pub fn src_enable_mask(&self) -> u8 {
+        self.raw[12]
+    }
+    #[inline]
+    pub fn is_src_enabled(&self, s: usize) -> bool {
+        (self.raw[12] & (1 << s)) != 0
+    }
+    #[inline]
+    pub fn am(&self) -> u8 {
+        self.raw[13].min(5)
+    }
+    #[inline]
+    pub fn portamento(&self) -> u8 {
+        self.raw[20] & 1
+    }
+    #[inline]
+    pub fn porta_speed(&self) -> u8 {
+        self.raw[21]
+    }
 }
 
 /// Source parameter indices inside the 86-byte K5000 Source block (`Work RAM 0x35250E + s*86`).
@@ -370,15 +411,41 @@ impl Default for SourceSection {
         raw[src_idx::VOLUME] = 115;
         raw[src_idx::BENDER_PITCH] = 2;
         for &i in &[
-            src_idx::PRESS_DEP1, src_idx::PRESS_DEP2, src_idx::WHEEL_DEP1, src_idx::WHEEL_DEP2,
-            src_idx::EXPR_DEP1, src_idx::EXPR_DEP2, src_idx::ASSIGN1_DEP, src_idx::ASSIGN2_DEP,
-            src_idx::PAN_VALUE, src_idx::DCO_COARSE, src_idx::DCO_FINE, src_idx::DCO_KS_PITCH,
-            src_idx::PITCH_START, src_idx::PITCH_ATK_LVL, src_idx::PITCH_VELO_TIME, src_idx::PITCH_VELO_LVL,
-            src_idx::DCF_KS_DEPTH, src_idx::DCF_VELO_DEPTH, src_idx::DCF_ENV_DEPTH,
-            src_idx::DCF_KS_ATK, src_idx::DCF_KS_D1, src_idx::DCF_VELO_LVL, src_idx::DCF_VELO_ATK, src_idx::DCF_VELO_D1,
-            src_idx::DCA_KS_LVL, src_idx::DCA_KS_ATK, src_idx::DCA_KS_D1, src_idx::DCA_KS_REL,
-            src_idx::DCA_VELO_LVL, src_idx::DCA_VELO_ATK, src_idx::DCA_VELO_D1, src_idx::DCA_VELO_REL,
-            src_idx::LFO_PITCH_KS, src_idx::LFO_DCF_KS, src_idx::LFO_DCA_KS,
+            src_idx::PRESS_DEP1,
+            src_idx::PRESS_DEP2,
+            src_idx::WHEEL_DEP1,
+            src_idx::WHEEL_DEP2,
+            src_idx::EXPR_DEP1,
+            src_idx::EXPR_DEP2,
+            src_idx::ASSIGN1_DEP,
+            src_idx::ASSIGN2_DEP,
+            src_idx::PAN_VALUE,
+            src_idx::DCO_COARSE,
+            src_idx::DCO_FINE,
+            src_idx::DCO_KS_PITCH,
+            src_idx::PITCH_START,
+            src_idx::PITCH_ATK_LVL,
+            src_idx::PITCH_VELO_TIME,
+            src_idx::PITCH_VELO_LVL,
+            src_idx::DCF_KS_DEPTH,
+            src_idx::DCF_VELO_DEPTH,
+            src_idx::DCF_ENV_DEPTH,
+            src_idx::DCF_KS_ATK,
+            src_idx::DCF_KS_D1,
+            src_idx::DCF_VELO_LVL,
+            src_idx::DCF_VELO_ATK,
+            src_idx::DCF_VELO_D1,
+            src_idx::DCA_KS_LVL,
+            src_idx::DCA_KS_ATK,
+            src_idx::DCA_KS_D1,
+            src_idx::DCA_KS_REL,
+            src_idx::DCA_VELO_LVL,
+            src_idx::DCA_VELO_ATK,
+            src_idx::DCA_VELO_D1,
+            src_idx::DCA_VELO_REL,
+            src_idx::LFO_PITCH_KS,
+            src_idx::LFO_DCF_KS,
+            src_idx::LFO_DCA_KS,
         ] {
             raw[i] = 64;
         }
@@ -449,10 +516,10 @@ impl Default for HarmonicEnv {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdditiveKit {
-    pub params: Vec<u8>,       // 36 bytes (addWaveKitParams[1..37])
-    pub soft_harm: Vec<u8>,    // 64 bytes (0..127)
-    pub loud_harm: Vec<u8>,    // 64 bytes (0..127)
-    pub formant: Vec<u8>,      // 128 bytes (0..127)
+    pub params: Vec<u8>,            // 36 bytes (addWaveKitParams[1..37])
+    pub soft_harm: Vec<u8>,         // 64 bytes (0..127)
+    pub loud_harm: Vec<u8>,         // 64 bytes (0..127)
+    pub formant: Vec<u8>,           // 128 bytes (0..127)
     pub harm_env: Vec<HarmonicEnv>, // 64 envelopes
 }
 
@@ -552,8 +619,8 @@ impl AdditiveKit {
 pub struct SinglePatch {
     pub fx: FxSection,
     pub common: CommonSection,
-    pub sources: Vec<SourceSection>,  // always len 6
-    pub add_kits: Vec<AdditiveKit>,   // always len 6
+    pub sources: Vec<SourceSection>, // always len 6
+    pub add_kits: Vec<AdditiveKit>,  // always len 6
 }
 
 impl Default for SinglePatch {
@@ -657,13 +724,21 @@ impl SinglePatch {
         for s in 0..n_src {
             body.extend_from_slice(&self.sources[s].raw[..86]);
         }
+        // Mask all SysEx payload bytes to 7-bit before checksum & framing
+        for b in &mut body[1..] {
+            *b &= 0x7F;
+        }
         // Tone checksum at body[0]
         let sum: u32 = body[1..].iter().map(|&b| b as u32).sum();
         body[0] = ((sum.wrapping_add(0xA5)) & 0x7F) as u8;
 
         for s in 0..n_src {
             if self.sources[s].is_additive() {
-                body.extend_from_slice(&self.add_kits[s].to_rom_block());
+                let mut blk = self.add_kits[s].to_rom_block();
+                for b in &mut blk {
+                    *b &= 0x7F;
+                }
+                body.extend_from_slice(&blk);
             }
         }
 
@@ -730,7 +805,8 @@ impl SinglePatch {
     }
 
     /// Parse a Kawai K5000 Single Tone `.syx` dump into a `SinglePatch`.
-    /// Validates the 9-byte K5000 Single Tone dump header (`F0 40 ch 20 00 0A ...`).
+    /// Validates the 9-byte K5000 Single Tone dump header (`F0 40 ch 20 00 0A 00 bank prog`)
+    /// and requires a valid `0xF7` SysEx terminator.
     pub fn from_sysex_dump(data: &[u8]) -> Option<Self> {
         if data.len() < 100
             || data[0] != 0xF0
@@ -738,11 +814,11 @@ impl SinglePatch {
             || data[3] != 0x20
             || data[4] != 0x00
             || data[5] != 0x0A
+            || data[6] != 0x00
         {
             return None;
         }
-        // Standard K5000 single dump header is 9 bytes (`F0 40 ch 20 00 0A 00 bank prog`)
-        let end = data.iter().position(|&b| b == 0xF7).unwrap_or(data.len() - 1);
+        let end = data.iter().position(|&b| b == 0xF7)?;
         if end <= 9 {
             return None;
         }
@@ -908,7 +984,11 @@ impl SinglePatch {
                     continue;
                 }
                 if self.sources[s].raw[idx] != prev.sources[s].raw[idx] {
-                    out.extend_from_slice(&sysex_source(s as u8, idx as u8, self.sources[s].raw[idx]));
+                    out.extend_from_slice(&sysex_source(
+                        s as u8,
+                        idx as u8,
+                        self.sources[s].raw[idx],
+                    ));
                 }
             }
             if self.sources[s].is_additive() {
@@ -938,14 +1018,29 @@ impl SinglePatch {
                     if e != pe {
                         for stg in 0..4 {
                             if e.rate[stg] != pe.rate[stg] {
-                                out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2) as u8, e.rate[stg]));
+                                out.extend_from_slice(&sysex_harm_env(
+                                    s as u8,
+                                    h as u8,
+                                    (stg * 2) as u8,
+                                    e.rate[stg],
+                                ));
                             }
                             if e.level[stg] != pe.level[stg] {
-                                out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2 + 1) as u8, e.level[stg]));
+                                out.extend_from_slice(&sysex_harm_env(
+                                    s as u8,
+                                    h as u8,
+                                    (stg * 2 + 1) as u8,
+                                    e.level[stg],
+                                ));
                             }
                         }
                         if e.loop_mode != pe.loop_mode {
-                            out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, 8, e.loop_mode));
+                            out.extend_from_slice(&sysex_harm_env(
+                                s as u8,
+                                h as u8,
+                                8,
+                                e.loop_mode,
+                            ));
                         }
                     }
                 }
@@ -1005,8 +1100,18 @@ impl SinglePatch {
                 for h in 0..64 {
                     let e = kit.harm_env[h];
                     for stg in 0..4 {
-                        out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2) as u8, e.rate[stg]));
-                        out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, (stg * 2 + 1) as u8, e.level[stg]));
+                        out.extend_from_slice(&sysex_harm_env(
+                            s as u8,
+                            h as u8,
+                            (stg * 2) as u8,
+                            e.rate[stg],
+                        ));
+                        out.extend_from_slice(&sysex_harm_env(
+                            s as u8,
+                            h as u8,
+                            (stg * 2 + 1) as u8,
+                            e.level[stg],
+                        ));
                     }
                     out.extend_from_slice(&sysex_harm_env(s as u8, h as u8, 8, e.loop_mode));
                 }
@@ -1021,27 +1126,79 @@ impl SinglePatch {
 #[inline]
 pub fn sysex_msg(s1: u8, s2: u8, s3: u8, s4: u8, s5: u8, hi: u8, lo: u8) -> [u8; 14] {
     [
-        0xF0, 0x40, 0x00, 0x10, 0x00, 0x0A,
-        s1 & 0x7F, s2 & 0x7F, s3 & 0x7F, s4 & 0x7F, s5 & 0x7F,
-        hi & 0x7F, lo & 0x7F,
+        0xF0,
+        0x40,
+        0x00,
+        0x10,
+        0x00,
+        0x0A,
+        s1 & 0x7F,
+        s2 & 0x7F,
+        s3 & 0x7F,
+        s4 & 0x7F,
+        s5 & 0x7F,
+        hi & 0x7F,
+        lo & 0x7F,
         0xF7,
     ]
 }
 
-#[inline] pub fn sysex_common(idx: u8, val: u8) -> [u8; 14] { sysex_msg(0x01, 0x00, 0x00, 0x00, idx, 0x00, val) }
-#[inline] pub fn sysex_source(src: u8, idx: u8, val: u8) -> [u8; 14] { sysex_msg(0x01, 0x01, src, 0x00, idx, 0x00, val) }
-#[inline] pub fn sysex_source_wave(src: u8, wave_id: u16) -> [u8; 14] {
-    sysex_msg(0x01, 0x01, src, 0x00, 0x1C, ((wave_id >> 7) & 0x07) as u8, (wave_id & 0x7F) as u8)
+#[inline]
+pub fn sysex_common(idx: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x01, 0x00, 0x00, 0x00, idx, 0x00, val)
 }
-#[inline] pub fn sysex_fx_alg(alg: u8) -> [u8; 14] { sysex_msg(0x03, 0x00, 0x00, 0x00, 0x00, 0x00, alg & 3) }
-#[inline] pub fn sysex_reverb(sub5: u8, val: u8) -> [u8; 14] { sysex_msg(0x03, 0x00, 0x01, 0x00, sub5, 0x00, val) }
-#[inline] pub fn sysex_efx(slot: u8, sub5: u8, val: u8) -> [u8; 14] { sysex_msg(0x03, 0x00, slot + 2, 0x00, sub5, 0x00, val) }
-#[inline] pub fn sysex_geq(band: u8, val: u8) -> [u8; 14] { sysex_msg(0x03, 0x01, 0x00, 0x00, band, 0x00, val) }
-#[inline] pub fn sysex_add_common(src: u8, sub5: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x40, src, 0x00, sub5, 0x00, val) }
-#[inline] pub fn sysex_soft_harm(src: u8, h: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x41, src, h, 0x00, 0x00, val) }
-#[inline] pub fn sysex_loud_harm(src: u8, h: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x42, src, h, 0x00, 0x00, val) }
-#[inline] pub fn sysex_formant(src: u8, band: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x43, src, band, 0x00, 0x00, val) }
-#[inline] pub fn sysex_harm_env(src: u8, h: u8, field: u8, val: u8) -> [u8; 14] { sysex_msg(0x02, 0x44, src, h, field, 0x00, val) }
+#[inline]
+pub fn sysex_source(src: u8, idx: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x01, 0x01, src, 0x00, idx, 0x00, val)
+}
+#[inline]
+pub fn sysex_source_wave(src: u8, wave_id: u16) -> [u8; 14] {
+    sysex_msg(
+        0x01,
+        0x01,
+        src,
+        0x00,
+        0x1C,
+        ((wave_id >> 7) & 0x07) as u8,
+        (wave_id & 0x7F) as u8,
+    )
+}
+#[inline]
+pub fn sysex_fx_alg(alg: u8) -> [u8; 14] {
+    sysex_msg(0x03, 0x00, 0x00, 0x00, 0x00, 0x00, alg & 3)
+}
+#[inline]
+pub fn sysex_reverb(sub5: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x03, 0x00, 0x01, 0x00, sub5, 0x00, val)
+}
+#[inline]
+pub fn sysex_efx(slot: u8, sub5: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x03, 0x00, slot + 2, 0x00, sub5, 0x00, val)
+}
+#[inline]
+pub fn sysex_geq(band: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x03, 0x01, 0x00, 0x00, band, 0x00, val)
+}
+#[inline]
+pub fn sysex_add_common(src: u8, sub5: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x02, 0x40, src, 0x00, sub5, 0x00, val)
+}
+#[inline]
+pub fn sysex_soft_harm(src: u8, h: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x02, 0x41, src, h, 0x00, 0x00, val)
+}
+#[inline]
+pub fn sysex_loud_harm(src: u8, h: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x02, 0x42, src, h, 0x00, 0x00, val)
+}
+#[inline]
+pub fn sysex_formant(src: u8, band: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x02, 0x43, src, band, 0x00, 0x00, val)
+}
+#[inline]
+pub fn sysex_harm_env(src: u8, h: u8, field: u8, val: u8) -> [u8; 14] {
+    sysex_msg(0x02, 0x44, src, h, field, 0x00, val)
+}
 
 // --------------------------------------------------------------------------- Bank A Factory Catalog Parser
 
@@ -1207,7 +1364,10 @@ pub fn sanitize_filename(name: &str) -> String {
 
 fn is_macos_zip_junk(entry_name: &str) -> bool {
     let norm = entry_name.replace('\\', "/");
-    if norm.split('/').any(|seg| seg.eq_ignore_ascii_case("__MACOSX")) {
+    if norm
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case("__MACOSX"))
+    {
         return true;
     }
     norm.rsplit('/')
@@ -1222,7 +1382,10 @@ pub enum ImportedPatches {
 }
 
 /// Parse a Kawai K5000 patch or bank from `.kaa`, `.ka1`, `.syx`, or `.zip` bytes.
-pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<ImportedPatches, String> {
+pub fn import_patch_or_bank(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<ImportedPatches, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1244,7 +1407,9 @@ pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<Impo
 
         // First pass: prefer any `.kaa` bank inside the zip (ignoring macOS `__MACOSX/` and `._*` junk)
         for i in 0..archive.len() {
-            let Ok(mut entry) = archive.by_index(i) else { continue };
+            let Ok(mut entry) = archive.by_index(i) else {
+                continue;
+            };
             if entry.is_dir() || is_macos_zip_junk(entry.name()) {
                 continue;
             }
@@ -1267,7 +1432,9 @@ pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<Impo
         if all_patches.is_empty() {
             let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
             for i in 0..archive.len() {
-                let Ok(mut entry) = archive.by_index(i) else { continue };
+                let Ok(mut entry) = archive.by_index(i) else {
+                    continue;
+                };
                 if entry.is_dir() || is_macos_zip_junk(entry.name()) {
                     continue;
                 }
@@ -1280,7 +1447,7 @@ pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<Impo
                     }
                 }
             }
-            entries.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            entries.sort_by_key(|a| a.0.to_ascii_lowercase());
             for (name, buf) in entries {
                 if name.to_ascii_lowercase().ends_with(".syx") {
                     all_patches.extend(SinglePatch::parse_sysex_stream(&buf));
@@ -1389,9 +1556,13 @@ mod tests {
             harm_env_msgs.len()
         );
         // Verify loop_mode=2 message for h=5 (field 8)
-        assert!(harm_env_msgs.iter().any(|m| m[8] == 0 && m[9] == 5 && m[10] == 8 && m[12] == 2));
+        assert!(harm_env_msgs
+            .iter()
+            .any(|m| m[8] == 0 && m[9] == 5 && m[10] == 8 && m[12] == 2));
         // Verify loop_mode=1 message for h=12 (field 8)
-        assert!(harm_env_msgs.iter().any(|m| m[8] == 0 && m[9] == 12 && m[10] == 8 && m[12] == 1));
+        assert!(harm_env_msgs
+            .iter()
+            .any(|m| m[8] == 0 && m[9] == 12 && m[10] == 8 && m[12] == 1));
     }
 
     #[test]
@@ -1502,6 +1673,18 @@ mod tests {
         // Wrong function byte (0x10 param change instead of 0x20 single dump) must be rejected
         syx[3] = 0x10;
         assert!(SinglePatch::from_sysex_dump(&syx).is_none());
+        // Wrong sub-ID byte (data[6] != 0x00) and missing 0xF7 terminator must be rejected
+        let mut syx_bad_sub = p.to_sysex_dump();
+        syx_bad_sub[6] = 0x20;
+        assert!(SinglePatch::from_sysex_dump(&syx_bad_sub).is_none());
+        let mut syx_no_f7 = p.to_sysex_dump();
+        syx_no_f7.pop();
+        assert!(SinglePatch::from_sysex_dump(&syx_no_f7).is_none());
+        // Exported SysEx payload bytes between F0 and F7 must all be strictly 7-bit (< 0x80)
+        let mut dirty = p.clone();
+        dirty.common.raw[10] = 0xFF;
+        let clean_syx = dirty.to_sysex_dump();
+        assert!(clean_syx[1..clean_syx.len() - 1].iter().all(|&b| b < 0x80));
 
         // Keyzone-aware audition note
         let mut split = SinglePatch::default();

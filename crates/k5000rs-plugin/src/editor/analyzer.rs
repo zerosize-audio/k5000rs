@@ -5,12 +5,10 @@
 use std::f32::consts::PI;
 
 use nih_plug_egui::egui::{
-    self, Align2, Color32, CornerRadius, Mesh, Rect, Shape, StrokeKind, pos2, vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, Mesh, Rect, Shape, StrokeKind,
 };
 
-use super::{
-    black_alpha, line_ink, st, Cx, Gui, ACCENT, BUTTON_H, INK, INK2, MUTED, W,
-};
+use super::{black_alpha, line_ink, st, Cx, Gui, ACCENT, BUTTON_H, INK, INK2, MUTED, W};
 use crate::engine::ANALYZER_RING_LEN;
 
 const NFFT: usize = 4096;
@@ -89,10 +87,16 @@ impl Fft4096 {
     }
 
     /// Computes power spectrum `|RFFT(seg * hann) / (NFFT / 4)|^2` into `power[0..HALF_FFT]`.
-    fn power_spectrum(&self, input: &[f32; NFFT], re: &mut [f32; NFFT], im: &mut [f32; NFFT], power: &mut [f32; HALF_FFT]) {
-        for i in 0..NFFT {
+    fn power_spectrum(
+        &self,
+        input: &[f32; NFFT],
+        re: &mut [f32; NFFT],
+        im: &mut [f32; NFFT],
+        power: &mut [f32; HALF_FFT],
+    ) {
+        for (i, &inp) in input.iter().enumerate() {
             let j = self.bitrev[i] as usize;
-            re[j] = input[i] * self.hann[i];
+            re[j] = inp * self.hann[i];
             im[j] = 0.0;
         }
         let mut half = 1usize;
@@ -228,8 +232,12 @@ impl AnalyzerState {
 
         // 1. 4096-point Hann FFT on the latest 4096 samples
         self.fft_in.copy_from_slice(&self.mono[n - NFFT..n]);
-        self.fft
-            .power_spectrum(&self.fft_in, &mut self.fft_re, &mut self.fft_im, &mut self.power);
+        self.fft.power_spectrum(
+            &self.fft_in,
+            &mut self.fft_re,
+            &mut self.fft_im,
+            &mut self.power,
+        );
 
         let bin_hz = self.sample_rate / (NFFT as f32);
         let oct_lo_mul = 2.0_f32.powf(-1.0 / 7.0);
@@ -237,21 +245,21 @@ impl AnalyzerState {
 
         // 220 log-spaced display points with ±1/7-octave power average + +3 dB/oct tilt
         let mut raw_db = [DB_BOT; NPTS];
-        for i in 0..NPTS {
+        for (i, slot) in raw_db.iter_mut().enumerate() {
             let f = self.f_at[i];
             let p = band_power(&self.power, bin_hz, f, f * oct_lo_mul, f * oct_hi_mul);
             let tilt = 3.0 * (f / 1000.0).log2();
-            raw_db[i] = 10.0 * (p + 1e-12).log10() + tilt;
+            *slot = 10.0 * (p + 1e-12).log10() + tilt;
         }
         // 7-tap moving average across display points (edge-padded, matching render.py)
         let mut smooth_db = [DB_BOT; NPTS];
-        for i in 0..NPTS {
+        for (i, slot) in smooth_db.iter_mut().enumerate() {
             let mut sum = 0.0f32;
             for k in -3..=3 {
                 let idx = (i as isize + k).clamp(0, (NPTS - 1) as isize) as usize;
                 sum += raw_db[idx];
             }
-            smooth_db[i] = sum / 7.0;
+            *slot = sum / 7.0;
         }
 
         // 31-band 1/3-octave spectrum (±1/6 oct around each ISO center frequency)
@@ -271,16 +279,24 @@ impl AnalyzerState {
             self.oct3 = raw_oct3;
             self.oct3_hold = raw_oct3;
         } else {
-            for i in 0..NPTS {
+            for (i, &sm) in smooth_db.iter().enumerate() {
                 let cur = self.spec[i];
-                let d = smooth_db[i] - cur;
-                self.spec[i] = if d > 0.0 { cur + 0.65 * d } else { cur + 0.18 * d };
+                let d = sm - cur;
+                self.spec[i] = if d > 0.0 {
+                    cur + 0.65 * d
+                } else {
+                    cur + 0.18 * d
+                };
                 self.hold[i] = (self.hold[i] - 0.35).max(self.spec[i]);
             }
-            for b in 0..31 {
+            for (b, &ro) in raw_oct3.iter().enumerate() {
                 let cur = self.oct3[b];
-                let d = raw_oct3[b] - cur;
-                self.oct3[b] = if d > 0.0 { cur + 0.65 * d } else { cur + 0.18 * d };
+                let d = ro - cur;
+                self.oct3[b] = if d > 0.0 {
+                    cur + 0.65 * d
+                } else {
+                    cur + 0.18 * d
+                };
                 self.oct3_hold[b] = (self.oct3_hold[b] - 0.35).max(self.oct3[b]);
             }
         }
@@ -324,7 +340,10 @@ impl AnalyzerState {
         // Subtitle RMS (200 ms window smoothed 0.9 / 0.1) & stereo correlation (200 ms, smoothed 0.92 / 0.08)
         let win_200ms = ((self.sample_rate * 0.2).round() as usize).clamp(512, n);
         let rms_all = rms_db(&self.mono[n - win_200ms..n]);
-        let corr = stereo_correlation(&self.snap_l[n - win_200ms..n], &self.snap_r[n - win_200ms..n]);
+        let corr = stereo_correlation(
+            &self.snap_l[n - win_200ms..n],
+            &self.snap_r[n - win_200ms..n],
+        );
         if !self.initialized {
             self.rms_disp = rms_all;
             self.corr = corr;
@@ -343,12 +362,12 @@ impl AnalyzerState {
             // 24-tap boxcar low-pass for rock-steady trigger detection
             let mut lp = [0.0f32; 2400];
             let mut acc = 0.0f32;
-            for i in 0..look_n {
+            for (i, slot) in lp.iter_mut().enumerate().take(look_n) {
                 acc += self.mono[look_start + i];
                 if i >= 24 {
                     acc -= self.mono[look_start + i - 24];
                 }
-                lp[i] = acc / (i + 1).min(24) as f32;
+                *slot = acc / (i + 1).min(24) as f32;
             }
             let target = look_n / 2;
             let mut best_dist = usize::MAX;
@@ -386,7 +405,8 @@ impl AnalyzerState {
         } else {
             amp.max(self.scope_amp * 0.97)
         };
-        self.scope_trig_frac = ((trig.saturating_sub(a0)) as f32 / (SCOPE_SPAN as f32)).clamp(0.0, 1.0);
+        self.scope_trig_frac =
+            ((trig.saturating_sub(a0)) as f32 / (SCOPE_SPAN as f32)).clamp(0.0, 1.0);
         self.initialized = true;
     }
 }
@@ -473,11 +493,29 @@ impl Gui {
             SpectrumMode::ThirdOct => 0,
             SpectrumMode::Fft => 1,
         };
-        if let Some(m) = cx.selector(pos2(48.0, 94.0), &["1/3-OCT", "FFT"], mode_idx, 12.5, "an-mode") {
-            self.analyzer.mode = if m == 0 { SpectrumMode::ThirdOct } else { SpectrumMode::Fft };
+        if let Some(m) = cx.selector(
+            pos2(48.0, 94.0),
+            &["1/3-OCT", "FFT"],
+            mode_idx,
+            12.5,
+            "an-mode",
+        ) {
+            self.analyzer.mode = if m == 0 {
+                SpectrumMode::ThirdOct
+            } else {
+                SpectrumMode::Fft
+            };
         }
 
-        cx.text(pos2(280.0, 94.0), Align2::LEFT_CENTER, "IN", 11.5, MUTED, true, 2.2);
+        cx.text(
+            pos2(280.0, 94.0),
+            Align2::LEFT_CENTER,
+            "IN",
+            11.5,
+            MUTED,
+            true,
+            2.2,
+        );
         let ch_idx = match self.analyzer.channel {
             InputChannel::MonoSum => 0,
             InputChannel::Left => 1,
@@ -497,10 +535,31 @@ impl Gui {
         } else {
             format!("{:.1}K", sr_khz)
         };
-        cx.text(pos2(516.0, 94.0), Align2::LEFT_CENTER, "SR", 11.5, MUTED, true, 2.2);
-        cx.text(pos2(552.0, 94.0), Align2::LEFT_CENTER, &sr_txt, 13.0, INK, true, 1.0);
+        cx.text(
+            pos2(516.0, 94.0),
+            Align2::LEFT_CENTER,
+            "SR",
+            11.5,
+            MUTED,
+            true,
+            2.2,
+        );
+        cx.text(
+            pos2(552.0, 94.0),
+            Align2::LEFT_CENTER,
+            &sr_txt,
+            13.0,
+            INK,
+            true,
+            1.0,
+        );
 
-        if cx.button(Rect::from_min_size(pos2(986.0, 77.0), vec2(126.0, BUTTON_H)), "RESET PEAKS", false, "an-rst") {
+        if cx.button(
+            Rect::from_min_size(pos2(986.0, 77.0), vec2(126.0, BUTTON_H)),
+            "RESET PEAKS",
+            false,
+            "an-rst",
+        ) {
             self.analyzer.reset_peaks();
         }
         let live = !self.analyzer.frozen;
@@ -514,7 +573,15 @@ impl Gui {
         }
 
         // Title + live DSP readout subtitle
-        cx.text(pos2(48.0, 124.0), Align2::LEFT_TOP, "SPECTRUM", 34.0, INK, false, 1.0);
+        cx.text(
+            pos2(48.0, 124.0),
+            Align2::LEFT_TOP,
+            "SPECTRUM",
+            34.0,
+            INK,
+            false,
+            1.0,
+        );
         let pk_all = self.analyzer.pk[0].max(self.analyzer.pk[1]);
         let mode_str = match self.analyzer.mode {
             SpectrumMode::Fft => "FFT 4096 · HANN",
@@ -525,12 +592,24 @@ impl Gui {
             self.analyzer.rms_disp.max(-90.0),
             pk_all.max(-90.0)
         );
-        cx.text(pos2(50.0, 170.0), Align2::LEFT_TOP, &sub, 11.5, INK2, true, 2.0);
+        cx.text(
+            pos2(50.0, 170.0),
+            Align2::LEFT_TOP,
+            &sub,
+            11.5,
+            INK2,
+            true,
+            2.0,
+        );
 
         // Spectrum Plot (20 Hz .. 20 kHz log, -84 .. -6 dB)
         let sp_r = Rect::from_min_max(pos2(48.0, 204.0), pos2(W - 48.0, 408.0));
-        cx.painter()
-            .rect_stroke(sp_r, CornerRadius::same(3), st(1.0, line_ink(0.32)), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            sp_r,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.32)),
+            StrokeKind::Inside,
+        );
         let inner = sp_r.shrink2(vec2(6.0, 8.0));
         cx.plot_grid(inner, 25, 5);
 
@@ -543,7 +622,15 @@ impl Gui {
         for &db in &[-6.0f32, -24.0, -48.0, -72.0] {
             let y = ymap(db);
             let y_lbl = if db > -10.0 { y + 7.0 } else { y - 5.0 };
-            cx.text(pos2(inner.min.x + 6.0, y_lbl), Align2::LEFT_CENTER, &format!("{db:.0}"), 9.5, MUTED, true, 0.5);
+            cx.text(
+                pos2(inner.min.x + 6.0, y_lbl),
+                Align2::LEFT_CENTER,
+                &format!("{db:.0}"),
+                9.5,
+                MUTED,
+                true,
+                0.5,
+            );
         }
 
         match self.analyzer.mode {
@@ -582,10 +669,18 @@ impl Gui {
                     let y = ymap(self.analyzer.oct3[b]);
                     let yh = ymap(self.analyzer.oct3_hold[b]);
                     let bar = Rect::from_min_max(pos2(x0, y), pos2(x1, inner.max.y));
-                    cx.painter().rect_filled(bar, CornerRadius::same(1), black_alpha(0.16));
-                    cx.painter().rect_stroke(bar, CornerRadius::same(1), st(1.0, line_ink(0.60)), StrokeKind::Inside);
-                    cx.painter().line_segment([pos2(x0, y), pos2(x1, y)], st(2.0, INK));
-                    cx.painter().line_segment([pos2(x0, yh), pos2(x1, yh)], st(1.6, ACCENT));
+                    cx.painter()
+                        .rect_filled(bar, CornerRadius::same(1), black_alpha(0.16));
+                    cx.painter().rect_stroke(
+                        bar,
+                        CornerRadius::same(1),
+                        st(1.0, line_ink(0.60)),
+                        StrokeKind::Inside,
+                    );
+                    cx.painter()
+                        .line_segment([pos2(x0, y), pos2(x1, y)], st(2.0, INK));
+                    cx.painter()
+                        .line_segment([pos2(x0, yh), pos2(x1, yh)], st(1.6, ACCENT));
                 }
             }
         }
@@ -593,7 +688,13 @@ impl Gui {
         // Dominant frequency dashed marker + vermilion label (40 Hz .. 12 kHz)
         if let Some(j) = self.analyzer.dom_freq_idx {
             let fx = inner.min.x + inner.width() * (j as f32 / (NPTS - 1) as f32);
-            draw_dashed_v(cx.painter(), fx, inner.min.y - 4.0, inner.max.y + 4.0, MUTED);
+            draw_dashed_v(
+                cx.painter(),
+                fx,
+                inner.min.y - 4.0,
+                inner.max.y + 4.0,
+                MUTED,
+            );
             let fr = self.analyzer.f_at[j];
             let lab = if fr >= 1000.0 {
                 format!("{:.1}K", fr / 1000.0)
@@ -603,7 +704,11 @@ impl Gui {
             let right_side = fx < inner.max.x - 90.0;
             cx.text(
                 pos2(fx + if right_side { 8.0 } else { -8.0 }, sp_r.min.y - 12.0),
-                if right_side { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
+                if right_side {
+                    Align2::LEFT_CENTER
+                } else {
+                    Align2::RIGHT_CENTER
+                },
                 &lab,
                 11.0,
                 ACCENT,
@@ -626,21 +731,43 @@ impl Gui {
             (20000.0, "20K", Align2::RIGHT_CENTER),
         ] {
             let x = inner.min.x + inner.width() * (f / 20.0).log10() / 3.0;
-            cx.text(pos2(x, sp_r.max.y + 15.0), align, lab, 10.5, INK2, true, 1.5);
+            cx.text(
+                pos2(x, sp_r.max.y + 15.0),
+                align,
+                lab,
+                10.5,
+                INK2,
+                true,
+                1.5,
+            );
         }
 
         // L / R Level Meters (exponent 1.6 scale, peak dot turns ACCENT above -6 dB)
         let mx0 = 84.0;
         let mx1 = W - 134.0;
         for (c, y, ch_lbl) in [(0usize, 468.0, "L"), (1usize, 504.0, "R")] {
-            cx.text(pos2(48.0, y), Align2::LEFT_CENTER, ch_lbl, 12.0, INK, true, 2.0);
-            cx.painter().line_segment([pos2(mx0, y), pos2(mx1, y)], st(2.0, line_ink(0.32)));
+            cx.text(
+                pos2(48.0, y),
+                Align2::LEFT_CENTER,
+                ch_lbl,
+                12.0,
+                INK,
+                true,
+                2.0,
+            );
+            cx.painter()
+                .line_segment([pos2(mx0, y), pos2(mx1, y)], st(2.0, line_ink(0.32)));
             let xl = meter_x(self.analyzer.lv[c], mx0, mx1);
             if xl > mx0 + 1.0 {
-                cx.painter().line_segment([pos2(mx0, y), pos2(xl, y)], st(4.5, INK));
+                cx.painter()
+                    .line_segment([pos2(mx0, y), pos2(xl, y)], st(4.5, INK));
             }
             let xp = meter_x(self.analyzer.pk[c], mx0, mx1);
-            let pcol = if self.analyzer.pk[c] > -6.0 { ACCENT } else { INK };
+            let pcol = if self.analyzer.pk[c] > -6.0 {
+                ACCENT
+            } else {
+                INK
+            };
             cx.painter().circle_filled(pos2(xp, y), 4.5, pcol);
             cx.text(
                 pos2(W - 48.0, y),
@@ -661,8 +788,17 @@ impl Gui {
             (0.0, "0"),
         ] {
             let x = meter_x(db, mx0, mx1);
-            cx.painter().line_segment([pos2(x, 522.0), pos2(x, 528.0)], st(1.0, MUTED));
-            cx.text(pos2(x, 540.0), Align2::CENTER_CENTER, lab, 10.0, MUTED, true, 1.0);
+            cx.painter()
+                .line_segment([pos2(x, 522.0), pos2(x, 528.0)], st(1.0, MUTED));
+            cx.text(
+                pos2(x, 540.0),
+                Align2::CENTER_CENTER,
+                lab,
+                10.0,
+                MUTED,
+                true,
+                1.0,
+            );
         }
 
         cx.hline(564.0);
@@ -670,16 +806,30 @@ impl Gui {
         // Triggered Oscilloscope section
         let span_ms = (SCOPE_SPAN as f32 / self.analyzer.sample_rate) * 1000.0;
         cx.caption(pos2(48.0, 580.0), "OSCILLOSCOPE", INK);
-        cx.text(pos2(W - 48.0, 586.0), Align2::RIGHT_CENTER, &format!("{span_ms:.1} MS"), 11.5, MUTED, true, 1.8);
+        cx.text(
+            pos2(W - 48.0, 586.0),
+            Align2::RIGHT_CENTER,
+            &format!("{span_ms:.1} MS"),
+            11.5,
+            MUTED,
+            true,
+            1.8,
+        );
 
         let sc_r = Rect::from_min_max(pos2(48.0, 608.0), pos2(W - 48.0, 796.0));
-        cx.painter()
-            .rect_stroke(sc_r, CornerRadius::same(3), st(1.0, line_ink(0.32)), StrokeKind::Inside);
+        cx.painter().rect_stroke(
+            sc_r,
+            CornerRadius::same(3),
+            st(1.0, line_ink(0.32)),
+            StrokeKind::Inside,
+        );
         let sc_in = sc_r.shrink2(vec2(6.0, 8.0));
         cx.plot_grid(sc_in, 25, 3);
         let mid = sc_in.center().y;
-        cx.painter()
-            .line_segment([pos2(sc_in.min.x, mid), pos2(sc_in.max.x, mid)], st(1.0, line_ink(0.28)));
+        cx.painter().line_segment(
+            [pos2(sc_in.min.x, mid), pos2(sc_in.max.x, mid)],
+            st(1.0, line_ink(0.28)),
+        );
 
         let half = sc_in.height() * 0.5 - 4.0;
         let inv_amp = 1.0 / self.analyzer.scope_amp.max(0.25);
@@ -698,26 +848,71 @@ impl Gui {
 
         // Bottom Scope Controls & Stereo Correlation Footer (matching render.py's TRIG/CH + L/R/CORR)
         let fy = 834.0;
-        cx.text(pos2(48.0, fy), Align2::LEFT_CENTER, "TRIG", 11.0, MUTED, true, 2.2);
+        cx.text(
+            pos2(48.0, fy),
+            Align2::LEFT_CENTER,
+            "TRIG",
+            11.0,
+            MUTED,
+            true,
+            2.2,
+        );
         let trig_idx = match self.analyzer.trigger {
             TriggerEdge::Rising => 0,
             TriggerEdge::Falling => 1,
         };
-        if let Some(t) = cx.selector(pos2(106.0, fy), &["RISE", "FALL"], trig_idx, 11.5, "an-trig") {
-            self.analyzer.trigger = if t == 0 { TriggerEdge::Rising } else { TriggerEdge::Falling };
+        if let Some(t) = cx.selector(
+            pos2(106.0, fy),
+            &["RISE", "FALL"],
+            trig_idx,
+            11.5,
+            "an-trig",
+        ) {
+            self.analyzer.trigger = if t == 0 {
+                TriggerEdge::Rising
+            } else {
+                TriggerEdge::Falling
+            };
         }
 
         // Stereo correlation mini-bar (-1 .. 0 .. +1) + live L / R / CORR readouts
         let corr = self.analyzer.corr;
         let corr_r = Rect::from_min_size(pos2(420.0, fy - 5.0), vec2(180.0, 10.0));
-        cx.text(pos2(364.0, fy), Align2::LEFT_CENTER, "PHASE", 11.0, MUTED, true, 2.0);
-        cx.painter().rect_stroke(corr_r, CornerRadius::same(2), st(1.0, line_ink(0.35)), StrokeKind::Inside);
+        cx.text(
+            pos2(364.0, fy),
+            Align2::LEFT_CENTER,
+            "PHASE",
+            11.0,
+            MUTED,
+            true,
+            2.0,
+        );
+        cx.painter().rect_stroke(
+            corr_r,
+            CornerRadius::same(2),
+            st(1.0, line_ink(0.35)),
+            StrokeKind::Inside,
+        );
         let cx_mid = corr_r.center().x;
-        cx.painter().line_segment([pos2(cx_mid, corr_r.min.y), pos2(cx_mid, corr_r.max.y)], st(1.0, MUTED));
+        cx.painter().line_segment(
+            [pos2(cx_mid, corr_r.min.y), pos2(cx_mid, corr_r.max.y)],
+            st(1.0, MUTED),
+        );
         let cx_val = cx_mid + corr.clamp(-1.0, 1.0) * (corr_r.width() * 0.5);
-        let fill_c = Rect::from_min_max(pos2(cx_mid.min(cx_val), corr_r.min.y + 1.5), pos2(cx_mid.max(cx_val), corr_r.max.y - 1.5));
-        cx.painter().rect_filled(fill_c, CornerRadius::same(1), if corr < 0.0 { ACCENT } else { INK });
-        cx.painter().circle_filled(pos2(cx_val, corr_r.center().y), 3.5, if corr < 0.0 { ACCENT } else { INK });
+        let fill_c = Rect::from_min_max(
+            pos2(cx_mid.min(cx_val), corr_r.min.y + 1.5),
+            pos2(cx_mid.max(cx_val), corr_r.max.y - 1.5),
+        );
+        cx.painter().rect_filled(
+            fill_c,
+            CornerRadius::same(1),
+            if corr < 0.0 { ACCENT } else { INK },
+        );
+        cx.painter().circle_filled(
+            pos2(cx_val, corr_r.center().y),
+            3.5,
+            if corr < 0.0 { ACCENT } else { INK },
+        );
 
         let cells = [
             ("L", format!("{:.1}", self.analyzer.lv[0].max(-90.0))),
@@ -727,13 +922,25 @@ impl Gui {
         let mut rx = 772.0;
         for (lab, val) in &cells {
             let lw = cx.text_width(lab, 11.5, true, 2.2);
-            cx.text(pos2(rx, fy), Align2::LEFT_CENTER, lab, 11.5, MUTED, true, 2.2);
+            cx.text(
+                pos2(rx, fy),
+                Align2::LEFT_CENTER,
+                lab,
+                11.5,
+                MUTED,
+                true,
+                2.2,
+            );
             cx.text(
                 pos2(rx + lw + 12.0, fy),
                 Align2::LEFT_CENTER,
                 val,
                 12.5,
-                if *lab == "CORR" && corr < 0.0 { ACCENT } else { INK },
+                if *lab == "CORR" && corr < 0.0 {
+                    ACCENT
+                } else {
+                    INK
+                },
                 true,
                 1.2,
             );
@@ -756,11 +963,24 @@ mod tests {
             st.snap_r[i] = s;
         }
         st.process_buffers(sr);
-        let dom = st.dom_freq_idx.expect("1 kHz sine should produce a dominant frequency");
+        let dom = st
+            .dom_freq_idx
+            .expect("1 kHz sine should produce a dominant frequency");
         let hz = st.f_at[dom];
-        assert!((hz - 1000.0).abs() < 40.0, "expected ~1000 Hz, got {hz:.1} Hz");
-        assert!(st.corr > 0.99, "identical L/R should have correlation ~+1.0, got {}", st.corr);
-        assert!(st.lv[0] > -10.0 && st.lv[0] < -8.0, "0.5 amp sine RMS should be ~-9 dB, got {}", st.lv[0]);
+        assert!(
+            (hz - 1000.0).abs() < 40.0,
+            "expected ~1000 Hz, got {hz:.1} Hz"
+        );
+        assert!(
+            st.corr > 0.99,
+            "identical L/R should have correlation ~+1.0, got {}",
+            st.corr
+        );
+        assert!(
+            st.lv[0] > -10.0 && st.lv[0] < -8.0,
+            "0.5 amp sine RMS should be ~-9 dB, got {}",
+            st.lv[0]
+        );
 
         // Invert R channel -> correlation should drop to ~-1.0
         let mut inv = AnalyzerState::new();
@@ -770,6 +990,10 @@ mod tests {
             inv.snap_r[i] = -s;
         }
         inv.process_buffers(sr);
-        assert!(inv.corr < -0.99, "inverted L/R should have correlation ~-1.0, got {}", inv.corr);
+        assert!(
+            inv.corr < -0.99,
+            "inverted L/R should have correlation ~-1.0, got {}",
+            inv.corr
+        );
     }
 }
