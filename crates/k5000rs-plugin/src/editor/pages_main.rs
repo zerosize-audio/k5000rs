@@ -19,26 +19,65 @@ impl Gui {
     // ========================================================================= HOME
 
     pub(crate) fn page_home(&mut self, cx: &mut Cx) {
-        // Hero patch title & bank selector (matching Bluebox HOME top band)
-        let prog_idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
-        let bank_len = self.shared.bank_a.read().map(|b| b.len()).unwrap_or(64);
-        cx.caption(pos2(146.0, 92.0), "BANK A · SINGLE PATCH", MUTED);
+        // Hero patch title & bank selector (supports both Factory Bank A and loaded .KAA user bank)
+        let using_imported = self.showing_imported_bank
+            && self.imported_bank.as_ref().is_some_and(|b| !b.patches.is_empty());
+        let (bank_caption, prog_idx, bank_len, prog_code) = if using_imported {
+            let bank = self.imported_bank.as_ref().unwrap();
+            let idx = self.imported_loaded_idx.unwrap_or(0).min(bank.patches.len() - 1);
+            (
+                format!("{} · USER BANK", bank.title),
+                idx,
+                bank.patches.len(),
+                format!("U{:02}", idx + 1),
+            )
+        } else {
+            let idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+            let len = self.shared.bank_a.read().map(|b| b.len()).unwrap_or(64);
+            (
+                "BANK A · SINGLE PATCH".to_string(),
+                idx,
+                len,
+                format!("A{:02}", idx + 1),
+            )
+        };
+        cx.caption(pos2(146.0, 92.0), &bank_caption, MUTED);
 
         // Prev / Program Number / Next
         let prev_r = cx.text(pos2(68.0, 154.0), Align2::CENTER_CENTER, "‹", 32.0, INK2, false, 0.0);
         let next_r = cx.text(pos2(368.0, 154.0), Align2::CENTER_CENTER, "›", 32.0, INK2, false, 0.0);
         if cx.ui.interact(prev_r.expand(12.0), egui::Id::new("home-prev"), Sense::click()).clicked() && bank_len > 0 {
             let nxt = (prog_idx + bank_len - 1) % bank_len;
-            self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
+            if using_imported {
+                if let Some(p) = self.imported_bank.as_ref().and_then(|b| b.patches.get(nxt)).cloned() {
+                    self.imported_loaded_idx = Some(nxt);
+                    self.prog_sel = nxt;
+                    self.prog_page = nxt / 28;
+                    self.apply_full_patch(p, true);
+                }
+            } else {
+                self.imported_loaded_idx = None;
+                self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
+            }
         }
         if cx.ui.interact(next_r.expand(12.0), egui::Id::new("home-next"), Sense::click()).clicked() && bank_len > 0 {
             let nxt = (prog_idx + 1) % bank_len;
-            self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
+            if using_imported {
+                if let Some(p) = self.imported_bank.as_ref().and_then(|b| b.patches.get(nxt)).cloned() {
+                    self.imported_loaded_idx = Some(nxt);
+                    self.prog_sel = nxt;
+                    self.prog_page = nxt / 28;
+                    self.apply_full_patch(p, true);
+                }
+            } else {
+                self.imported_loaded_idx = None;
+                self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
+            }
         }
         cx.text(
             pos2(218.0, 154.0),
             Align2::CENTER_CENTER,
-            &format!("A{:02}", prog_idx + 1),
+            &prog_code,
             56.0,
             INK,
             true,
@@ -342,15 +381,63 @@ impl Gui {
     // ========================================================================= PROGRAMS
 
     pub(crate) fn page_programs(&mut self, cx: &mut Cx) {
-        let bank_a: Vec<(u8, String, String)> = self
+        let bank_a: Vec<(String, String)> = self
             .shared
             .bank_a
             .read()
-            .map(|b| b.iter().map(|e| (e.index, e.name.clone(), e.summary.clone())).collect())
+            .map(|b| b.iter().map(|e| (e.name.clone(), e.summary.clone())).collect())
             .unwrap_or_default();
 
-        cx.caption(pos2(48.0, 88.0), "FACTORY BANK A  ·  64 SINGLE PATCHES", INK);
-        let total_pages = 3usize; // 28 + 28 + 8 = 64
+        let has_imported = self
+            .imported_bank
+            .as_ref()
+            .is_some_and(|b| !b.patches.is_empty());
+        if !has_imported {
+            self.showing_imported_bank = false;
+        }
+
+        if let Some(ref bank) = self.imported_bank {
+            let user_lbl = format!("{} ({})", bank.title, bank.patches.len());
+            let opts = ["FACTORY BANK A (64)", user_lbl.as_str()];
+            if let Some(pick) = cx.selector(
+                pos2(48.0, 96.0),
+                &opts,
+                if self.showing_imported_bank { 1 } else { 0 },
+                11.5,
+                "prog-bank-sel",
+            ) {
+                self.showing_imported_bank = pick == 1;
+                self.prog_page = 0;
+                self.prog_sel = 0;
+            }
+        } else {
+            cx.caption(pos2(48.0, 88.0), "FACTORY BANK A  ·  64 SINGLE PATCHES", INK);
+        }
+
+        let entries: Vec<(String, String)> = if self.showing_imported_bank {
+            self.imported_bank
+                .as_ref()
+                .map(|b| {
+                    b.patches
+                        .iter()
+                        .map(|p| (p.name(), p.source_summary()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            bank_a
+        };
+
+        let per_col = 14usize;
+        let per_page = per_col * 2;
+        let total_pages = entries.len().div_ceil(per_page).max(1);
+        self.prog_page = self.prog_page.min(total_pages - 1);
+        if !entries.is_empty() {
+            self.prog_sel = self.prog_sel.min(entries.len() - 1);
+        } else {
+            self.prog_sel = 0;
+        }
+
         let pg_str = format!("‹  PAGE {} OF {}  ›", self.prog_page + 1, total_pages);
         let p_rect = cx.text(pos2(800.0, 96.0), Align2::RIGHT_CENTER, &pg_str, 12.0, INK2, true, 1.8);
         let l_hit = Rect::from_min_size(pos2(p_rect.min.x - 10.0, p_rect.min.y - 8.0), vec2(44.0, 32.0));
@@ -362,26 +449,31 @@ impl Gui {
             self.prog_page = (self.prog_page + 1) % total_pages;
         }
 
-        // Two-column 28-item list (matching Bluebox PROGRAMS screen!)
-        let per_col = 14usize;
-        let per_page = per_col * 2;
+        // Two-column 28-item list
         let start = self.prog_page * per_page;
-        let loaded_idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+        let loaded_idx = if self.showing_imported_bank {
+            self.imported_loaded_idx
+        } else if self.imported_loaded_idx.is_none() {
+            Some(self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize)
+        } else {
+            None
+        };
 
+        let mut click_load: Option<usize> = None;
         for row_i in 0..per_page {
             let idx = start + row_i;
-            if idx >= bank_a.len() {
+            if idx >= entries.len() {
                 break;
             }
-            let (_, ref name, ref summary) = bank_a[idx];
+            let (ref name, ref summary) = entries[idx];
             let col = row_i / per_col;
             let row = row_i % per_col;
             let x0 = 48.0 + col as f32 * 384.0;
             let y0 = 136.0 + row as f32 * 51.0;
             let cell = Rect::from_min_size(pos2(x0, y0), vec2(360.0, 44.0));
-            let resp = cx.ui.interact(cell, egui::Id::new(("prog-row", idx)), Sense::click());
+            let resp = cx.ui.interact(cell, egui::Id::new(("prog-row", self.showing_imported_bank, idx)), Sense::click());
             let is_sel = self.prog_sel == idx;
-            let is_loaded = loaded_idx == idx;
+            let is_loaded = loaded_idx == Some(idx);
 
             if is_sel {
                 cx.painter().rect_filled(cell, CornerRadius::same(2), black_alpha(0.08));
@@ -423,29 +515,68 @@ impl Gui {
             );
 
             if resp.clicked() {
-                self.prog_sel = idx;
+                click_load = Some(idx);
+            }
+        }
+
+        if let Some(idx) = click_load {
+            self.prog_sel = idx;
+            if self.showing_imported_bank {
+                if let Some(p) = self.imported_bank.as_ref().and_then(|b| b.patches.get(idx)).cloned() {
+                    self.imported_loaded_idx = Some(idx);
+                    self.apply_full_patch(p, true);
+                }
+            } else {
+                self.imported_loaded_idx = None;
                 self.shared.push_control(Control::LoadBankAPatch(idx as u8));
             }
         }
 
-        // Right-hand inspector column (matching Bluebox PROGRAMS right panel)
+        // Right-hand inspector column
         cx.vline(842.0, 88.0, TAB_BAR_Y - 24.0);
         let rx = 876.0;
-        cx.caption(pos2(rx, 92.0), "BANK A  ·  PROGRAM", MUTED);
-        cx.text(pos2(rx, 132.0), Align2::LEFT_TOP, &format!("A{:02}", self.prog_sel + 1), 84.0, INK, true, 2.0);
-        let sel_name = bank_a
+        let (bank_hdr, code_prefix) = if self.showing_imported_bank {
+            (
+                format!(
+                    "{}  ·  PROGRAM",
+                    self.imported_bank
+                        .as_ref()
+                        .map(|b| b.title.as_str())
+                        .unwrap_or("USER BANK")
+                ),
+                "U",
+            )
+        } else {
+            ("BANK A  ·  PROGRAM".to_string(), "A")
+        };
+        cx.caption(pos2(rx, 92.0), &bank_hdr, MUTED);
+        cx.text(pos2(rx, 132.0), Align2::LEFT_TOP, &format!("{code_prefix}{:02}", self.prog_sel + 1), 84.0, INK, true, 2.0);
+        let sel_name = entries
+            .get(self.prog_sel)
+            .map(|e| e.0.clone())
+            .unwrap_or_else(|| self.patch.name());
+        let sel_sum = entries
             .get(self.prog_sel)
             .map(|e| e.1.clone())
-            .unwrap_or_else(|| self.patch.name());
-        let sel_sum = bank_a
-            .get(self.prog_sel)
-            .map(|e| e.2.clone())
             .unwrap_or_else(|| self.patch.source_summary());
         cx.text(pos2(rx, 240.0), Align2::LEFT_TOP, &sel_name.to_uppercase(), 24.0, INK, false, 1.0);
         cx.text(pos2(rx, 274.0), Align2::LEFT_TOP, &sel_sum, 12.5, MUTED, true, 1.8);
 
         if cx.button(Rect::from_min_size(pos2(rx, 326.0), vec2(170.0, BUTTON_H)), "LOAD", true, "prog-load") {
-            self.shared.push_control(Control::LoadBankAPatch(self.prog_sel as u8));
+            if self.showing_imported_bank {
+                if let Some(p) = self
+                    .imported_bank
+                    .as_ref()
+                    .and_then(|b| b.patches.get(self.prog_sel))
+                    .cloned()
+                {
+                    self.imported_loaded_idx = Some(self.prog_sel);
+                    self.apply_full_patch(p, true);
+                }
+            } else {
+                self.imported_loaded_idx = None;
+                self.shared.push_control(Control::LoadBankAPatch(self.prog_sel as u8));
+            }
         }
         if cx.button(Rect::from_min_size(pos2(rx + 184.0, 326.0), vec2(170.0, BUTTON_H)), "INIT", false, "prog-init") {
             self.undo_stack.push(self.patch.clone());
@@ -455,12 +586,15 @@ impl Gui {
             let r = self.reference.clone();
             self.apply_full_patch(r, true);
         }
-        if cx.button(Rect::from_min_size(pos2(rx + 184.0, 376.0), vec2(170.0, BUTTON_H)), "IMPORT .SYX", false, "prog-imp-syx") {
+        if cx.button(Rect::from_min_size(pos2(rx + 184.0, 376.0), vec2(170.0, BUTTON_H)), "IMPORT BANK", false, "prog-imp-syx") {
             open_dialog(&self.pick, PickKind::ImportSysex, || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
-                        .set_title("Import Kawai K5000 Single Patch (.syx)")
-                        .add_filter("K5000 SysEx", &["syx", "SYX"])
+                        .set_title("Import K5000 Bank or Patch (.kaa, .ka1, .syx, .zip)")
+                        .add_filter(
+                            "K5000 Banks & Patches",
+                            &["kaa", "KAA", "ka1", "KA1", "syx", "SYX", "zip", "ZIP"],
+                        )
                         .pick_file(),
                 )
             });
@@ -510,7 +644,7 @@ impl Gui {
         cx.text(
             pos2(rx, 540.0),
             Align2::LEFT_TOP,
-            "Factory Bank A patches are read live from\nyour STMATE.SYS OS image. Every edit is\nsent as genuine K5000 SysEx straight into\nthe running FR30 CPU & K018/K015 silicon.\n\nEdits persist automatically in your DAW\nproject state, or export to standard .syx.",
+            "Factory Bank A patches are read live from\nyour STMATE.SYS OS image. Import native\n.KAA banks, .KA1 singles, .SYX dumps, or\n.ZIP archives to browse & play directly.\n\nEvery edit is sent as genuine K5000 SysEx\ninto the running FR30 & K018/K015 silicon.",
             12.5,
             INK2,
             false,

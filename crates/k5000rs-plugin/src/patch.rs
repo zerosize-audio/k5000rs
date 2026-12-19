@@ -674,14 +674,20 @@ impl SinglePatch {
         syx
     }
 
-    /// Parse a Kawai K5000 Single Tone `.syx` dump into a `SinglePatch`.
-    pub fn from_sysex_dump(data: &[u8]) -> Option<Self> {
-        if data.len() < 100 || data[0] != 0xF0 || data[1] != 0x40 {
+    /// Parse the raw K5000 Single Tone binary body (40-byte FX + 42-byte Common +
+    /// `n_src * 86`-byte Sources + `806`-byte Additive Kits for each additive source).
+    /// This exact binary layout is shared by native `.KA1` single files and the payload
+    /// inside a standard `.SYX` Single Tone dump.
+    pub fn from_raw_body(body: &[u8]) -> Option<Self> {
+        if body.len() < 40 + 42 + 86 {
             return None;
         }
-        // Standard K5000 single dump header is 9 bytes (`F0 40 ch 20 00 0A 00 bank prog`)
-        let body = &data[9..data.len() - 1];
-        if body.len() < 40 + 42 + 86 {
+        let n_src_raw = body[40 + 11];
+        if !(1..=6).contains(&n_src_raw) {
+            return None;
+        }
+        let n_src = n_src_raw as usize;
+        if body.len() < 82 + n_src * 86 {
             return None;
         }
         let mut p = Self::default();
@@ -700,12 +706,8 @@ impl SinglePatch {
         }
         p.fx.geq.copy_from_slice(&h[32..39]);
         p.common.raw.copy_from_slice(&body[40..82]);
-        let n_src = p.common.num_sources() as usize;
         let mut pos = 82usize;
         for s in 0..n_src {
-            if pos + 86 > body.len() {
-                break;
-            }
             p.sources[s].raw.copy_from_slice(&body[pos..pos + 86]);
             pos += 86;
         }
@@ -716,6 +718,134 @@ impl SinglePatch {
             }
         }
         Some(p)
+    }
+
+    /// Parse a native Kawai K5000 single patch (`.KA1`) file.
+    pub fn from_ka1(data: &[u8]) -> Option<Self> {
+        // Guard against misidentifying SysEx or KAA banks as KA1
+        if data.first() == Some(&0xF0) {
+            return None;
+        }
+        Self::from_raw_body(data)
+    }
+
+    /// Parse a Kawai K5000 Single Tone `.syx` dump into a `SinglePatch`.
+    pub fn from_sysex_dump(data: &[u8]) -> Option<Self> {
+        if data.len() < 100 || data[0] != 0xF0 || data[1] != 0x40 {
+            return None;
+        }
+        // Standard K5000 single dump header is 9 bytes (`F0 40 ch 20 00 0A 00 bank prog`)
+        let end = data.iter().position(|&b| b == 0xF7).unwrap_or(data.len() - 1);
+        if end <= 9 {
+            return None;
+        }
+        Self::from_raw_body(&data[9..end])
+    }
+
+    /// Parse all Kawai K5000 Single Tone dumps concatenated inside a `.syx` file.
+    pub fn parse_sysex_stream(data: &[u8]) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] == 0xF0 {
+                if let Some(rel_end) = data[i + 1..].iter().position(|&b| b == 0xF7) {
+                    let msg = &data[i..=i + 1 + rel_end];
+                    if let Some(p) = Self::from_sysex_dump(msg) {
+                        out.push(p);
+                    }
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Parse a native Kawai K5000 `.KAA` bank file (up to 128 Single patches).
+    ///
+    /// Layout:
+    /// - `0x0000..0x0E00`: 128 × 7 big-endian `u32` K5000 RAM pointers per patch slot:
+    ///   `[common_and_sources_ptr, add_kit_0_ptr .. add_kit_5_ptr]`
+    /// - `0x0E00..0x0E04`: bank RAM heap end pointer
+    /// - `0x0E04..`: packed patch headers (40-byte FX + 42-byte Common + `n_src * 86` Sources)
+    ///   and 806-byte Additive Kits referenced by each patch's slot-indexed pointers.
+    pub fn parse_kaa_bank(data: &[u8]) -> Vec<(usize, Self)> {
+        const TABLE_BYTES: usize = 128 * 7 * 4; // 0x0E00
+        const DATA_START: usize = TABLE_BYTES + 4; // 0x0E04
+        if data.len() < DATA_START + 82 + 86 {
+            return Vec::new();
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+        let mut min_ptr = u32::MAX;
+        for slot in 0..128 {
+            let p0 = read_u32(slot * 28);
+            if p0 != 0 && p0 < min_ptr {
+                min_ptr = p0;
+            }
+        }
+        if min_ptr == u32::MAX || (min_ptr as usize) < DATA_START {
+            return Vec::new();
+        }
+        let origin = min_ptr as usize - DATA_START;
+
+        let mut patches = Vec::new();
+        for slot in 0..128 {
+            let p0 = read_u32(slot * 28) as usize;
+            if p0 == 0 || p0 < origin {
+                continue;
+            }
+            let off = p0 - origin;
+            if off < DATA_START || off + 82 + 86 > data.len() {
+                continue;
+            }
+            let n_src_raw = data[off + 40 + 11];
+            if !(1..=6).contains(&n_src_raw) {
+                continue;
+            }
+            let n_src = n_src_raw as usize;
+            if off + 82 + n_src * 86 > data.len() {
+                continue;
+            }
+
+            let mut p = Self::default();
+            let h = &data[off..off + 40];
+            p.fx.algorithm = h[1] & 3;
+            p.fx.reverb_type = h[2].min(10);
+            p.fx.reverb_wet = h[3].min(100);
+            p.fx.reverb_p.copy_from_slice(&h[4..8]);
+            for i in 0..4 {
+                let o = 8 + i * 6;
+                p.fx.efx[i] = EfxSlot {
+                    fx_type: h[o].clamp(11, 47),
+                    depth: h[o + 1].min(100),
+                    p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
+                };
+            }
+            p.fx.geq.copy_from_slice(&h[32..39]);
+            p.common.raw.copy_from_slice(&data[off + 40..off + 82]);
+            for s in 0..n_src {
+                let soff = off + 82 + s * 86;
+                p.sources[s].raw.copy_from_slice(&data[soff..soff + 86]);
+            }
+            // Additive kit pointers in `.KAA` are directly slot-indexed (`ptrs[1 + s]`).
+            // Ignore any stale non-zero pointers on PCM or inactive slots (`s >= n_src`).
+            for s in 0..n_src {
+                if p.sources[s].is_additive() {
+                    let aptr = read_u32(slot * 28 + (1 + s) * 4) as usize;
+                    if aptr >= origin {
+                        let aoff = aptr - origin;
+                        if aoff >= DATA_START && aoff + 806 <= data.len() {
+                            p.add_kits[s] = AdditiveKit::from_rom_block(&data[aoff..aoff + 806]);
+                        }
+                    }
+                }
+            }
+            patches.push((slot, p));
+        }
+        patches
     }
 
     /// Generate only the 14-byte Kawai K5000 Single Parameter Change SysEx messages for
@@ -1009,6 +1139,145 @@ pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
     entries
 }
 
+/// An imported user bank (loaded from a `.KAA`, multi-patch `.SYX`, or `.ZIP` archive).
+#[derive(Debug, Clone)]
+pub struct ImportedBank {
+    pub title: String,
+    pub patches: Vec<SinglePatch>,
+}
+
+/// Result of importing a K5000 patch or bank file (`.kaa`, `.ka1`, `.syx`, or `.zip`).
+#[derive(Debug, Clone)]
+pub enum ImportedPatches {
+    Single(SinglePatch),
+    Bank(ImportedBank),
+}
+
+/// Parse a Kawai K5000 patch or bank from `.kaa`, `.ka1`, `.syx`, or `.zip` bytes.
+pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<ImportedPatches, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("IMPORTED")
+        .to_uppercase();
+
+    // 1. ZIP archive containing `.kaa`, `.ka1`, and/or `.syx` files
+    if ext == "zip" || bytes.starts_with(b"PK\x03\x04") {
+        let cursor = std::io::Cursor::new(bytes);
+        let mut archive =
+            zip::ZipArchive::new(cursor).map_err(|e| format!("INVALID ZIP ARCHIVE: {e}"))?;
+        let mut all_patches: Vec<SinglePatch> = Vec::new();
+        let mut kaa_title: Option<String> = None;
+
+        // First pass: prefer any `.kaa` bank inside the zip
+        for i in 0..archive.len() {
+            let Ok(mut entry) = archive.by_index(i) else { continue };
+            if entry.is_dir() {
+                continue;
+            }
+            let name_lower = entry.name().to_ascii_lowercase();
+            if name_lower.ends_with(".kaa") {
+                let mut buf = Vec::new();
+                if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                    let parsed = SinglePatch::parse_kaa_bank(&buf);
+                    if !parsed.is_empty() {
+                        kaa_title = std::path::Path::new(entry.name())
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_uppercase());
+                        all_patches.extend(parsed.into_iter().map(|(_, p)| p));
+                    }
+                }
+            }
+        }
+        // Second pass: collect `.ka1` and `.syx` files inside the zip if no `.kaa` found
+        if all_patches.is_empty() {
+            let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+            for i in 0..archive.len() {
+                let Ok(mut entry) = archive.by_index(i) else { continue };
+                if entry.is_dir() {
+                    continue;
+                }
+                let name = entry.name().to_string();
+                let low = name.to_ascii_lowercase();
+                if low.ends_with(".ka1") || low.ends_with(".syx") {
+                    let mut buf = Vec::new();
+                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                        entries.push((name, buf));
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            for (name, buf) in entries {
+                if name.to_ascii_lowercase().ends_with(".syx") {
+                    all_patches.extend(SinglePatch::parse_sysex_stream(&buf));
+                } else if let Some(p) = SinglePatch::from_ka1(&buf) {
+                    all_patches.push(p);
+                }
+            }
+        }
+        return match all_patches.len() {
+            0 => Err("NO VALID K5000 .KAA / .KA1 / .SYX PATCHES IN ZIP".into()),
+            1 => Ok(ImportedPatches::Single(all_patches.remove(0))),
+            _ => Ok(ImportedPatches::Bank(ImportedBank {
+                title: kaa_title.unwrap_or(stem),
+                patches: all_patches,
+            })),
+        };
+    }
+
+    // 2. Native `.KAA` bank file
+    if ext == "kaa" {
+        let parsed = SinglePatch::parse_kaa_bank(bytes);
+        if !parsed.is_empty() {
+            return Ok(ImportedPatches::Bank(ImportedBank {
+                title: stem,
+                patches: parsed.into_iter().map(|(_, p)| p).collect(),
+            }));
+        }
+        return Err("INVALID OR EMPTY K5000 .KAA BANK".into());
+    }
+
+    // 3. Standard `.SYX` single or multi-patch dump
+    if ext == "syx" || bytes.first() == Some(&0xF0) {
+        let mut parsed = SinglePatch::parse_sysex_stream(bytes);
+        return match parsed.len() {
+            0 => Err("INVALID K5000 .SYX FILE".into()),
+            1 => Ok(ImportedPatches::Single(parsed.remove(0))),
+            _ => Ok(ImportedPatches::Bank(ImportedBank {
+                title: stem,
+                patches: parsed,
+            })),
+        };
+    }
+
+    // 4. Native `.KA1` single patch (or content-sniffed fallback for `.kaa` / `.ka1`)
+    if ext == "ka1" {
+        if let Some(p) = SinglePatch::from_ka1(bytes) {
+            return Ok(ImportedPatches::Single(p));
+        }
+        return Err("INVALID K5000 .KA1 SINGLE PATCH".into());
+    }
+
+    // Content sniff fallback
+    let kaa = SinglePatch::parse_kaa_bank(bytes);
+    if !kaa.is_empty() {
+        return Ok(ImportedPatches::Bank(ImportedBank {
+            title: stem,
+            patches: kaa.into_iter().map(|(_, p)| p).collect(),
+        }));
+    }
+    if let Some(p) = SinglePatch::from_ka1(bytes) {
+        return Ok(ImportedPatches::Single(p));
+    }
+    Err("UNRECOGNISED K5000 FILE (USE .KAA, .KA1, .SYX OR .ZIP)".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1324,92 @@ mod tests {
         assert!(harm_env_msgs.iter().any(|m| m[8] == 0 && m[9] == 5 && m[10] == 8 && m[12] == 2));
         // Verify loop_mode=1 message for h=12 (field 8)
         assert!(harm_env_msgs.iter().any(|m| m[8] == 0 && m[9] == 12 && m[10] == 8 && m[12] == 1));
+    }
+
+    #[test]
+    fn ka1_and_kaa_bank_parse_slot_indexed_additive_kits_and_ignore_stale_ptrs() {
+        // Patch 0: 3 sources — src0=PCM(#397), src1=ADD(512), src2=PCM(#392)
+        let mut p0 = SinglePatch::default();
+        p0.set_name("AmbientK");
+        p0.common.raw[11] = 3;
+        p0.common.raw[12] = 0b0000_0111;
+        p0.sources[0].set_wave_id(397);
+        p0.sources[1].set_wave_id(512);
+        p0.sources[2].set_wave_id(392);
+        p0.add_kits[1].loud_harm[0] = 117;
+        p0.add_kits[1].loud_harm[7] = 88;
+        p0.add_kits[1].formant[64] = 99;
+
+        // Patch 1: 2 PCM sources (no additive), with a stale non-zero pointer in slot ptr[3]
+        let mut p1 = SinglePatch::default();
+        p1.set_name("AnaPad 1");
+        p1.common.raw[11] = 2;
+        p1.common.raw[12] = 0b0000_0011;
+        p1.sources[0].set_wave_id(396);
+        p1.sources[1].set_wave_id(396);
+
+        // Verify .KA1 round-trip (raw SysEx body without F0..prog / F7)
+        let syx0 = p0.to_sysex_dump();
+        let ka1_bytes = &syx0[9..syx0.len() - 1];
+        let parsed_ka1 = SinglePatch::from_ka1(ka1_bytes).expect("valid KA1");
+        assert_eq!(parsed_ka1.name(), "AmbientK");
+        assert_eq!(parsed_ka1.sources[0].wave_id(), 397);
+        assert!(parsed_ka1.sources[1].is_additive());
+        assert_eq!(parsed_ka1.add_kits[1].loud_harm[0], 117);
+        assert_eq!(parsed_ka1.add_kits[1].loud_harm[7], 88);
+        assert_eq!(parsed_ka1.add_kits[1].formant[64], 99);
+
+        // Build a genuine .KAA bank file matching K5000W RAM layout (0x0032407C base)
+        const BASE: u32 = 0x0032_407C;
+        const DATA_START: usize = 0x0E04;
+        let mut kaa = vec![0u8; DATA_START];
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        };
+        let to_ptr = |off: usize| BASE + (off - DATA_START) as u32;
+
+        // Slot 0: p0 header (40+42+3*86 = 340 bytes) + add_kits[1] (806 bytes)
+        let p0_off = kaa.len();
+        kaa.extend_from_slice(&ka1_bytes[..82 + 3 * 86]);
+        let p0_add1_off = kaa.len();
+        kaa.extend_from_slice(&p0.add_kits[1].to_rom_block());
+
+        // Slot 1: p1 header (40+42+2*86 = 254 bytes)
+        let syx1 = p1.to_sysex_dump();
+        let p1_body = &syx1[9..syx1.len() - 1];
+        let p1_off = kaa.len();
+        kaa.extend_from_slice(&p1_body[..82 + 2 * 86]);
+
+        let heap_end = to_ptr(kaa.len());
+        write_u32(&mut kaa, 0x0E00, heap_end);
+        // Slot 0 pointers: pt[0]=p0_off, pt[2]=p0_add1_off (slot-indexed for src 1!)
+        write_u32(&mut kaa, 0, to_ptr(p0_off));
+        write_u32(&mut kaa, 2 * 4, to_ptr(p0_add1_off));
+        // Slot 1 pointers: pt[0]=p1_off, plus stale ptr in pt[3] pointing to heap_end
+        write_u32(&mut kaa, 28, to_ptr(p1_off));
+        write_u32(&mut kaa, 28 + 3 * 4, heap_end);
+
+        let parsed = SinglePatch::parse_kaa_bank(&kaa);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, 0);
+        assert_eq!(parsed[0].1.name(), "AmbientK");
+        assert_eq!(parsed[0].1.sources[0].wave_id(), 397);
+        assert!(parsed[0].1.sources[1].is_additive());
+        assert_eq!(parsed[0].1.add_kits[1].loud_harm[0], 117);
+        assert_eq!(parsed[0].1.add_kits[1].formant[64], 99);
+        assert_eq!(parsed[1].0, 1);
+        assert_eq!(parsed[1].1.name(), "AnaPad 1");
+        assert_eq!(parsed[1].1.sources[0].wave_id(), 396);
+        assert_eq!(parsed[1].1.sources[1].wave_id(), 396);
+
+        // Verify import_patch_or_bank dispatch on .kaa
+        let imp = import_patch_or_bank(std::path::Path::new("pad1.kaa"), &kaa).expect("import kaa");
+        match imp {
+            ImportedPatches::Bank(b) => {
+                assert_eq!(b.title, "PAD1");
+                assert_eq!(b.patches.len(), 2);
+            }
+            _ => panic!("expected Bank for .kaa"),
+        }
     }
 }

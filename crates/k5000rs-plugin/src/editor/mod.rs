@@ -256,8 +256,11 @@ pub(crate) struct Gui {
     pub(crate) harm_loud: bool,        // false = Soft HC, true = Loud HC
     pub(crate) sel_harm: usize,    // 0..63 for per-harmonic envelope
     pub(crate) fx_slot: usize,     // 0..3 for EFX 1..4
-    pub(crate) prog_page: usize,   // 0..2 for 64 Bank A patches
-    pub(crate) prog_sel: usize,    // 0..63
+    pub(crate) prog_page: usize,   // 0..N for active bank
+    pub(crate) prog_sel: usize,    // selected slot in active bank
+    pub(crate) imported_bank: Option<crate::patch::ImportedBank>,
+    pub(crate) showing_imported_bank: bool,
+    pub(crate) imported_loaded_idx: Option<usize>,
     pub(crate) renaming: Option<String>,
 
     // Source PCM wave picker filter
@@ -322,6 +325,9 @@ impl Gui {
             fx_slot: 0,
             prog_page: 0,
             prog_sel: 0,
+            imported_bank: None,
+            showing_imported_bank: false,
+            imported_loaded_idx: None,
             renaming: None,
             wave_search: String::new(),
             wave_picker_open: false,
@@ -753,14 +759,30 @@ impl Gui {
                         }
                     }
                     PickKind::ImportSysex => match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            if let Some(p) = SinglePatch::from_sysex_dump(&bytes) {
+                        Ok(bytes) => match crate::patch::import_patch_or_bank(&path, &bytes) {
+                            Ok(crate::patch::ImportedPatches::Single(p)) => {
+                                let nm = p.name().to_uppercase();
                                 self.apply_full_patch(p, true);
-                                self.fw_msg = Some("IMPORTED .SYX SINGLE PATCH".into());
-                            } else {
-                                self.fw_msg = Some("INVALID K5000 SINGLE .SYX FILE".into());
+                                self.imported_loaded_idx = None;
+                                self.fw_msg = Some(format!("IMPORTED PATCH: {nm}"));
                             }
-                        }
+                            Ok(crate::patch::ImportedPatches::Bank(bank)) => {
+                                let count = bank.patches.len();
+                                let title = bank.title.clone();
+                                if let Some(first) = bank.patches.first().cloned() {
+                                    self.apply_full_patch(first, true);
+                                }
+                                self.imported_bank = Some(bank);
+                                self.showing_imported_bank = true;
+                                self.prog_page = 0;
+                                self.prog_sel = 0;
+                                self.imported_loaded_idx = Some(0);
+                                self.fw_msg = Some(format!("IMPORTED BANK: {title} ({count} PATCHES)"));
+                            }
+                            Err(err) => {
+                                self.fw_msg = Some(err);
+                            }
+                        },
                         Err(e) => self.fw_msg = Some(format!("READ ERROR: {e}")),
                     },
                     PickKind::ExportSysex => {
@@ -952,8 +974,14 @@ impl Gui {
 
         cx.text(pos2(36.0, y), Align2::LEFT_CENTER, "K5000RS", 16.0, INK, true, 5.0);
 
-        let prog_idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed);
-        let prog_str = format!("A·{:02}", prog_idx + 1);
+        let prog_str = if let (true, Some(idx)) =
+            (self.showing_imported_bank && self.imported_bank.is_some(), self.imported_loaded_idx)
+        {
+            format!("U·{:02}", idx + 1)
+        } else {
+            let prog_idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed);
+            format!("A·{:02}", prog_idx + 1)
+        };
         let r = cx.caption(pos2(190.0, y - 7.0), "PROG", MUTED);
         cx.text(pos2(r.max.x + 10.0, y), Align2::LEFT_CENTER, &prog_str, 17.0, INK, true, 1.5);
 
