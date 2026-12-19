@@ -12,11 +12,10 @@ homepage = "https://github.com/zerosize-audio/k5000rs"
 
 [package]
 name = "k5000-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Kawai K5000W hardware firmware emulator & additive synthesizer core"
 
 [dependencies]

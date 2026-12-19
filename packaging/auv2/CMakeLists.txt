@@ -11,7 +11,7 @@
 
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
-set(K5000RS_VERSION "0.1.0" CACHE STRING "Plugin bundle version (matches Cargo.toml)")
+set(K5000RS_VERSION "0.1.1" CACHE STRING "Plugin bundle version (matches Cargo.toml)")
 project(k5000rs-auv2 VERSION ${K5000RS_VERSION} LANGUAGES C CXX OBJC OBJCXX)
 
 set(K5000RS_CLAP "${CMAKE_CURRENT_SOURCE_DIR}/../../target/bundled/k5000rs.clap"
