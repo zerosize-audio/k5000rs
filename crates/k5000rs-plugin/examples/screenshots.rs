@@ -260,7 +260,7 @@ mod macos_screenshots {
                     flipped[dst..dst + row_bytes].copy_from_slice(&raw[src..src + row_bytes]);
                 }
                 // Force opaque alpha for clean PNG viewing
-                for px in flipped.chunks_exact_mut(4) {
+                for px in flipped.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
                 flipped

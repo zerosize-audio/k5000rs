@@ -1243,9 +1243,9 @@ impl Gui {
             "eq-flat",
         ) {
             let mut syx = Vec::with_capacity(7 * 14);
-            for b in 0..7 {
-                if self.patch.fx.geq[b] != 64 {
-                    self.patch.fx.geq[b] = 64;
+            for (b, slot) in self.patch.fx.geq.iter_mut().enumerate() {
+                if *slot != 64 {
+                    *slot = 64;
                     syx.extend_from_slice(&crate::patch::sysex_geq(b as u8, 64));
                 }
             }

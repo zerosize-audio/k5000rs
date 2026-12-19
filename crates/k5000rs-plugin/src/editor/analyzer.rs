@@ -391,10 +391,7 @@ impl AnalyzerState {
             let center = a0 + i;
             let lo = center.saturating_sub(4);
             let hi = (center + 4).min(n - 1);
-            let mut sum = 0.0f32;
-            for k in lo..=hi {
-                sum += self.mono[k];
-            }
+            let sum: f32 = self.mono[lo..=hi].iter().sum();
             let v = sum / (hi - lo + 1) as f32;
             self.scope_wave[i] = v;
             max_abs = max_abs.max(v.abs());

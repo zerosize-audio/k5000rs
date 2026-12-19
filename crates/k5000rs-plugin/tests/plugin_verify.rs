@@ -184,8 +184,9 @@ fn engine_boots_cc0_rom_plays_audio_edits_sysex_and_hot_rebuilds_custom_wav_rom(
     // 4. Send genuine live Kawai K5000 SysEx edits + ApplyFullPatch diff + DAW macro automation
     let before_patch = shared.active_patch.read().unwrap().clone();
     let mut rand_patch = before_patch.clone();
-    for s in 0..rand_patch.common.num_sources() as usize {
-        rand_patch.sources[s].set(src_idx::DCF_CUTOFF, 24);
+    let n_src = rand_patch.common.num_sources() as usize;
+    for src in rand_patch.sources.iter_mut().take(n_src) {
+        src.set(src_idx::DCF_CUTOFF, 24);
     }
     rand_patch.fx.reverb_wet = 77;
     assert!(

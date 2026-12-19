@@ -195,15 +195,11 @@ fn verify_cc0_rom_pcm_playback() {
         );
         bus.push_midi(&[0x90, 60, 100]);
         step_cycles(&mut cpu, &mut bus, 1_500_000);
-        for v in 0..8 {
-            if bus.synth.voices[v].active {
+        for (v, vc) in bus.synth.voices.iter().enumerate().take(8) {
+            if vc.active {
                 println!(
                     "  v{:02} add={} k015_pitch=[{:02X},{:02X}] freq={:.2}Hz",
-                    v,
-                    bus.synth.voices[v].is_additive,
-                    bus.synth.voices[v].k015_voice[0],
-                    bus.synth.voices[v].k015_voice[1],
-                    bus.synth.voices[v].freq_hz
+                    v, vc.is_additive, vc.k015_voice[0], vc.k015_voice[1], vc.freq_hz
                 );
             }
         }
@@ -342,8 +338,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
         bus.push_midi(&[0x90, 60, 110]);
         step_cycles(cpu, bus, 1_500_000);
         println!("=== {label} ===");
-        for v in 0..32 {
-            let vc = &bus.synth.voices[v];
+        for (v, vc) in bus.synth.voices.iter().enumerate().take(32) {
             if vc.active {
                 println!(
                     "  v{:02} add={} k015={:02X?} keyon[6..16]={:02X?} cut_hz={:6.0} q={:.2} dca={:.3} k018_r5=0x{:04X}",
@@ -413,8 +408,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
     bus.push_midi(&[0xB0, 74, 0]);
     step_cycles(&mut cpu, &mut bus, 1_500_000);
     println!("=== 4. Held note after MIDI CC 74 = 0 ===");
-    for v in 0..32 {
-        let vc = &bus.synth.voices[v];
+    for (v, vc) in bus.synth.voices.iter().enumerate().take(32) {
         if vc.active {
             println!(
                 "  v{:02} add={} k015={:02X?} cut_hz={:6.0} q={:.2}",
@@ -427,8 +421,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
     bus.push_midi(&[0xB0, 74, 127]);
     step_cycles(&mut cpu, &mut bus, 1_500_000);
     println!("=== 5. Held note after MIDI CC 74 = 127 ===");
-    for v in 0..32 {
-        let vc = &bus.synth.voices[v];
+    for (v, vc) in bus.synth.voices.iter().enumerate().take(32) {
         if vc.active {
             println!(
                 "  v{:02} add={} k015={:02X?} cut_hz={:6.0} q={:.2}",

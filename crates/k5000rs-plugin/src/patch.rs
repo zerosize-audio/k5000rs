@@ -570,7 +570,7 @@ impl AdditiveKit {
         kit.soft_harm.copy_from_slice(&block[37..101]);
         kit.loud_harm.copy_from_slice(&block[101..165]);
         kit.formant.copy_from_slice(&block[165..293]);
-        for h in 0..64 {
+        for (h, env) in kit.harm_env.iter_mut().enumerate() {
             let o = 293 + h * 8;
             let r1 = block[o] & 0x7F;
             let l1 = block[o + 1] & 0x3F;
@@ -581,7 +581,7 @@ impl AdditiveKit {
             let r4 = block[o + 6] & 0x7F;
             let l4 = block[o + 7] & 0x3F;
             let loop_mode = ((block[o + 3] >> 6) & 1) | (((block[o + 5] >> 6) & 1) << 1);
-            kit.harm_env[h] = HarmonicEnv {
+            *env = HarmonicEnv {
                 rate: [r1, r2, r3, r4],
                 level: [l1, l2, l3, l4],
                 loop_mode: loop_mode.min(2),
@@ -596,9 +596,8 @@ impl AdditiveKit {
         out[37..101].copy_from_slice(&self.soft_harm[..64]);
         out[101..165].copy_from_slice(&self.loud_harm[..64]);
         out[165..293].copy_from_slice(&self.formant[..128]);
-        for h in 0..64 {
+        for (h, &e) in self.harm_env.iter().enumerate() {
             let o = 293 + h * 8;
-            let e = self.harm_env[h];
             let lp = e.loop_mode.min(2);
             out[o] = e.rate[0] & 0x7F;
             out[o + 1] = e.level[0] & 0x3F;
@@ -653,8 +652,8 @@ impl SinglePatch {
         let n = self.common.num_sources() as usize;
         let mut add = 0;
         let mut pcm = 0;
-        for s in 0..n {
-            if self.sources[s].is_additive() {
+        for src in self.sources.iter().take(n) {
+            if src.is_additive() {
                 add += 1;
             } else {
                 pcm += 1;
@@ -678,9 +677,9 @@ impl SinglePatch {
         self.fx.reverb_type = h[2].min(10);
         self.fx.reverb_wet = h[3].min(100);
         self.fx.reverb_p.copy_from_slice(&h[4..8]);
-        for i in 0..4 {
+        for (i, slot) in self.fx.efx.iter_mut().enumerate() {
             let o = 8 + i * 6;
-            self.fx.efx[i] = EfxSlot {
+            *slot = EfxSlot {
                 fx_type: h[o].clamp(11, 47),
                 depth: h[o + 1].min(100),
                 p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
@@ -694,11 +693,9 @@ impl SinglePatch {
             .copy_from_slice(&work_ram[ACTIVE_COMMON_WRAM_OFF..ACTIVE_COMMON_WRAM_OFF + 42]);
 
         // Sources 0..5 (6 * 86 bytes @ 0x5250E)
-        for s in 0..6 {
+        for (s, src) in self.sources.iter_mut().enumerate().take(6) {
             let off = ACTIVE_SOURCES_WRAM_OFF + s * 86;
-            self.sources[s]
-                .raw
-                .copy_from_slice(&work_ram[off..off + 86]);
+            src.raw.copy_from_slice(&work_ram[off..off + 86]);
         }
     }
 
@@ -712,17 +709,17 @@ impl SinglePatch {
         fx_bytes[2] = self.fx.reverb_type.min(10);
         fx_bytes[3] = self.fx.reverb_wet.min(100);
         fx_bytes[4..8].copy_from_slice(&self.fx.reverb_p);
-        for i in 0..4 {
+        for (i, efx) in self.fx.efx.iter().enumerate() {
             let o = 8 + i * 6;
-            fx_bytes[o] = self.fx.efx[i].fx_type.clamp(11, 47);
-            fx_bytes[o + 1] = self.fx.efx[i].depth.min(100);
-            fx_bytes[o + 2..o + 6].copy_from_slice(&self.fx.efx[i].p);
+            fx_bytes[o] = efx.fx_type.clamp(11, 47);
+            fx_bytes[o + 1] = efx.depth.min(100);
+            fx_bytes[o + 2..o + 6].copy_from_slice(&efx.p);
         }
         fx_bytes[32..39].copy_from_slice(&self.fx.geq);
         body.extend_from_slice(&fx_bytes);
         body.extend_from_slice(&self.common.raw[..42]);
-        for s in 0..n_src {
-            body.extend_from_slice(&self.sources[s].raw[..86]);
+        for src in self.sources.iter().take(n_src) {
+            body.extend_from_slice(&src.raw[..86]);
         }
         // Mask all SysEx payload bytes to 7-bit before checksum & framing
         for b in &mut body[1..] {
@@ -771,9 +768,9 @@ impl SinglePatch {
         p.fx.reverb_type = h[2].min(10);
         p.fx.reverb_wet = h[3].min(100);
         p.fx.reverb_p.copy_from_slice(&h[4..8]);
-        for i in 0..4 {
+        for (i, slot) in p.fx.efx.iter_mut().enumerate() {
             let o = 8 + i * 6;
-            p.fx.efx[i] = EfxSlot {
+            *slot = EfxSlot {
                 fx_type: h[o].clamp(11, 47),
                 depth: h[o + 1].min(100),
                 p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
@@ -782,8 +779,8 @@ impl SinglePatch {
         p.fx.geq.copy_from_slice(&h[32..39]);
         p.common.raw.copy_from_slice(&body[40..82]);
         let mut pos = 82usize;
-        for s in 0..n_src {
-            p.sources[s].raw.copy_from_slice(&body[pos..pos + 86]);
+        for src in p.sources.iter_mut().take(n_src) {
+            src.raw.copy_from_slice(&body[pos..pos + 86]);
             pos += 86;
         }
         for s in 0..n_src {
@@ -899,9 +896,9 @@ impl SinglePatch {
             p.fx.reverb_type = h[2].min(10);
             p.fx.reverb_wet = h[3].min(100);
             p.fx.reverb_p.copy_from_slice(&h[4..8]);
-            for i in 0..4 {
+            for (i, efx_slot) in p.fx.efx.iter_mut().enumerate() {
                 let o = 8 + i * 6;
-                p.fx.efx[i] = EfxSlot {
+                *efx_slot = EfxSlot {
                     fx_type: h[o].clamp(11, 47),
                     depth: h[o + 1].min(100),
                     p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
@@ -909,9 +906,9 @@ impl SinglePatch {
             }
             p.fx.geq.copy_from_slice(&h[32..39]);
             p.common.raw.copy_from_slice(&data[off + 40..off + 82]);
-            for s in 0..n_src {
+            for (s, src) in p.sources.iter_mut().enumerate().take(n_src) {
                 let soff = off + 82 + s * 86;
-                p.sources[s].raw.copy_from_slice(&data[soff..soff + 86]);
+                src.raw.copy_from_slice(&data[soff..soff + 86]);
             }
             // Additive kit pointers in `.KAA` are directly slot-indexed (`ptrs[1 + s]`).
             // Ignore any stale non-zero pointers on PCM or inactive slots (`s >= n_src`).
@@ -1057,48 +1054,46 @@ impl SinglePatch {
         out.extend_from_slice(&sysex_fx_alg(self.fx.algorithm));
         out.extend_from_slice(&sysex_reverb(0, self.fx.reverb_type));
         out.extend_from_slice(&sysex_reverb(1, self.fx.reverb_wet));
-        for i in 0..4 {
-            out.extend_from_slice(&sysex_reverb((i + 2) as u8, self.fx.reverb_p[i]));
+        for (i, &rp) in self.fx.reverb_p.iter().enumerate() {
+            out.extend_from_slice(&sysex_reverb((i + 2) as u8, rp));
         }
-        for slot in 0..4 {
-            let e = self.fx.efx[slot];
+        for (slot, &e) in self.fx.efx.iter().enumerate() {
             out.extend_from_slice(&sysex_efx(slot as u8, 0, e.fx_type));
             out.extend_from_slice(&sysex_efx(slot as u8, 1, e.depth));
-            for p in 0..4 {
-                out.extend_from_slice(&sysex_efx(slot as u8, (p + 2) as u8, e.p[p]));
+            for (p, &ep) in e.p.iter().enumerate() {
+                out.extend_from_slice(&sysex_efx(slot as u8, (p + 2) as u8, ep));
             }
         }
-        for b in 0..7 {
-            out.extend_from_slice(&sysex_geq(b as u8, self.fx.geq[b]));
+        for (b, &gb) in self.fx.geq.iter().enumerate() {
+            out.extend_from_slice(&sysex_geq(b as u8, gb));
         }
         // Common
-        for i in 0..42 {
-            out.extend_from_slice(&sysex_common(i as u8, self.common.raw[i]));
+        for (i, &cb) in self.common.raw.iter().enumerate() {
+            out.extend_from_slice(&sysex_common(i as u8, cb));
         }
         // Sources + Additive Kits
         let n_src = self.common.num_sources() as usize;
         for s in 0..n_src {
             out.extend_from_slice(&sysex_source_wave(s as u8, self.sources[s].wave_id()));
-            for idx in 0..86 {
+            for (idx, &sb) in self.sources[s].raw.iter().enumerate() {
                 if idx == src_idx::WAVE_MSB || idx == src_idx::WAVE_LSB {
                     continue;
                 }
-                out.extend_from_slice(&sysex_source(s as u8, idx as u8, self.sources[s].raw[idx]));
+                out.extend_from_slice(&sysex_source(s as u8, idx as u8, sb));
             }
             if self.sources[s].is_additive() {
                 let kit = &self.add_kits[s];
-                for i in 0..36 {
-                    out.extend_from_slice(&sysex_add_common(s as u8, i as u8, kit.params[i]));
+                for (i, &kp) in kit.params.iter().enumerate() {
+                    out.extend_from_slice(&sysex_add_common(s as u8, i as u8, kp));
                 }
                 for h in 0..64 {
                     out.extend_from_slice(&sysex_soft_harm(s as u8, h as u8, kit.soft_harm[h]));
                     out.extend_from_slice(&sysex_loud_harm(s as u8, h as u8, kit.loud_harm[h]));
                 }
-                for b in 0..128 {
-                    out.extend_from_slice(&sysex_formant(s as u8, b as u8, kit.formant[b]));
+                for (b, &fb) in kit.formant.iter().enumerate() {
+                    out.extend_from_slice(&sysex_formant(s as u8, b as u8, fb));
                 }
-                for h in 0..64 {
-                    let e = kit.harm_env[h];
+                for (h, &e) in kit.harm_env.iter().enumerate() {
                     for stg in 0..4 {
                         out.extend_from_slice(&sysex_harm_env(
                             s as u8,
@@ -1238,9 +1233,9 @@ pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
         p.fx.reverb_type = h[2].min(10);
         p.fx.reverb_wet = h[3].min(100);
         p.fx.reverb_p.copy_from_slice(&h[4..8]);
-        for i in 0..4 {
+        for (i, slot) in p.fx.efx.iter_mut().enumerate() {
             let o = 8 + i * 6;
-            p.fx.efx[i] = EfxSlot {
+            *slot = EfxSlot {
                 fx_type: h[o].clamp(11, 47),
                 depth: h[o + 1].min(100),
                 p: [h[o + 2], h[o + 3], h[o + 4], h[o + 5]],
@@ -1252,12 +1247,12 @@ pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
         p.common.raw.copy_from_slice(&firmware[pos..pos + 42]);
         let mut cur = pos + 42;
         let mut add_sources = Vec::new();
-        for s in 0..num_src {
+        for (s, src) in p.sources.iter_mut().enumerate().take(num_src) {
             if cur + 86 > firmware.len() {
                 break;
             }
-            p.sources[s].raw.copy_from_slice(&firmware[cur..cur + 86]);
-            if p.sources[s].is_additive() {
+            src.raw.copy_from_slice(&firmware[cur..cur + 86]);
+            if src.is_additive() {
                 add_sources.push(s);
             }
             cur += 86;

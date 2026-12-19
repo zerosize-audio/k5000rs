@@ -445,9 +445,9 @@ impl Gui {
         let v = val & 0x7F;
         let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
         let mut syx = Vec::with_capacity(n_src * 14);
-        for s in 0..n_src {
-            if idx < 86 && self.patch.sources[s].raw[idx] != v {
-                self.patch.sources[s].raw[idx] = v;
+        for (s, src) in self.patch.sources.iter_mut().enumerate().take(n_src) {
+            if idx < 86 && src.raw[idx] != v {
+                src.raw[idx] = v;
                 syx.extend_from_slice(&sysex_source(s as u8, idx as u8, v));
             }
         }

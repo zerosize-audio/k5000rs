@@ -805,8 +805,8 @@ fn worker_main(
                         send_sysex_drained(cpu, bus, &syx);
                         bus.push_midi(&[0xB0, 74, v]);
                         if let Ok(mut ap) = shared.active_patch.write() {
-                            for s in 0..num_src as usize {
-                                ap.sources[s].set(src_idx::DCF_CUTOFF, v);
+                            for src in ap.sources.iter_mut().take(num_src as usize) {
+                                src.set(src_idx::DCF_CUTOFF, v);
                             }
                         }
                         sent = true;
@@ -831,8 +831,8 @@ fn worker_main(
                         send_sysex_drained(cpu, bus, &syx);
                         bus.push_midi(&[0xB0, 71, (v as u16 * 127 / 7) as u8]);
                         if let Ok(mut ap) = shared.active_patch.write() {
-                            for s in 0..num_src as usize {
-                                ap.sources[s].set(src_idx::DCF_RESONANCE, v);
+                            for src in ap.sources.iter_mut().take(num_src as usize) {
+                                src.set(src_idx::DCF_RESONANCE, v);
                             }
                         }
                         sent = true;
@@ -889,8 +889,8 @@ fn worker_main(
                         send_sysex_drained(cpu, bus, &syx);
                         bus.push_midi(&[0xB0, 73, v]);
                         if let Ok(mut ap) = shared.active_patch.write() {
-                            for s in 0..num_src as usize {
-                                ap.sources[s].set(src_idx::DCA_ATK_TIME, v);
+                            for src in ap.sources.iter_mut().take(num_src as usize) {
+                                src.set(src_idx::DCA_ATK_TIME, v);
                             }
                         }
                         sent = true;
@@ -910,8 +910,8 @@ fn worker_main(
                         send_sysex_drained(cpu, bus, &syx);
                         bus.push_midi(&[0xB0, 75, v]);
                         if let Ok(mut ap) = shared.active_patch.write() {
-                            for s in 0..num_src as usize {
-                                ap.sources[s].set(src_idx::DCA_D1_TIME, v);
+                            for src in ap.sources.iter_mut().take(num_src as usize) {
+                                src.set(src_idx::DCA_D1_TIME, v);
                             }
                         }
                         sent = true;
@@ -931,8 +931,8 @@ fn worker_main(
                         send_sysex_drained(cpu, bus, &syx);
                         bus.push_midi(&[0xB0, 72, v]);
                         if let Ok(mut ap) = shared.active_patch.write() {
-                            for s in 0..num_src as usize {
-                                ap.sources[s].set(src_idx::DCA_REL_TIME, v);
+                            for src in ap.sources.iter_mut().take(num_src as usize) {
+                                src.set(src_idx::DCA_REL_TIME, v);
                             }
                         }
                         sent = true;

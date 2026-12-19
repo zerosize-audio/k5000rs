@@ -298,8 +298,7 @@ impl Gui {
             self.undo_stack.push(self.patch.clone());
             let cur = self.patch.add_kits[s].harm_env[self.sel_harm];
             let mut syx = Vec::with_capacity(64 * 9 * 14);
-            for hi in 0..64 {
-                let dst = &mut self.patch.add_kits[s].harm_env[hi];
+            for (hi, dst) in self.patch.add_kits[s].harm_env.iter_mut().enumerate() {
                 for stg in 0..4 {
                     let r = cur.rate[stg] & 0x7F;
                     if dst.rate[stg] != r {
@@ -804,9 +803,9 @@ impl Gui {
 
         // Draw 128-band filled area + crisp pitch-black polyline
         let mut pts = Vec::with_capacity(128);
-        for b in 0..128usize {
+        for (b, &band_val) in self.patch.add_kits[s].formant.iter().enumerate() {
             let x = inner.min.x + (b as f32 + 0.5) * band_w;
-            let v = self.patch.add_kits[s].formant[b] as f32 / 127.0;
+            let v = band_val as f32 / 127.0;
             let y = inner.max.y - v * inner.height();
             pts.push(pos2(x, y));
             cx.painter().line_segment(

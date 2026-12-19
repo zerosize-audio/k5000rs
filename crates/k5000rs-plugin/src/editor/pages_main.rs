@@ -619,10 +619,10 @@ impl Gui {
             if (sc == 0 || sc == 3) && is_add {
                 // Smooth resonant Formant Filter curve + bias
                 let mut prev = next.add_kits[s].formant[0] as i32;
-                for b in 0..128 {
-                    let tgt = nudge(&mut self.rng, next.add_kits[s].formant[b], 8, 127) as i32;
+                for band in &mut next.add_kits[s].formant {
+                    let tgt = nudge(&mut self.rng, *band, 8, 127) as i32;
                     prev = (prev * 3 + tgt) / 4;
-                    next.add_kits[s].formant[b] = prev.clamp(0, 127) as u8;
+                    *band = prev.clamp(0, 127) as u8;
                 }
                 next.add_kits[s].params[add_idx::FF_BIAS] = nudge(
                     &mut self.rng,
@@ -687,8 +687,8 @@ impl Gui {
             next.fx.reverb_wet = nudge(&mut self.rng, next.fx.reverb_wet, 10, 85);
             next.fx.efx[0].depth = nudge(&mut self.rng, next.fx.efx[0].depth, 0, 90);
             next.fx.efx[1].depth = nudge(&mut self.rng, next.fx.efx[1].depth, 0, 90);
-            for b in 0..7 {
-                next.fx.geq[b] = nudge(&mut self.rng, next.fx.geq[b], 59, 69);
+            for band in &mut next.fx.geq {
+                *band = nudge(&mut self.rng, *band, 59, 69);
             }
         }
 
@@ -1071,8 +1071,7 @@ impl Gui {
                 self.renaming = None;
                 self.patch.set_name(&new_name);
                 let mut syx = Vec::with_capacity(8 * 14);
-                for i in 0..8 {
-                    let b = self.patch.common.raw[i];
+                for (i, &b) in self.patch.common.raw.iter().enumerate().take(8) {
                     syx.extend_from_slice(&crate::patch::sysex_common(i as u8, b));
                 }
                 self.shared.push_control(Control::SendSysex(syx));
