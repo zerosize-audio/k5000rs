@@ -376,6 +376,11 @@ impl Vst3Plugin for K5000Plugin {
 
 nih_export_clap!(K5000Plugin);
 
+#[allow(
+    unknown_lints,
+    semicolon_in_expressions_from_macros,
+    semicolon_in_expressions_from_non_local_macros
+)]
 mod vst3_export {
     use super::K5000Plugin;
     use nih_plug::nih_export_vst3;

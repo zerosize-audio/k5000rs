@@ -195,10 +195,14 @@ jobs:
           version="${{ needs.plan.outputs.version }}"
           (cd dist && sha256sum *.zip > SHA256SUMS.txt)
           notes=".github/release-notes/v$version.md"
+          args=()
           if [[ -f "$notes" ]]; then
-            set -- --notes-file "$notes"
+            args+=(--notes-file "$notes")
           else
-            set -- --generate-notes
+            args+=(--generate-notes)
+          fi
+          if [[ "$version" == 0.* || "$version" == *-* ]]; then
+            args+=(--prerelease)
           fi
           gh release create "v$version" dist/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "k5000rs $version" "$@"
+            --target "$GITHUB_SHA" --title "k5000rs $version" "${args[@]}"
