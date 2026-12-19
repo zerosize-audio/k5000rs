@@ -216,6 +216,7 @@ impl Plugin for K5000Plugin {
         context: &mut impl InitContext<Self>,
     ) -> bool {
         self.host_rate = buffer_config.sample_rate.max(8_000.0);
+        self.shared.analyzer.set_sample_rate(self.host_rate);
         self.resampler = StereoResampler::new(self.host_rate as f64);
         self.offline = buffer_config.process_mode == ProcessMode::Offline;
         self.shared.offline.store(self.offline, Ordering::Release);
@@ -331,12 +332,15 @@ impl Plugin for K5000Plugin {
         for mut channel_samples in buffer.iter_samples() {
             let gain = master_gain.smoothed.next();
             let (l, r) = resampler.next_frame(|| pull_frame(engine_opt.as_mut(), shared, offline));
+            let ol = (l * gain).clamp(-2.0, 2.0);
+            let or = (r * gain).clamp(-2.0, 2.0);
+            shared.analyzer.push(ol, or);
             let mut it = channel_samples.iter_mut();
             if let Some(out_l) = it.next() {
-                *out_l = (l * gain).clamp(-2.0, 2.0);
+                *out_l = ol;
             }
             if let Some(out_r) = it.next() {
-                *out_r = (r * gain).clamp(-2.0, 2.0);
+                *out_r = or;
             }
         }
 

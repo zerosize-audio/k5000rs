@@ -14,6 +14,7 @@
     clippy::too_many_lines
 )]
 
+mod analyzer;
 mod pages_additive;
 mod pages_main;
 mod pages_rom_setup;
@@ -43,9 +44,9 @@ use crate::os_files::{
 };
 use crate::params::K5000Params;
 use crate::patch::{
-    add_idx, src_idx, sysex_add_common, sysex_common, sysex_efx, sysex_formant, sysex_fx_alg,
-    sysex_geq, sysex_harm_env, sysex_loud_harm, sysex_reverb, sysex_soft_harm, sysex_source,
-    sysex_source_wave, SinglePatch,
+    add_idx, note_name, src_idx, sysex_add_common, sysex_common, sysex_efx, sysex_formant,
+    sysex_fx_alg, sysex_geq, sysex_harm_env, sysex_loud_harm, sysex_reverb, sysex_soft_harm,
+    sysex_source, sysex_source_wave, SinglePatch,
 };
 use crate::scale;
 
@@ -113,6 +114,7 @@ pub enum Page {
     Amp,
     Mod,
     Fx,
+    Analyzer,
     Rom,
     Setup,
 }
@@ -129,6 +131,7 @@ impl Page {
             Self::Amp => BgView::Amp,
             Self::Mod => BgView::Mod,
             Self::Fx => BgView::Fx,
+            Self::Analyzer => BgView::Analyzer,
             Self::Rom => BgView::Rom,
             Self::Setup => BgView::Setup,
         }
@@ -145,13 +148,14 @@ impl Page {
             Self::Amp => "amp",
             Self::Mod => "mod",
             Self::Fx => "fx",
+            Self::Analyzer => "analyzer",
             Self::Rom => "rom",
             Self::Setup => "setup",
         }
     }
 }
 
-pub const PAGES: [(Page, &str); 11] = [
+pub const PAGES: [(Page, &str); 12] = [
     (Page::Home, "HOME"),
     (Page::Programs, "PROGRAMS"),
     (Page::Source, "SOURCE"),
@@ -161,6 +165,7 @@ pub const PAGES: [(Page, &str); 11] = [
     (Page::Amp, "AMP"),
     (Page::Mod, "MOD"),
     (Page::Fx, "FX"),
+    (Page::Analyzer, "ANALYZER"),
     (Page::Rom, "ROM"),
     (Page::Setup, "SETUP"),
 ];
@@ -280,8 +285,9 @@ pub(crate) struct Gui {
     pub(crate) fw_msg: Option<String>,
     pub(crate) pick: Arc<Mutex<Option<(PickKind, PickFuture)>>>,
 
-    // 3D background & timing
+    // 3D background, live analyzer & timing
     pub(crate) bg3d: Bg3d,
+    pub(crate) analyzer: analyzer::AnalyzerState,
     pub(crate) rng: Rng,
     pub(crate) last_interaction: Option<Instant>,
     pub(crate) last_pointer_pos: Option<Pos2>,
@@ -333,6 +339,7 @@ impl Gui {
             fw_msg: None,
             pick: Arc::default(),
             bg3d: Bg3d::new(bg_anim),
+            analyzer: analyzer::AnalyzerState::new(),
             rng: Rng::new(),
             last_interaction: None,
             last_pointer_pos: None,
@@ -855,7 +862,7 @@ impl Gui {
         let moved = pointer_pos != self.last_pointer_pos;
         self.last_pointer_pos = pointer_pos;
         let now = Instant::now();
-        if has_input || moved || page_changed || ctx.dragged_id().is_some() {
+        if has_input || moved || page_changed || ctx.dragged_id().is_some() || has_inline_edit(ctx) {
             self.last_interaction = Some(now);
             return true;
         }
@@ -865,6 +872,9 @@ impl Gui {
 
     pub(crate) fn frame(&mut self, ctx: &egui::Context, setter: Option<&ParamSetter>) {
         let prev_page = self.page;
+        let prev_src = self.src;
+        let prev_prog = self.prog_sel;
+        let prev_wave_picker = self.wave_picker_open;
         self.sync_from_engine();
         self.update_bg3d(ctx);
         let state = self.params.editor_state.clone();
@@ -892,6 +902,7 @@ impl Gui {
                     Page::Amp => self.page_amp(&mut cx),
                     Page::Mod => self.page_mod(&mut cx),
                     Page::Fx => self.page_fx(&mut cx),
+                    Page::Analyzer => self.page_analyzer(&mut cx),
                     Page::Rom => self.page_rom(&mut cx),
                     Page::Setup => self.page_setup(&mut cx),
                 }
@@ -901,6 +912,9 @@ impl Gui {
             });
 
         let page_changed = self.page != prev_page;
+        if page_changed || self.src != prev_src || self.prog_sel != prev_prog || (self.wave_picker_open && !prev_wave_picker) {
+            clear_inline_edit(ctx);
+        }
         if page_changed {
             self.bg3d.set_view(self.page.bg_view());
             self.wave_picker_open = false;
@@ -916,7 +930,10 @@ impl Gui {
             }
         }
         let active = self.detect_active_interaction(ctx, page_changed);
-        if self.bg3d.is_visible() {
+        let live_analyzer = self.page == Page::Analyzer && !self.analyzer.frozen;
+        if live_analyzer {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.bg3d.is_visible() {
             if active || self.bg3d.is_transitioning() {
                 ctx.request_repaint();
             } else {
@@ -970,6 +987,7 @@ impl Gui {
 
         // Header action buttons (right-aligned, matching Bluebox layout)
         if cx.button(Rect::from_min_size(pos2(834.0, top), vec2(66.0, BUTTON_H)), "INIT", false, "hdr-init") {
+            clear_inline_edit(cx.ui.ctx());
             self.undo_stack.push(self.patch.clone());
             self.apply_full_patch(SinglePatch::init_patch(), false);
         }
@@ -1003,12 +1021,12 @@ impl Gui {
         cx.painter().line_segment([pos2(12.0, bar_top), pos2(W - 12.0, bar_top)], st(1.0, line_ink(0.35)));
 
         let n = PAGES.len() as f32;
-        let span = W - 80.0;
+        let span = W - 64.0;
         let step = span / n;
         let y = (bar_top + H - 12.0) * 0.5 + 3.0;
 
         for (i, &(page, label)) in PAGES.iter().enumerate() {
-            let x = 40.0 + step * (i as f32 + 0.5);
+            let x = 32.0 + step * (i as f32 + 0.5);
             let active = self.page == page;
             let hit = Rect::from_center_size(pos2(x, y), vec2(step - 4.0, 48.0));
             let resp = cx.ui.interact(hit, egui::Id::new(("tab", i)), Sense::click());
@@ -1022,7 +1040,7 @@ impl Gui {
             if active {
                 cx.painter().circle_filled(pos2(x, bar_top + 14.0), 3.6, ACCENT);
             }
-            cx.text(pos2(x, y + 4.0), Align2::CENTER_CENTER, label, 12.5, col, true, 2.2);
+            cx.text(pos2(x, y + 4.0), Align2::CENTER_CENTER, label, 12.0, col, true, 1.8);
             if resp.clicked() {
                 self.page = page;
             }
@@ -1070,6 +1088,200 @@ fn draw_background(cx: &Cx, bg3d: &Bg3d) {
     // Outer architectural blueprint hairline frame (12px inset, below 60px header)
     let frame = Rect::from_min_max(pos2(12.0, HEADER), pos2(W - 12.0, H - 12.0));
     cx.painter().rect_stroke(frame, CornerRadius::same(4), st(1.0, line_ink(0.38)), StrokeKind::Inside);
+}
+
+// --------------------------------------------------------------------------- Typed Value Entry (Bluebox-Synchronised)
+
+/// The value being typed in after a double-click: one at a time, in egui temp memory under [`ENTRY`].
+#[derive(Clone, Debug)]
+struct Entry {
+    /// Control the value is typed for.
+    key: egui::Id,
+    text: String,
+    /// The last Enter picked nothing: the text shows red until edited.
+    bad: bool,
+    /// The field has yet to take focus: no loss of focus closes it this frame.
+    fresh: bool,
+}
+
+const ENTRY: &str = "value-entry";
+
+/// High-contrast red on Satin Silver (`#D6DAE0`) for unrecognised typed text.
+const BAD: Color32 = Color32::from_rgb(0xC6, 0x1F, 0x1F);
+
+pub(crate) fn has_inline_edit(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.data.get_temp::<Option<Entry>>(egui::Id::new(ENTRY)).flatten().is_some())
+}
+
+pub(crate) fn clear_inline_edit(ctx: &egui::Context) {
+    ctx.memory_mut(|m| m.data.insert_temp::<Option<Entry>>(egui::Id::new(ENTRY), None));
+}
+
+fn norm_label(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
+}
+
+fn strip_unit(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(x) = t.strip_suffix('%') {
+        x.trim()
+    } else if t.len() >= 2 && t[t.len() - 2..].eq_ignore_ascii_case("DB") {
+        t[..t.len() - 2].trim()
+    } else {
+        t
+    }
+}
+
+fn name_part(l: &str) -> &str {
+    let end = l.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+    if end > 0 && end < l.len() && l.as_bytes()[end] == b' ' {
+        l[end..].trim_start()
+    } else {
+        l
+    }
+}
+
+/// General label-inverting parser (identical rules to Bluebox's `table::parse`):
+/// 1. Normalise (trim, drop trailing `%`/`dB`, collapse whitespace, uppercase).
+/// 2. Exact label match wins first.
+/// 3. Number: round to nearest integer; whole-number labels win over labels ending in a number
+///    (or starting with a number like `5 SRC`); nearest wins so out-of-range input clamps.
+/// 4. Unique prefix match (`tri` -> `Triangle`, ambiguous prefixes return `None`).
+#[must_use]
+pub(crate) fn parse_label_range(
+    lo: i32,
+    hi: i32,
+    text: &str,
+    format: impl Fn(i32) -> String,
+) -> Option<i32> {
+    let typed = norm_label(strip_unit(text));
+    if typed.is_empty() {
+        return None;
+    }
+    let labels: Vec<(i32, String)> = (lo..=hi)
+        .map(|v| (v, norm_label(strip_unit(&format(v)))))
+        .collect();
+    if let Some((v, _)) = labels.iter().find(|(_, l)| *l == typed || name_part(l) == typed) {
+        return Some(*v);
+    }
+    if let Ok(x) = typed.replace(' ', "").parse::<f64>() {
+        if x.is_finite() {
+            let n = x.round();
+            let whole = |l: &str| l.parse::<i32>().ok();
+            let tail = |l: &str| {
+                let start = l.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+                if start < l.len() {
+                    l[start..].parse::<i32>().ok()
+                } else {
+                    None
+                }
+            };
+            let lead = |l: &str| {
+                let end = l.find(|c: char| !c.is_ascii_digit()).unwrap_or(l.len());
+                if end > 0 && end < l.len() && l.as_bytes()[end] == b' ' {
+                    l[..end].parse::<i32>().ok()
+                } else {
+                    None
+                }
+            };
+            for read in [whole, tail, lead] {
+                let nearest = labels
+                    .iter()
+                    .filter_map(|(v, l)| read(l).map(|k| (*v, f64::from(k))))
+                    .min_by(|a, b| (a.1 - n).abs().total_cmp(&(b.1 - n).abs()));
+                if let Some((v, _)) = nearest {
+                    return Some(v);
+                }
+            }
+            return None;
+        }
+    }
+    let mut starts = labels
+        .iter()
+        .filter(|(_, l)| l.starts_with(&typed) || name_part(l).starts_with(&typed));
+    match (starts.next(), starts.next()) {
+        (Some((v, _)), None) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Label parser for MIDI note controls (`C-1..G9`, optional `0 = TRACK`).
+/// Accepts note names (including enharmonic flats like `Bb2`), `TRACK`/`OFF`, unique prefixes,
+/// and raw MIDI numbers (`0..=127` clamped to `lo..=hi`).
+#[must_use]
+pub(crate) fn parse_midi_note_range(
+    lo: i32,
+    hi: i32,
+    zero_is_track: bool,
+    text: &str,
+) -> Option<i32> {
+    let typed = norm_label(text);
+    if typed.is_empty() {
+        return None;
+    }
+    if zero_is_track && matches!(typed.as_str(), "TRACK" | "TRK" | "OFF" | "NONE" | "-") {
+        return Some(0.clamp(lo, hi));
+    }
+    if let Ok(x) = typed.replace(' ', "").parse::<f64>() {
+        if x.is_finite() {
+            return Some((x.round() as i32).clamp(lo, hi));
+        }
+    }
+    // Try musical note name (including sharps and flats, e.g. C4, F#3, Bb2, C-1)
+    let mut chars = typed.chars().peekable();
+    if let Some(base) = match chars.next() {
+        Some('C') => Some(0),
+        Some('D') => Some(2),
+        Some('E') => Some(4),
+        Some('F') => Some(5),
+        Some('G') => Some(7),
+        Some('A') => Some(9),
+        Some('B') => Some(11),
+        _ => None,
+    } {
+        let acc = match chars.peek().copied() {
+            Some('#' | '♯') => {
+                chars.next();
+                1
+            }
+            Some('B' | '♭') => {
+                chars.next();
+                -1
+            }
+            _ => 0,
+        };
+        let rest: String = chars.collect();
+        if let Ok(oct) = rest.trim().parse::<i32>() {
+            let midi = (oct + 1) * 12 + base + acc;
+            return Some(midi.clamp(lo, hi));
+        }
+    }
+    // Fall back to unique prefix across the labels (e.g. "tr" -> TRACK)
+    let fmt = |v: i32| {
+        if zero_is_track && v == 0 {
+            "TRACK".to_string()
+        } else {
+            note_name(v.clamp(0, 127) as u8)
+        }
+    };
+    let mut starts = (lo..=hi).filter(|&v| norm_label(&fmt(v)).starts_with(&typed));
+    match (starts.next(), starts.next()) {
+        (Some(v), None) => Some(v),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_dial_value(value: i32, min: i32, max: i32, bipolar: bool) -> String {
+    if bipolar {
+        let signed = value - (min + max) / 2;
+        if signed > 0 {
+            format!("+{signed}")
+        } else {
+            format!("{signed}")
+        }
+    } else {
+        format!("{value}")
+    }
 }
 
 // --------------------------------------------------------------------------- Drawing Context & Reusable Widgets
@@ -1270,8 +1482,118 @@ impl Cx<'_> {
         out
     }
 
+    /// Whether Alt (Option) is held: Alt-click resets a control to its reference/default value.
+    pub(crate) fn alt(&self) -> bool {
+        self.ui.input(|i| i.modifiers.alt)
+    }
+
+    /// Shared typed-value field (Bluebox-synchronised).
+    /// `open` = `Some(displayed_text)` on the double-click frame opens a framed Foreground field
+    /// (at least 76 × 30 pt, monospace, centred, text selected). Enter reads with `read`; unrecognised
+    /// text turns red and keeps the field open; Escape or clicking elsewhere cancels cleanly.
+    pub(crate) fn entry(
+        &mut self,
+        key: egui::Id,
+        open: Option<String>,
+        at: Rect,
+        read: impl Fn(&str) -> Option<i32>,
+    ) -> Option<i32> {
+        let slot = egui::Id::new(ENTRY);
+        let mut state = self
+            .ui
+            .memory(|m| m.data.get_temp::<Option<Entry>>(slot))
+            .flatten();
+        if let Some(text) = open {
+            state = Some(Entry {
+                key,
+                text,
+                bad: false,
+                fresh: true,
+            });
+            self.ui.ctx().request_repaint();
+        }
+        let mut e = state.filter(|e| e.key == key)?;
+        let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
+        let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
+        let mut ui = self
+            .ui
+            .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
+        ui.painter()
+            .rect_filled(field.expand(2.0), CornerRadius::same(3), BG);
+        let edit_id = key.with((ENTRY, "edit"));
+        let before = e.text.clone();
+        let resp = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut e.text)
+                .id(edit_id)
+                .font(FontId::monospace(16.0))
+                .text_color(if e.bad { BAD } else { INK })
+                .horizontal_align(egui::Align::Center)
+                .char_limit(16)
+                .frame(true),
+        );
+        if e.text != before {
+            e.bad = false;
+        }
+        let was_fresh = e.fresh;
+        if e.fresh {
+            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(e.text.chars().count()),
+                )));
+                st.store(ui.ctx(), edit_id);
+            }
+            resp.request_focus();
+            e.fresh = false;
+            ui.ctx().request_repaint();
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut picked, mut keep) = (None, true);
+        if enter {
+            picked = read(&e.text);
+            if picked.is_some() {
+                keep = false;
+            } else {
+                e.bad = true;
+                e.fresh = true; // re-focus & re-select next frame
+                ui.ctx().request_repaint();
+            }
+        } else if escape || (!was_fresh && !resp.has_focus()) {
+            keep = false;
+        }
+        if !keep {
+            ui.ctx().request_repaint();
+        }
+        self.ui
+            .memory_mut(|m| m.data.insert_temp(slot, keep.then_some(e)));
+        picked
+    }
+
+    /// For press-to-set controls (sliders, GEQ bars): on the double-click frame, returns the value
+    /// captured before the first press so the control can restore it before opening [`Cx::entry`].
+    pub(crate) fn before_press(&self, resp: &egui::Response, v: i32) -> Option<i32> {
+        let id = resp.id.with("before-press");
+        let (pressed, now) = self.ui.input(|i| (i.pointer.primary_pressed(), i.time));
+        if pressed && resp.hovered() {
+            let last = self.ui.memory(|m| m.data.get_temp::<(i32, f64)>(id));
+            if last.is_none_or(|(_, t)| now - t > 0.3) {
+                self.ui.memory_mut(|m| m.data.insert_temp(id, (v, now)));
+            }
+        }
+        if resp.double_clicked() {
+            self.ui
+                .memory(|m| m.data.get_temp::<(i32, f64)>(id))
+                .map(|(v, _)| v)
+        } else {
+            None
+        }
+    }
+
     /// Crisp circular architectural rotary dial (matching Bluebox's iconic ring + active arc + rim dot!).
-    /// Returns `Some(new_val)` whenever dragged, scrolled, or double-clicked to reset.
+    /// Double-click opens the shared typed-value field; Alt/Option+Click resets to `default_val`
+    /// (loaded program reference value for patch parameters).
     pub(crate) fn dial(
         &mut self,
         center: Pos2,
@@ -1286,8 +1608,125 @@ impl Cx<'_> {
         display_override: Option<&str>,
         id: &str,
     ) -> Option<i32> {
+        if let Some(ov) = display_override {
+            self.dial_custom(
+                center,
+                radius,
+                label,
+                sub_top,
+                value,
+                min,
+                max,
+                default_val,
+                bipolar,
+                ov,
+                |t| parse_label_range(min, max, t, |v| format_dial_value(v, min, max, bipolar)),
+                id,
+            )
+        } else {
+            let disp = format_dial_value(value, min, max, bipolar);
+            self.dial_custom(
+                center,
+                radius,
+                label,
+                sub_top,
+                value,
+                min,
+                max,
+                default_val,
+                bipolar,
+                &disp,
+                |t| parse_label_range(min, max, t, |v| format_dial_value(v, min, max, bipolar)),
+                id,
+            )
+        }
+    }
+
+    /// Rotary dial with a label formatter for every value in `min..=max` (e.g. `ENV LOOP` word dial).
+    pub(crate) fn dial_with_labels(
+        &mut self,
+        center: Pos2,
+        radius: f32,
+        label: &str,
+        sub_top: Option<&str>,
+        value: i32,
+        min: i32,
+        max: i32,
+        default_val: i32,
+        bipolar: bool,
+        format_fn: impl Fn(i32) -> String,
+        id: &str,
+    ) -> Option<i32> {
+        let disp = format_fn(value);
+        self.dial_custom(
+            center,
+            radius,
+            label,
+            sub_top,
+            value,
+            min,
+            max,
+            default_val,
+            bipolar,
+            &disp,
+            |t| parse_label_range(min, max, t, &format_fn),
+            id,
+        )
+    }
+
+    /// Rotary dial for a MIDI note parameter (e.g. `FIXED KEY`: `0 = TRACK`, `1..108 = note_name`).
+    pub(crate) fn dial_midi(
+        &mut self,
+        center: Pos2,
+        radius: f32,
+        label: &str,
+        sub_top: Option<&str>,
+        value: i32,
+        min: i32,
+        max: i32,
+        default_val: i32,
+        zero_is_track: bool,
+        id: &str,
+    ) -> Option<i32> {
+        let disp = if zero_is_track && value == 0 {
+            "TRACK".to_string()
+        } else {
+            note_name(value.clamp(0, 127) as u8)
+        };
+        self.dial_custom(
+            center,
+            radius,
+            label,
+            sub_top,
+            value,
+            min,
+            max,
+            default_val,
+            false,
+            &disp,
+            |t| parse_midi_note_range(min, max, zero_is_track, t),
+            id,
+        )
+    }
+
+    fn dial_custom(
+        &mut self,
+        center: Pos2,
+        radius: f32,
+        label: &str,
+        sub_top: Option<&str>,
+        value: i32,
+        min: i32,
+        max: i32,
+        default_val: i32,
+        bipolar: bool,
+        val_str: &str,
+        read: impl Fn(&str) -> Option<i32>,
+        id: &str,
+    ) -> Option<i32> {
+        let key = egui::Id::new(id);
         let hit = Rect::from_center_size(center, vec2(radius * 2.25, radius * 2.25));
-        let resp = self.ui.interact(hit, egui::Id::new(id), Sense::click_and_drag());
+        let resp = self.ui.interact(hit, key, Sense::click_and_drag());
 
         let norm = if max > min {
             ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
@@ -1310,7 +1749,8 @@ impl Cx<'_> {
         }
 
         // Base thin circle ring (black hairline on silver)
-        let ring_col = if resp.hovered() || resp.dragged() {
+        let dragging = resp.dragged_by(egui::PointerButton::Primary);
+        let ring_col = if resp.hovered() || dragging {
             INK
         } else {
             line_ink(0.48)
@@ -1344,18 +1784,16 @@ impl Cx<'_> {
 
         // Outer rim indicator dot
         let dot_pos = pos2(center.x + a_val.cos() * radius, center.y + a_val.sin() * radius);
-        let dot_col = if resp.dragged() { ACCENT } else if changed { INK } else { INK2 };
+        let dot_col = if dragging {
+            ACCENT
+        } else if changed {
+            INK
+        } else {
+            INK2
+        };
         self.painter().circle_filled(dot_pos, if radius >= 42.0 { 4.2 } else { 3.3 }, dot_col);
 
         // Value text inside circle
-        let val_str = if let Some(s) = display_override {
-            s.to_string()
-        } else if bipolar {
-            let signed = value - (min + max) / 2;
-            if signed > 0 { format!("+{signed}") } else { format!("{signed}") }
-        } else {
-            format!("{value}")
-        };
         let font_sz = if val_str.len() > 5 {
             (radius * 0.28).max(10.5)
         } else if radius >= 44.0 {
@@ -1368,7 +1806,7 @@ impl Cx<'_> {
         self.text(
             center + vec2(0.0, font_sz * CAP_DROP),
             Align2::CENTER_CENTER,
-            &val_str,
+            val_str,
             font_sz,
             INK,
             true,
@@ -1381,21 +1819,29 @@ impl Cx<'_> {
             Align2::CENTER_CENTER,
             label,
             if radius >= 40.0 { 11.5 } else { 10.5 },
-            if resp.hovered() || resp.dragged() { INK } else { INK2 },
+            if resp.hovered() || dragging { INK } else { INK2 },
             true,
             1.8,
         );
 
-        // Interaction: vertical drag, scroll wheel, double-click reset
-        if resp.double_clicked() && value != default_val {
-            return Some(default_val);
+        // Shared Foreground typed-value entry on double-click
+        let open = resp.double_clicked().then(|| val_str.to_string());
+        let entry_rect = Rect::from_center_size(center, vec2(radius * 1.7, 30.0));
+        if let Some(typed_v) = self.entry(key, open, entry_rect, read) {
+            return (typed_v != value).then_some(typed_v);
         }
-        if resp.dragged() {
+
+        // Alt/Option-click resets to default_val (loaded program value on patch controls)
+        if resp.clicked() && self.alt() {
+            return (value != default_val).then_some(default_val);
+        }
+
+        // Primary vertical drag (Shift = fine) or scroll wheel
+        if dragging {
             let dy = -resp.drag_delta().y;
             let span = (max - min).max(1) as f32;
             let fine = if self.ui.input(|i| i.modifiers.shift) { 0.25 } else { 1.0 };
             let delta = dy * fine * (span / 140.0).max(0.25);
-            // Accumulate fractional drag smoothly in egui temp memory
             let mem_id = egui::Id::new((id, "drag_acc"));
             let prev_f = self.ui.memory(|m| m.data.get_temp::<f32>(mem_id)).unwrap_or(value as f32);
             let next_f = (prev_f + delta).clamp(min as f32, max as f32);
@@ -1421,8 +1867,63 @@ impl Cx<'_> {
         None
     }
 
-    /// Minimal inline stepper (`‹ VALUE ›`), returning `Some(new_val)` on click or scroll.
+    /// Inline stepper (`‹ VALUE ›`) with double-click typed entry (works for BOTH numeric and named
+    /// list values via `format_fn`) and Alt/Option+Click reset to `default_val`.
     pub(crate) fn stepper(
+        &mut self,
+        pos: Pos2,
+        width: f32,
+        label: &str,
+        value: i32,
+        min: i32,
+        max: i32,
+        default_val: i32,
+        format_fn: impl Fn(i32) -> String,
+        id: &str,
+    ) -> Option<i32> {
+        let val_str = format_fn(value);
+        self.stepper_custom(
+            pos,
+            width,
+            label,
+            &val_str,
+            value,
+            min,
+            max,
+            default_val,
+            |t| parse_label_range(min, max, t, &format_fn),
+            id,
+        )
+    }
+
+    /// Inline stepper for MIDI note parameters (`ZONE LOW` / `ZONE HIGH`).
+    pub(crate) fn stepper_midi(
+        &mut self,
+        pos: Pos2,
+        width: f32,
+        label: &str,
+        value: i32,
+        min: i32,
+        max: i32,
+        default_val: i32,
+        id: &str,
+    ) -> Option<i32> {
+        let val_str = note_name(value.clamp(0, 127) as u8);
+        self.stepper_custom(
+            pos,
+            width,
+            label,
+            &val_str,
+            value,
+            min,
+            max,
+            default_val,
+            |t| parse_midi_note_range(min, max, false, t),
+            id,
+        )
+    }
+
+    fn stepper_custom(
         &mut self,
         pos: Pos2,
         width: f32,
@@ -1431,6 +1932,8 @@ impl Cx<'_> {
         value: i32,
         min: i32,
         max: i32,
+        default_val: i32,
+        read: impl Fn(&str) -> Option<i32>,
         id: &str,
     ) -> Option<i32> {
         if !label.is_empty() {
@@ -1459,6 +1962,17 @@ impl Cx<'_> {
             0.8,
         );
 
+        // Shared Foreground typed-value entry on double-click
+        let open = mr.double_clicked().then(|| value_text.to_string());
+        if let Some(typed_v) = self.entry(egui::Id::new((id, "entry")), open, mid_r, read) {
+            return (typed_v != value).then_some(typed_v);
+        }
+
+        // Alt/Option-click resets to default_val (loaded program value on patch controls)
+        if mr.clicked() && self.alt() {
+            return (value != default_val).then_some(default_val);
+        }
+
         let mut next = value;
         if lr.clicked() {
             next = (value - 1).clamp(min, max);
@@ -1473,21 +1987,70 @@ impl Cx<'_> {
         (next != value).then_some(next)
     }
 
-    /// Horizontal slider bar (`0.0..1.0`) matching Bluebox's home AMOUNT slider.
-    pub(crate) fn slider_h(&mut self, pos: Pos2, width: f32, val: f32, id: &str) -> Option<f32> {
+    /// Horizontal percentage slider (`0.0..1.0`) with `before_press` double-click restoration,
+    /// shared Foreground typed entry on both track & `%` readout, scroll ±1%, and Alt-click reset.
+    pub(crate) fn slider_h_pct(
+        &mut self,
+        pos: Pos2,
+        width: f32,
+        val: f32,
+        default_val: f32,
+        readout_x: f32,
+        id: &str,
+    ) -> Option<f32> {
+        let pct = (val.clamp(0.0, 1.0) * 100.0).round() as i32;
         let hit = Rect::from_min_size(pos2(pos.x, pos.y - 12.0), vec2(width, 24.0));
         let resp = self.ui.interact(hit, egui::Id::new(id), Sense::click_and_drag());
         let x_fill = pos.x + val.clamp(0.0, 1.0) * width;
         self.painter().line_segment([pos, pos2(pos.x + width, pos.y)], st(1.5, line_ink(0.32)));
         self.painter().line_segment([pos, pos2(x_fill, pos.y)], st(2.2, ACCENT));
         self.painter().circle_filled(pos2(x_fill, pos.y), 5.0, INK);
-        if resp.clicked() || resp.dragged() {
+
+        let readout_r = Rect::from_min_size(pos2(readout_x - 4.0, pos.y - 12.0), vec2(58.0, 24.0));
+        let lbl_resp = self.ui.interact(readout_r, egui::Id::new((id, "lbl")), Sense::click());
+        self.text(
+            pos2(readout_x, pos.y),
+            Align2::LEFT_CENTER,
+            &format!("{pct}%"),
+            14.0,
+            if lbl_resp.hovered() { ACCENT } else { INK },
+            true,
+            1.0,
+        );
+
+        let before = self.before_press(&resp, pct);
+        let mut out = None;
+        if let Some(b) = before {
+            out = Some(b as f32 / 100.0);
+        } else if (resp.clicked() || lbl_resp.clicked()) && self.alt() {
+            if (val - default_val).abs() > 1e-4 {
+                out = Some(default_val);
+            }
+        } else if (resp.clicked() || resp.dragged_by(egui::PointerButton::Primary)) && !self.alt() {
             if let Some(p) = resp.interact_pointer_pos() {
-                let n = ((p.x - pos.x) / width).clamp(0.0, 1.0);
-                return Some(n);
+                out = Some(((p.x - pos.x) / width).clamp(0.0, 1.0));
+            }
+        } else if resp.hovered() || lbl_resp.hovered() {
+            let sc = self.ui.input(|i| i.raw_scroll_delta.y);
+            if sc.abs() > 0.5 {
+                let next_pct = (pct + if sc > 0.0 { 1 } else { -1 }).clamp(0, 100);
+                if next_pct != pct {
+                    out = Some(next_pct as f32 / 100.0);
+                }
             }
         }
-        None
+
+        let open_val = before.or_else(|| lbl_resp.double_clicked().then_some(pct));
+        let open = open_val.map(|p| format!("{p}%"));
+        if let Some(typed_pct) = self.entry(
+            egui::Id::new((id, "entry")),
+            open,
+            readout_r,
+            |t| parse_label_range(0, 100, t, |v| format!("{v}%")),
+        ) {
+            out = Some(typed_pct as f32 / 100.0);
+        }
+        out
     }
 
     /// Draw a clean dot-matrix drafting background inside a plot rectangle (matching Bluebox).
@@ -1607,5 +2170,250 @@ pub mod snapshot {
         pub fn ctx(&self) -> &egui::Context {
             &self.ctx
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patch::{
+        efx_name, reverb_name, AM_NAMES, ASSIGN_SRC_NAMES, EFFECT_PATH_NAMES, HARM_LOOP_NAMES,
+        MACRO_PARAM_NAMES, MOD_DEST_NAMES, PAN_TYPE_NAMES, POLY_MODE_NAMES, VELO_SW_NAMES,
+    };
+
+    #[test]
+    fn every_label_parses_back_to_its_first_value() {
+        let check_list = |names: &[&str]| {
+            let hi = (names.len() - 1) as i32;
+            let fmt = |v: i32| names[v as usize].to_string();
+            for v in 0..=hi {
+                let lbl = fmt(v);
+                let first = (0..=hi).find(|&w| fmt(w).eq_ignore_ascii_case(&lbl));
+                assert_eq!(parse_label_range(0, hi, &lbl, &fmt), first, "{lbl:?}");
+                assert_eq!(parse_label_range(0, hi, &lbl.to_lowercase(), &fmt), first);
+            }
+        };
+        check_list(&AM_NAMES);
+        check_list(&PAN_TYPE_NAMES);
+        check_list(&VELO_SW_NAMES);
+        check_list(&EFFECT_PATH_NAMES);
+        check_list(&POLY_MODE_NAMES);
+        check_list(&HARM_LOOP_NAMES);
+        check_list(&ASSIGN_SRC_NAMES);
+        check_list(&MOD_DEST_NAMES);
+        check_list(&MACRO_PARAM_NAMES);
+
+        // EFX 11..47 & Reverb 0..10
+        let efx_fmt = |v: i32| format!("{:02}  {}", v, efx_name(v as u8).to_uppercase());
+        for v in 11..=47 {
+            let lbl = efx_fmt(v);
+            assert_eq!(parse_label_range(11, 47, &lbl, efx_fmt), Some(v));
+            assert_eq!(parse_label_range(11, 47, &lbl.to_lowercase(), efx_fmt), Some(v));
+        }
+        let rev_fmt = |v: i32| format!("{:02}  {}", v + 1, reverb_name(v as u8).to_uppercase());
+        for v in 0..=10 {
+            let lbl = rev_fmt(v);
+            assert_eq!(parse_label_range(0, 10, &lbl, rev_fmt), Some(v));
+            assert_eq!(parse_label_range(0, 10, &lbl.to_lowercase(), rev_fmt), Some(v));
+        }
+
+        // MIDI notes C-1..G9 & FIXED KEY (0 = TRACK)
+        for v in 0..=127 {
+            let lbl = note_name(v as u8);
+            assert_eq!(parse_midi_note_range(0, 127, false, &lbl), Some(v));
+            assert_eq!(parse_midi_note_range(0, 127, false, &lbl.to_lowercase()), Some(v));
+        }
+        assert_eq!(parse_midi_note_range(0, 108, true, "TRACK"), Some(0));
+        assert_eq!(parse_midi_note_range(0, 108, true, "tr"), Some(0));
+    }
+
+    #[test]
+    fn numbers_clamping_prefixes_and_ambiguity_match_bluebox() {
+        // Bipolar signed (COARSE 40..88 center 64)
+        let bip = |v: i32| format_dial_value(v, 40, 88, true);
+        assert_eq!(parse_label_range(40, 88, "0", bip), Some(64));
+        assert_eq!(parse_label_range(40, 88, "-12", bip), Some(52));
+        assert_eq!(parse_label_range(40, 88, "+24", bip), Some(88));
+        assert_eq!(parse_label_range(40, 88, "500", bip), Some(88));
+        assert_eq!(parse_label_range(40, 88, "-500", bip), Some(40));
+        assert_eq!(parse_label_range(40, 88, "12.6", bip), Some(77));
+        assert_eq!(parse_label_range(40, 88, "loud", bip), None);
+
+        // Tail/lead numeric labels: CURVE 1..12, HARM 01..64, 1..6 SRC
+        assert_eq!(parse_label_range(0, 11, "5", |v| format!("CURVE {}", v + 1)), Some(4));
+        assert_eq!(parse_label_range(0, 11, "99", |v| format!("CURVE {}", v + 1)), Some(11));
+        assert_eq!(parse_label_range(0, 63, "16", |v| format!("HARM {:02}", v + 1)), Some(15));
+        assert_eq!(parse_label_range(1, 6, "4", |v| format!("{v} SRC")), Some(4));
+
+        // GEQ dB (-6..+6 -> 58..70) and percent (0..100%)
+        let geq_fmt = |v: i32| format!("{:+}dB", v - 64);
+        assert_eq!(parse_label_range(58, 70, "-3dB", geq_fmt), Some(61));
+        assert_eq!(parse_label_range(58, 70, "+6", geq_fmt), Some(70));
+        assert_eq!(parse_label_range(58, 70, "-20", geq_fmt), Some(58));
+        assert_eq!(parse_label_range(0, 100, "35%", |v| format!("{v}%")), Some(35));
+
+        // Unique prefix vs ambiguous prefix on word lists
+        let loop_fmt = |v: i32| HARM_LOOP_NAMES[v as usize].to_string();
+        assert_eq!(parse_label_range(0, 2, "o", loop_fmt), Some(0));
+        assert_eq!(parse_label_range(0, 2, "loop 2", loop_fmt), Some(2));
+        assert_eq!(parse_label_range(0, 2, "loop", loop_fmt), None); // ambiguous Loop 1 vs Loop 2
+
+        let rev_fmt = |v: i32| format!("{:02}  {}", v + 1, reverb_name(v as u8).to_uppercase());
+        assert_eq!(parse_label_range(0, 10, "rev", rev_fmt), Some(9)); // Reverse
+        assert_eq!(parse_label_range(0, 10, "h", rev_fmt), None); // ambiguous Hall 1 / Hall 2 / Hall 3
+
+        // MIDI note flats + numbers
+        assert_eq!(parse_midi_note_range(0, 127, false, "Bb2"), Some(46));
+        assert_eq!(parse_midi_note_range(0, 127, false, "F#3"), Some(54));
+        assert_eq!(parse_midi_note_range(0, 127, false, "60"), Some(60));
+    }
+
+    #[test]
+    fn bluebox_entry_dial_stepper_slider_and_alt_reset() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let dial_c = pos2(100.0, 100.0);
+        let step_p = pos2(220.0, 100.0);
+        let step_mid = pos2(220.0 + 90.0, 101.0);
+        let slider_p = pos2(50.0, 220.0);
+        let readout_c = pos2(224.0, 220.0);
+
+        let mut time = 0.0_f64;
+        let run = |t: &mut f64,
+                   events: Vec<egui::Event>,
+                   mods: egui::Modifiers,
+                   dial_v: &mut i32,
+                   step_v: &mut i32,
+                   slider_v: &mut f32| {
+            *t += 0.02;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                time: Some(*t),
+                modifiers: mods,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let mut cx = Cx { ui, setter: None };
+                    if let Some(v) = cx.dial(dial_c, 44.0, "CUTOFF", None, *dial_v, 0, 127, 105, false, None, "t-dial") {
+                        *dial_v = v;
+                    }
+                    if let Some(v) = cx.stepper(
+                        step_p,
+                        180.0,
+                        "REVERB",
+                        *step_v,
+                        0,
+                        10,
+                        3,
+                        |v| format!("{:02}  {}", v + 1, reverb_name(v as u8).to_uppercase()),
+                        "t-step",
+                    ) {
+                        *step_v = v;
+                    }
+                    if let Some(v) = cx.slider_h_pct(slider_p, 140.0, *slider_v, 0.25, 204.0, "t-slider") {
+                        *slider_v = v;
+                    }
+                });
+            });
+        };
+
+        let press = |pos: Pos2, pressed: bool, mods: egui::Modifiers| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: mods,
+        };
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let (mut dv, mut sv, mut av) = (50, 0, 0.25);
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+
+        // 1. Double-click dial -> opens field without changing value; type "42" + Enter sets 42
+        run(&mut time, vec![egui::Event::PointerMoved(dial_c)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        for _ in 0..2 {
+            run(&mut time, vec![press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        }
+        assert!(has_inline_edit(&ctx));
+        assert_eq!(dv, 50);
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![egui::Event::Text("42".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert_eq!(dv, 42);
+        assert!(!has_inline_edit(&ctx));
+
+        // 2. Bad text ("loud") + Enter -> stays open, value unchanged; Escape closes it
+        time += 0.5;
+        for _ in 0..2 {
+            run(&mut time, vec![press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        }
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![egui::Event::Text("loud".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert_eq!(dv, 42);
+        assert!(has_inline_edit(&ctx), "bad text must keep the field open");
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![key(egui::Key::Escape)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert_eq!(dv, 42);
+        assert!(!has_inline_edit(&ctx));
+
+        // 3. Clicking elsewhere cancels (leaves value unchanged)
+        time += 0.5;
+        for _ in 0..2 {
+            run(&mut time, vec![press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        }
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![egui::Event::Text("99".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        let away = pos2(450.0, 350.0);
+        run(&mut time, vec![egui::Event::PointerMoved(away), press(away, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![press(away, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert_eq!(dv, 42, "clicking elsewhere must cancel, not commit");
+        assert!(!has_inline_edit(&ctx));
+
+        // 4. Plain click doesn't reset; Alt-click resets dial to reference/default (105)
+        time += 0.5;
+        run(&mut time, vec![egui::Event::PointerMoved(dial_c), press(dial_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![press(dial_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert_eq!(dv, 42);
+        time += 0.5;
+        run(&mut time, vec![press(dial_c, true, egui::Modifiers::ALT)], egui::Modifiers::ALT, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![press(dial_c, false, egui::Modifiers::ALT)], egui::Modifiers::ALT, &mut dv, &mut sv, &mut av);
+        assert_eq!(dv, 105, "Alt-click should reset dial to loaded program value");
+
+        // 5. Double-click enum stepper and type lowercase prefix ("rev" -> Reverse = 9)
+        time += 0.5;
+        run(&mut time, vec![egui::Event::PointerMoved(step_mid)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        for _ in 0..2 {
+            run(&mut time, vec![press(step_mid, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(&mut time, vec![press(step_mid, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        }
+        assert!(has_inline_edit(&ctx));
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![egui::Event::Text("rev".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert_eq!(sv, 9, "typing 'rev' on Reverb stepper should select Reverse (9)");
+
+        // 6. Double-click slider readout and type "35%" -> 0.35
+        time += 0.5;
+        run(&mut time, vec![egui::Event::PointerMoved(readout_c)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        for _ in 0..2 {
+            run(&mut time, vec![press(readout_c, true, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+            run(&mut time, vec![press(readout_c, false, egui::Modifiers::NONE)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        }
+        assert!(has_inline_edit(&ctx));
+        run(&mut time, vec![], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![egui::Event::Text("35%".into())], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        run(&mut time, vec![key(egui::Key::Enter)], egui::Modifiers::NONE, &mut dv, &mut sv, &mut av);
+        assert!((av - 0.35).abs() < 1e-4, "typing 35% on AMOUNT should set 0.35, got {av}");
     }
 }

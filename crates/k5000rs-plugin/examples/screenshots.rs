@@ -336,7 +336,8 @@ fn main() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // Trigger a live chord (C4 + E4 + G4) so active voices & meters show real telemetry!
+    // Trigger a live chord (C4 + E4 + G4) and feed 16384 real K5000W silicon frames into the analyzer ring!
+    shared.analyzer.set_sample_rate(44_100.0);
     let cur = shared.consumed.load(Ordering::Relaxed);
     for &note in &[60u8, 64, 67] {
         let _ = engine.midi.push(MidiEvent {
@@ -346,10 +347,13 @@ fn main() {
         });
     }
     engine.wake();
-    for _ in 0..2048 {
-        if engine.audio.pop().is_ok() {
-            shared.consumed.fetch_add(1, Ordering::Relaxed);
-        } else {
+    for _ in 0..16384 {
+        loop {
+            if let Ok((l, r)) = engine.audio.pop() {
+                shared.consumed.fetch_add(1, Ordering::Relaxed);
+                shared.analyzer.push(l, r);
+                break;
+            }
             engine.wake();
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -358,6 +362,7 @@ fn main() {
     let mut snap = SnapshotGui::new(params, shared.clone());
     snap.set_source(0);
 
+    let only_slug = std::env::args().nth(2);
     let pages = [
         (Page::Home, "home.png"),
         (Page::Programs, "programs.png"),
@@ -368,11 +373,17 @@ fn main() {
         (Page::Amp, "amp.png"),
         (Page::Mod, "mod.png"),
         (Page::Fx, "fx.png"),
+        (Page::Analyzer, "analyzer.png"),
         (Page::Rom, "rom.png"),
         (Page::Setup, "setup.png"),
     ];
 
     for (idx, (page, name)) in pages.iter().enumerate() {
+        if let Some(ref only) = only_slug {
+            if page.slug() != only.as_str() {
+                continue;
+            }
+        }
         // Showcase an active K018 Additive source on Harmonics & Formant pages:
         // switch to A06 PowerEP (iconic electric piano harmonic & formant curves!) for Harmonics & Formant,
         // and keep A01 PowerK5K for the other tabs.
@@ -392,5 +403,5 @@ fn main() {
     }
 
     drop(engine);
-    println!("All 12 screenshots rendered cleanly to {}", out_dir.display());
+    println!("Screenshots rendered cleanly to {}", out_dir.display());
 }

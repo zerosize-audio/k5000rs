@@ -6,7 +6,7 @@ use nih_plug_egui::egui::{
 };
 
 use super::{
-    line_ink, st, Cx, Gui, ACCENT, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
+    line_ink, parse_label_range, st, Cx, Gui, ACCENT, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
 };
 use crate::patch::{
     efx_name, reverb_name, src_idx, ASSIGN_SRC_NAMES, DCF_MODE_NAMES, GEQ_BAND_LABELS,
@@ -104,35 +104,36 @@ impl Gui {
         let y1 = 446.0;
         let dr = 42.0;
         let xs = [110.0, 261.0, 412.0, 563.0, 714.0, 865.0, 1016.0, 1167.0];
+        let rsrc = self.reference.sources[s].clone();
 
-        if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "CUTOFF", None, cut as i32, 0, 127, 105, false, None, "flt-cut") {
+        if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "CUTOFF", None, cut as i32, 0, 127, rsrc.get(src_idx::DCF_CUTOFF) as i32, false, None, "flt-cut") {
             apply(self, src_idx::DCF_CUTOFF, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "RESO", None, reso as i32, 0, 7, 0, false, None, "flt-res") {
+        if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "RESO", None, reso as i32, 0, 7, rsrc.get(src_idx::DCF_RESONANCE) as i32, false, None, "flt-res") {
             apply(self, src_idx::DCF_RESONANCE, v as u8);
         }
         let p_ed = self.patch.sources[s].get(src_idx::DCF_ENV_DEPTH) as i32;
-        if let Some(v) = cx.dial(pos2(xs[2], y1), dr, "ENV AMT", None, p_ed, 1, 127, 64, true, None, "flt-ed") {
+        if let Some(v) = cx.dial(pos2(xs[2], y1), dr, "ENV AMT", None, p_ed, 1, 127, rsrc.get(src_idx::DCF_ENV_DEPTH) as i32, true, None, "flt-ed") {
             apply(self, src_idx::DCF_ENV_DEPTH, v as u8);
         }
         let p_vel = self.patch.sources[s].get(src_idx::DCF_VELO_DEPTH) as i32;
-        if let Some(v) = cx.dial(pos2(xs[3], y1), dr, "VELO", None, p_vel, 1, 127, 64, true, None, "flt-vel") {
+        if let Some(v) = cx.dial(pos2(xs[3], y1), dr, "VELO", None, p_vel, 1, 127, rsrc.get(src_idx::DCF_VELO_DEPTH) as i32, true, None, "flt-vel") {
             apply(self, src_idx::DCF_VELO_DEPTH, v as u8);
         }
         let p_ks = self.patch.sources[s].get(src_idx::DCF_KS_DEPTH) as i32;
-        if let Some(v) = cx.dial(pos2(xs[4], y1), dr, "KEY SCALE", None, p_ks, 1, 127, 64, true, None, "flt-ks") {
+        if let Some(v) = cx.dial(pos2(xs[4], y1), dr, "KEY SCALE", None, p_ks, 1, 127, rsrc.get(src_idx::DCF_KS_DEPTH) as i32, true, None, "flt-ks") {
             apply(self, src_idx::DCF_KS_DEPTH, v as u8);
         }
         let p_lvl = self.patch.sources[s].get(src_idx::DCF_LEVEL) as i32;
-        if let Some(v) = cx.dial(pos2(xs[5], y1), dr, "DCF LEVEL", None, p_lvl, 0, 7, 7, false, None, "flt-lvl") {
+        if let Some(v) = cx.dial(pos2(xs[5], y1), dr, "DCF LEVEL", None, p_lvl, 0, 7, rsrc.get(src_idx::DCF_LEVEL) as i32, false, None, "flt-lvl") {
             apply(self, src_idx::DCF_LEVEL, v as u8);
         }
         let p_vc = self.patch.sources[s].get(src_idx::DCF_VELO_CURVE) as i32;
-        if let Some(v) = cx.dial(pos2(xs[6], y1), dr, "VEL CURVE", None, p_vc, 0, 11, 0, false, None, "flt-vc") {
+        if let Some(v) = cx.dial(pos2(xs[6], y1), dr, "VEL CURVE", None, p_vc, 0, 11, rsrc.get(src_idx::DCF_VELO_CURVE) as i32, false, None, "flt-vc") {
             apply(self, src_idx::DCF_VELO_CURVE, v as u8);
         }
         let p_bc = self.patch.sources[s].get(src_idx::BENDER_CUTOFF) as i32;
-        if let Some(v) = cx.dial(pos2(xs[7], y1), dr, "BEND CUT", None, p_bc, 0, 31, 0, false, None, "flt-bc") {
+        if let Some(v) = cx.dial(pos2(xs[7], y1), dr, "BEND CUT", None, p_bc, 0, 31, rsrc.get(src_idx::BENDER_CUTOFF) as i32, false, None, "flt-bc") {
             apply(self, src_idx::BENDER_CUTOFF, v as u8);
         }
 
@@ -155,43 +156,43 @@ impl Gui {
         let er2 = 772.0;
         let exs = [696.0, 798.0, 900.0, 1002.0, 1104.0, 1206.0];
         let sr = 32.0;
-        if let Some(v) = cx.dial(pos2(exs[0], er1), sr, "ATTACK", None, a as i32, 0, 127, 0, false, None, "fe-a") {
+        if let Some(v) = cx.dial(pos2(exs[0], er1), sr, "ATTACK", None, a as i32, 0, 127, rsrc.get(src_idx::DCF_ATK_TIME) as i32, false, None, "fe-a") {
             apply(self, src_idx::DCF_ATK_TIME, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[1], er1), sr, "DECAY 1", None, d1 as i32, 0, 127, 40, false, None, "fe-d1") {
+        if let Some(v) = cx.dial(pos2(exs[1], er1), sr, "DECAY 1", None, d1 as i32, 0, 127, rsrc.get(src_idx::DCF_D1_TIME) as i32, false, None, "fe-d1") {
             apply(self, src_idx::DCF_D1_TIME, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[2], er1), sr, "LEVEL 1", None, l1 as i32, 0, 127, 96, false, None, "fe-l1") {
+        if let Some(v) = cx.dial(pos2(exs[2], er1), sr, "LEVEL 1", None, l1 as i32, 0, 127, rsrc.get(src_idx::DCF_D1_LVL) as i32, false, None, "fe-l1") {
             apply(self, src_idx::DCF_D1_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[3], er1), sr, "DECAY 2", None, d2 as i32, 0, 127, 64, false, None, "fe-d2") {
+        if let Some(v) = cx.dial(pos2(exs[3], er1), sr, "DECAY 2", None, d2 as i32, 0, 127, rsrc.get(src_idx::DCF_D2_TIME) as i32, false, None, "fe-d2") {
             apply(self, src_idx::DCF_D2_TIME, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[4], er1), sr, "LEVEL 2", None, l2 as i32, 0, 127, 96, false, None, "fe-l2") {
+        if let Some(v) = cx.dial(pos2(exs[4], er1), sr, "LEVEL 2", None, l2 as i32, 0, 127, rsrc.get(src_idx::DCF_D2_LVL) as i32, false, None, "fe-l2") {
             apply(self, src_idx::DCF_D2_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[5], er1), sr, "RELEASE", None, rel as i32, 0, 127, 40, false, None, "fe-rel") {
+        if let Some(v) = cx.dial(pos2(exs[5], er1), sr, "RELEASE", None, rel as i32, 0, 127, rsrc.get(src_idx::DCF_REL_TIME) as i32, false, None, "fe-rel") {
             apply(self, src_idx::DCF_REL_TIME, v as u8);
         }
 
         let ks_a = self.patch.sources[s].get(src_idx::DCF_KS_ATK) as i32;
-        if let Some(v) = cx.dial(pos2(exs[0], er2), sr, "KS ATK", None, ks_a, 1, 127, 64, true, None, "fe-ksa") {
+        if let Some(v) = cx.dial(pos2(exs[0], er2), sr, "KS ATK", None, ks_a, 1, 127, rsrc.get(src_idx::DCF_KS_ATK) as i32, true, None, "fe-ksa") {
             apply(self, src_idx::DCF_KS_ATK, v as u8);
         }
         let ks_d1 = self.patch.sources[s].get(src_idx::DCF_KS_D1) as i32;
-        if let Some(v) = cx.dial(pos2(exs[1], er2), sr, "KS D1", None, ks_d1, 1, 127, 64, true, None, "fe-ksd1") {
+        if let Some(v) = cx.dial(pos2(exs[1], er2), sr, "KS D1", None, ks_d1, 1, 127, rsrc.get(src_idx::DCF_KS_D1) as i32, true, None, "fe-ksd1") {
             apply(self, src_idx::DCF_KS_D1, v as u8);
         }
         let vl_l = self.patch.sources[s].get(src_idx::DCF_VELO_LVL) as i32;
-        if let Some(v) = cx.dial(pos2(exs[2], er2), sr, "VEL LVL", None, vl_l, 1, 127, 64, true, None, "fe-vll") {
+        if let Some(v) = cx.dial(pos2(exs[2], er2), sr, "VEL LVL", None, vl_l, 1, 127, rsrc.get(src_idx::DCF_VELO_LVL) as i32, true, None, "fe-vll") {
             apply(self, src_idx::DCF_VELO_LVL, v as u8);
         }
         let vl_a = self.patch.sources[s].get(src_idx::DCF_VELO_ATK) as i32;
-        if let Some(v) = cx.dial(pos2(exs[3], er2), sr, "VEL ATK", None, vl_a, 1, 127, 64, true, None, "fe-vla") {
+        if let Some(v) = cx.dial(pos2(exs[3], er2), sr, "VEL ATK", None, vl_a, 1, 127, rsrc.get(src_idx::DCF_VELO_ATK) as i32, true, None, "fe-vla") {
             apply(self, src_idx::DCF_VELO_ATK, v as u8);
         }
         let vl_d1 = self.patch.sources[s].get(src_idx::DCF_VELO_D1) as i32;
-        if let Some(v) = cx.dial(pos2(exs[4], er2), sr, "VEL D1", None, vl_d1, 1, 127, 64, true, None, "fe-vld1") {
+        if let Some(v) = cx.dial(pos2(exs[4], er2), sr, "VEL D1", None, vl_d1, 1, 127, rsrc.get(src_idx::DCF_VELO_D1) as i32, true, None, "fe-vld1") {
             apply(self, src_idx::DCF_VELO_D1, v as u8);
         }
     }
@@ -260,31 +261,32 @@ impl Gui {
         let y1 = 506.0;
         let dr = 42.0;
         let xs = [110.0, 261.0, 412.0, 563.0, 714.0, 865.0, 1016.0, 1167.0];
+        let rsrc = self.reference.sources[s].clone();
 
-        if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "ATTACK", None, a as i32, 0, 127, 0, false, None, "amp-a") {
+        if let Some(v) = cx.dial(pos2(xs[0], y1), dr, "ATTACK", None, a as i32, 0, 127, rsrc.get(src_idx::DCA_ATK_TIME) as i32, false, None, "amp-a") {
             apply(self, src_idx::DCA_ATK_TIME, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "DECAY 1", None, d1 as i32, 0, 127, 40, false, None, "amp-d1") {
+        if let Some(v) = cx.dial(pos2(xs[1], y1), dr, "DECAY 1", None, d1 as i32, 0, 127, rsrc.get(src_idx::DCA_D1_TIME) as i32, false, None, "amp-d1") {
             apply(self, src_idx::DCA_D1_TIME, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(xs[2], y1), dr, "LEVEL 1", None, l1 as i32, 0, 127, 110, false, None, "amp-l1") {
+        if let Some(v) = cx.dial(pos2(xs[2], y1), dr, "LEVEL 1", None, l1 as i32, 0, 127, rsrc.get(src_idx::DCA_D1_LVL) as i32, false, None, "amp-l1") {
             apply(self, src_idx::DCA_D1_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(xs[3], y1), dr, "DECAY 2", None, d2 as i32, 0, 127, 64, false, None, "amp-d2") {
+        if let Some(v) = cx.dial(pos2(xs[3], y1), dr, "DECAY 2", None, d2 as i32, 0, 127, rsrc.get(src_idx::DCA_D2_TIME) as i32, false, None, "amp-d2") {
             apply(self, src_idx::DCA_D2_TIME, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(xs[4], y1), dr, "LEVEL 2", None, l2 as i32, 0, 127, 100, false, None, "amp-l2") {
+        if let Some(v) = cx.dial(pos2(xs[4], y1), dr, "LEVEL 2", None, l2 as i32, 0, 127, rsrc.get(src_idx::DCA_D2_LVL) as i32, false, None, "amp-l2") {
             apply(self, src_idx::DCA_D2_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(xs[5], y1), dr, "RELEASE", None, rel as i32, 0, 127, 48, false, None, "amp-rel") {
+        if let Some(v) = cx.dial(pos2(xs[5], y1), dr, "RELEASE", None, rel as i32, 0, 127, rsrc.get(src_idx::DCA_REL_TIME) as i32, false, None, "amp-rel") {
             apply(self, src_idx::DCA_REL_TIME, v as u8);
         }
         let vol = self.patch.sources[s].get(src_idx::VOLUME) as i32;
-        if let Some(v) = cx.dial(pos2(xs[6], y1), dr, "SRC VOL", None, vol, 0, 127, 115, false, None, "amp-vol") {
+        if let Some(v) = cx.dial(pos2(xs[6], y1), dr, "SRC VOL", None, vol, 0, 127, rsrc.get(src_idx::VOLUME) as i32, false, None, "amp-vol") {
             apply(self, src_idx::VOLUME, v as u8);
         }
         let pan = self.patch.sources[s].get(src_idx::PAN_VALUE) as i32;
-        if let Some(v) = cx.dial(pos2(xs[7], y1), dr, "PAN", None, pan, 1, 127, 64, true, None, "amp-pan") {
+        if let Some(v) = cx.dial(pos2(xs[7], y1), dr, "PAN", None, pan, 1, 127, rsrc.get(src_idx::PAN_VALUE) as i32, true, None, "amp-pan") {
             apply(self, src_idx::PAN_VALUE, v as u8);
         }
 
@@ -307,7 +309,8 @@ impl Gui {
         ];
         for (i, &(idx, lbl, bip)) in items.iter().enumerate() {
             let cur = self.patch.sources[s].get(idx) as i32;
-            let (lo, hi, def) = if idx == src_idx::DCA_VELO_CURVE { (0, 11, 0) } else { (1, 127, 64) };
+            let (lo, hi) = if idx == src_idx::DCA_VELO_CURVE { (0, 11) } else { (1, 127) };
+            let def = (rsrc.get(idx) as i32).clamp(lo, hi);
             if let Some(v) = cx.dial(pos2(xs2[i], y2), sr, lbl, None, cur, lo, hi, def, bip, None, &format!("amp-m-{i}")) {
                 apply(self, idx, v as u8);
             }
@@ -352,9 +355,11 @@ impl Gui {
             (src_idx::LFO_DCA_DEP, "TREMOLO", false),
             (src_idx::LFO_DCA_KS, "TRM KS", true),
         ];
+        let rsrc = self.reference.sources[s].clone();
         for (i, &(idx, lbl, bip)) in lfo_specs.iter().enumerate() {
             let cur = self.patch.sources[s].get(idx) as i32;
-            let (lo, hi, def) = if bip { (1, 127, 64) } else { (0, 127, 0) };
+            let (lo, hi) = if bip { (1, 127) } else { (0, 127) };
+            let def = (rsrc.get(idx) as i32).clamp(lo, hi);
             if let Some(v) = cx.dial(pos2(lxs[i], y_lfo), lr, lbl, None, cur, lo, hi, def, bip, None, &format!("lfo-{i}")) {
                 self.set_source_param(s, idx, v as u8);
             }
@@ -382,22 +387,26 @@ impl Gui {
             let by = 374.0 + row as f32 * 64.0;
 
             if let Some(si) = src_opt {
-                let sv = (self.patch.sources[s].get(si) as usize).min(ASSIGN_SRC_NAMES.len() - 1);
-                if let Some(v) = cx.stepper(pos2(bx, by), 160.0, name, ASSIGN_SRC_NAMES[sv], sv as i32, 0, (ASSIGN_SRC_NAMES.len() - 1) as i32, &format!("msrc-{i}")) {
+                let hi = (ASSIGN_SRC_NAMES.len() - 1) as i32;
+                let sv = (self.patch.sources[s].get(si) as i32).min(hi);
+                let ref_sv = (rsrc.get(si) as i32).min(hi);
+                if let Some(v) = cx.stepper(pos2(bx, by), 160.0, name, sv, 0, hi, ref_sv, |v| ASSIGN_SRC_NAMES[v as usize].to_string(), &format!("msrc-{i}")) {
                     self.set_source_param(s, si, v as u8);
                 }
             } else {
                 cx.text(pos2(bx, by), Align2::LEFT_CENTER, name, 12.0, INK2, true, 1.6);
             }
 
-            let dv = (self.patch.sources[s].get(dst_i) as usize).min(MOD_DEST_NAMES.len() - 1);
-            if let Some(v) = cx.stepper(pos2(bx + 178.0, by), 188.0, if row == 0 { "DESTINATION" } else { "" }, MOD_DEST_NAMES[dv], dv as i32, 0, (MOD_DEST_NAMES.len() - 1) as i32, &format!("mdst-{i}")) {
+            let d_hi = (MOD_DEST_NAMES.len() - 1) as i32;
+            let dv = (self.patch.sources[s].get(dst_i) as i32).min(d_hi);
+            let ref_dv = (rsrc.get(dst_i) as i32).min(d_hi);
+            if let Some(v) = cx.stepper(pos2(bx + 178.0, by), 188.0, if row == 0 { "DESTINATION" } else { "" }, dv, 0, d_hi, ref_dv, |v| MOD_DEST_NAMES[v as usize].to_string(), &format!("mdst-{i}")) {
                 self.set_source_param(s, dst_i, v as u8);
             }
 
             let dep = self.patch.sources[s].get(dep_i) as i32;
-            let dep_txt = format!("{:+}", dep - 64);
-            if let Some(v) = cx.stepper(pos2(bx + 382.0, by), 146.0, if row == 0 { "DEPTH" } else { "" }, &dep_txt, dep, 1, 127, &format!("mdep-{i}")) {
+            let ref_dep = (rsrc.get(dep_i) as i32).clamp(1, 127);
+            if let Some(v) = cx.stepper(pos2(bx + 382.0, by), 146.0, if row == 0 { "DEPTH" } else { "" }, dep, 1, 127, ref_dep, |v| format!("{:+}", v - 64), &format!("mdep-{i}")) {
                 self.set_source_param(s, dep_i, v as u8);
             }
         }
@@ -413,22 +422,26 @@ impl Gui {
             let d1_idx = 30 + m * 2;
             let d2_idx = 31 + m * 2;
 
-            let p1 = (self.patch.common.raw[p1_idx] as usize).min(MACRO_PARAM_NAMES.len() - 1);
-            let p2 = (self.patch.common.raw[p2_idx] as usize).min(MACRO_PARAM_NAMES.len() - 1);
+            let p1 = (self.patch.common.raw[p1_idx] as i32).min(15);
+            let p2 = (self.patch.common.raw[p2_idx] as i32).min(15);
             let d1 = self.patch.common.raw[d1_idx] as i32;
             let d2 = self.patch.common.raw[d2_idx] as i32;
+            let ref_p1 = (self.reference.common.raw[p1_idx] as i32).min(15);
+            let ref_p2 = (self.reference.common.raw[p2_idx] as i32).min(15);
+            let ref_d1 = (self.reference.common.raw[d1_idx] as i32).clamp(1, 127);
+            let ref_d2 = (self.reference.common.raw[d2_idx] as i32).clamp(1, 127);
 
             cx.text(pos2(mx, 694.0), Align2::LEFT_CENTER, &format!("MACRO {}", m + 1), 11.5, ACCENT, true, 2.0);
-            if let Some(v) = cx.stepper(pos2(mx, 734.0), 160.0, "TARGET A", MACRO_PARAM_NAMES[p1], p1 as i32, 0, 15, &format!("mac-p1-{m}")) {
+            if let Some(v) = cx.stepper(pos2(mx, 734.0), 160.0, "TARGET A", p1, 0, 15, ref_p1, |v| MACRO_PARAM_NAMES[v as usize].to_string(), &format!("mac-p1-{m}")) {
                 self.set_common(p1_idx, v as u8);
             }
-            if let Some(v) = cx.stepper(pos2(mx + 170.0, 734.0), 108.0, "DEPTH", &format!("{:+}", d1 - 64), d1, 1, 127, &format!("mac-d1-{m}")) {
+            if let Some(v) = cx.stepper(pos2(mx + 170.0, 734.0), 108.0, "DEPTH", d1, 1, 127, ref_d1, |v| format!("{:+}", v - 64), &format!("mac-d1-{m}")) {
                 self.set_common(d1_idx, v as u8);
             }
-            if let Some(v) = cx.stepper(pos2(mx, 804.0), 160.0, "TARGET B", MACRO_PARAM_NAMES[p2], p2 as i32, 0, 15, &format!("mac-p2-{m}")) {
+            if let Some(v) = cx.stepper(pos2(mx, 804.0), 160.0, "TARGET B", p2, 0, 15, ref_p2, |v| MACRO_PARAM_NAMES[v as usize].to_string(), &format!("mac-p2-{m}")) {
                 self.set_common(p2_idx, v as u8);
             }
-            if let Some(v) = cx.stepper(pos2(mx + 170.0, 804.0), 108.0, "DEPTH", &format!("{:+}", d2 - 64), d2, 1, 127, &format!("mac-d2-{m}")) {
+            if let Some(v) = cx.stepper(pos2(mx + 170.0, 804.0), 108.0, "DEPTH", d2, 1, 127, ref_d2, |v| format!("{:+}", v - 64), &format!("mac-d2-{m}")) {
                 self.set_common(d2_idx, v as u8);
             }
         }
@@ -480,14 +493,16 @@ impl Gui {
         }
         let slot = self.fx_slot;
         let e = self.patch.fx.efx[slot];
+        let re = self.reference.fx.efx[slot];
         if let Some(v) = cx.stepper(
             pos2(48.0, 344.0),
             340.0,
             &format!("EFX {} TYPE (37 ALGORITHMS)", slot + 1),
-            &format!("{:02}  {}", e.fx_type, efx_name(e.fx_type).to_uppercase()),
             e.fx_type as i32,
             11,
             47,
+            (re.fx_type as i32).clamp(11, 47),
+            |v| format!("{:02}  {}", v, efx_name(v as u8).to_uppercase()),
             "fx-efx-type",
         ) {
             self.set_efx(slot, 0, v as u8);
@@ -496,12 +511,12 @@ impl Gui {
         let ey = 456.0;
         let er = 38.0;
         let exs = [104.0, 224.0, 344.0, 464.0, 584.0];
-        if let Some(v) = cx.dial(pos2(exs[0], ey), er, "DEPTH", None, e.depth as i32, 0, 100, 0, false, None, "efx-dep") {
+        if let Some(v) = cx.dial(pos2(exs[0], ey), er, "DEPTH", None, e.depth as i32, 0, 100, re.depth as i32, false, None, "efx-dep") {
             self.set_efx(slot, 1, v as u8);
         }
         for p_i in 0..4 {
             let pv = e.p[p_i] as i32;
-            if let Some(v) = cx.dial(pos2(exs[p_i + 1], ey), er, &format!("PARAM {}", p_i + 1), None, pv, 0, 127, 0, false, None, &format!("efx-p-{p_i}")) {
+            if let Some(v) = cx.dial(pos2(exs[p_i + 1], ey), er, &format!("PARAM {}", p_i + 1), None, pv, 0, 127, re.p[p_i] as i32, false, None, &format!("efx-p-{p_i}")) {
                 self.set_efx(slot, p_i + 2, v as u8);
             }
         }
@@ -509,14 +524,16 @@ impl Gui {
         // Right Panel: Reverb Unit (11 Algorithms)
         cx.vline(656.0, 268.0, 530.0);
         cx.caption(pos2(686.0, 274.0), "REVERB PROCESSOR", MUTED);
+        let ref_rev = (self.reference.fx.reverb_type as i32).min(10);
         if let Some(v) = cx.stepper(
             pos2(686.0, 344.0),
             340.0,
             "REVERB TYPE (11 ALGORITHMS)",
-            &format!("{:02}  {}", rev + 1, reverb_name(rev).to_uppercase()),
             rev as i32,
             0,
             10,
+            ref_rev,
+            |v| format!("{:02}  {}", v + 1, reverb_name(v as u8).to_uppercase()),
             "fx-rev-type",
         ) {
             self.set_reverb(0, v as u8);
@@ -524,12 +541,12 @@ impl Gui {
 
         let rxs = [734.0, 852.0, 970.0, 1088.0, 1202.0];
         let rev_labels = ["WET MIX", "TIME", "DAMP", "PRE-DLY", "HI-CUT"];
-        if let Some(v) = cx.dial(pos2(rxs[0], ey), er, rev_labels[0], None, rwet as i32, 0, 100, 28, false, None, "rev-wet") {
+        if let Some(v) = cx.dial(pos2(rxs[0], ey), er, rev_labels[0], None, rwet as i32, 0, 100, self.reference.fx.reverb_wet as i32, false, None, "rev-wet") {
             self.set_reverb(1, v as u8);
         }
         for i in 0..4 {
             let rv = self.patch.fx.reverb_p[i] as i32;
-            if let Some(v) = cx.dial(pos2(rxs[i + 1], ey), er, rev_labels[i + 1], None, rv, 0, 100, 20, false, None, &format!("rev-p-{i}")) {
+            if let Some(v) = cx.dial(pos2(rxs[i + 1], ey), er, rev_labels[i + 1], None, rv, 0, 100, self.reference.fx.reverb_p[i] as i32, false, None, &format!("rev-p-{i}")) {
                 self.set_reverb(i + 2, v as u8);
             }
         }
@@ -537,7 +554,7 @@ impl Gui {
         cx.hline(546.0);
 
         // Bottom Band: Interactive 7-Band Graphic EQ (-6..+6 dB) + Real-time FX Control 1/2
-        cx.caption(pos2(48.0, 566.0), "7-BAND GRAPHIC EQ  (-6 TO +6 DB  ·  DRAG BANDS)", INK);
+        cx.caption(pos2(48.0, 566.0), "7-BAND GRAPHIC EQ  ·  DRAG · DOUBLE-CLICK TO TYPE · ALT-CLICK RESET", INK);
         if cx.button(Rect::from_min_size(pos2(598.0, 558.0), vec2(118.0, BUTTON_H)), "FLAT EQ", false, "eq-flat") {
             for b in 0..7 {
                 self.set_geq(b, 64);
@@ -552,9 +569,12 @@ impl Gui {
         let col_w = (eq_r.width() - 32.0) / 7.0;
         for b in 0..7 {
             let cx_b = eq_r.min.x + 16.0 + (b as f32 + 0.5) * col_w;
-            let bar_hit = Rect::from_center_size(pos2(cx_b, mid_y), vec2(col_w - 14.0, eq_r.height() - 38.0));
+            let bar_hit = Rect::from_center_size(pos2(cx_b, mid_y + 4.0), vec2(col_w - 14.0, eq_r.height() - 52.0));
+            let lbl_hit = Rect::from_center_size(pos2(cx_b, eq_r.min.y + 15.0), vec2(56.0, 22.0));
             let resp = cx.ui.interact(bar_hit, egui::Id::new(("geq-b", b)), Sense::click_and_drag());
+            let lbl_resp = cx.ui.interact(lbl_hit, egui::Id::new(("geq-lbl", b)), Sense::click());
             let raw = self.patch.fx.geq[b] as i32;
+            let ref_raw = self.reference.fx.geq[b];
             let db = raw - 64; // -6..+6
             let norm = db as f32 / 6.0;
             let y_val = mid_y - norm * (bar_hit.height() * 0.45);
@@ -563,19 +583,51 @@ impl Gui {
                 pos2(cx_b + 14.0, y_val.max(mid_y)),
             );
             cx.painter().rect_filled(fill_r, CornerRadius::same(2), if db != 0 { INK } else { line_ink(0.35) });
-            cx.painter().circle_filled(pos2(cx_b, y_val), 4.0, if resp.dragged() { ACCENT } else { INK });
+            cx.painter().circle_filled(
+                pos2(cx_b, y_val),
+                4.0,
+                if resp.dragged_by(egui::PointerButton::Primary) { ACCENT } else { INK },
+            );
 
-            cx.text(pos2(cx_b, eq_r.min.y + 14.0), Align2::CENTER_CENTER, &format!("{db:+}dB"), 11.0, INK2, true, 0.5);
+            cx.text(
+                pos2(cx_b, eq_r.min.y + 15.0),
+                Align2::CENTER_CENTER,
+                &format!("{db:+}dB"),
+                11.0,
+                if lbl_resp.hovered() { ACCENT } else { INK2 },
+                true,
+                0.5,
+            );
             cx.text(pos2(cx_b, eq_r.max.y - 14.0), Align2::CENTER_CENTER, GEQ_BAND_LABELS[b], 11.0, MUTED, true, 1.0);
 
-            if resp.double_clicked() {
-                self.set_geq(b, 64);
-            } else if resp.clicked() || resp.dragged() {
+            let before = cx.before_press(&resp, raw);
+            if let Some(prev) = before {
+                self.set_geq(b, prev as u8);
+            } else if (resp.clicked() || lbl_resp.clicked()) && cx.alt() {
+                self.set_geq(b, ref_raw);
+            } else if (resp.clicked() || resp.dragged_by(egui::PointerButton::Primary)) && !cx.alt() {
                 if let Some(p) = resp.interact_pointer_pos() {
                     let frac = ((mid_y - p.y) / (bar_hit.height() * 0.45)).clamp(-1.0, 1.0);
                     let next = (64.0 + frac * 6.0).round() as u8;
                     self.set_geq(b, next);
                 }
+            } else if resp.hovered() || lbl_resp.hovered() {
+                let sc = cx.ui.input(|i| i.raw_scroll_delta.y);
+                if sc.abs() > 0.5 {
+                    let next = (raw + if sc > 0.0 { 1 } else { -1 }).clamp(58, 70) as u8;
+                    self.set_geq(b, next);
+                }
+            }
+
+            let open_raw = before.or_else(|| lbl_resp.double_clicked().then_some(raw));
+            let open = open_raw.map(|v| format!("{:+}dB", v - 64));
+            if let Some(next_v) = cx.entry(
+                egui::Id::new(("geq-entry", b)),
+                open,
+                lbl_hit,
+                |t| parse_label_range(58, 70, t, |v| format!("{:+}dB", v - 64)),
+            ) {
+                self.set_geq(b, next_v as u8);
             }
         }
 
@@ -585,18 +637,22 @@ impl Gui {
         for c in 0..2 {
             let cy = 636.0 + c as f32 * 114.0;
             let base = 14 + c * 3;
-            let src_v = (self.patch.common.raw[base] as usize).min(ASSIGN_SRC_NAMES.len() - 1);
+            let s_hi = (ASSIGN_SRC_NAMES.len() - 1) as i32;
+            let src_v = (self.patch.common.raw[base] as i32).min(s_hi);
             let dst_v = self.patch.common.raw[base + 1] as i32;
             let dep_v = self.patch.common.raw[base + 2] as i32;
+            let ref_src = (self.reference.common.raw[base] as i32).min(s_hi);
+            let ref_dst = (self.reference.common.raw[base + 1] as i32).clamp(0, 20);
+            let ref_dep = (self.reference.common.raw[base + 2] as i32).clamp(1, 127);
 
             cx.text(pos2(786.0, cy - 30.0), Align2::LEFT_CENTER, &format!("EFFECT CTRL {}", c + 1), 11.5, ACCENT, true, 1.8);
-            if let Some(v) = cx.stepper(pos2(786.0, cy), 156.0, "SOURCE", ASSIGN_SRC_NAMES[src_v], src_v as i32, 0, (ASSIGN_SRC_NAMES.len() - 1) as i32, &format!("ec-s-{c}")) {
+            if let Some(v) = cx.stepper(pos2(786.0, cy), 156.0, "SOURCE", src_v, 0, s_hi, ref_src, |v| ASSIGN_SRC_NAMES[v as usize].to_string(), &format!("ec-s-{c}")) {
                 self.set_common(base, v as u8);
             }
-            if let Some(v) = cx.stepper(pos2(954.0, cy), 132.0, "TARGET", &format!("EFX P{}", (dst_v % 5) + 1), dst_v, 0, 20, &format!("ec-t-{c}")) {
+            if let Some(v) = cx.stepper(pos2(954.0, cy), 132.0, "TARGET", dst_v, 0, 20, ref_dst, |v| format!("EFX P{}", (v % 5) + 1), &format!("ec-t-{c}")) {
                 self.set_common(base + 1, v as u8);
             }
-            if let Some(v) = cx.stepper(pos2(1098.0, cy), 134.0, "DEPTH", &format!("{:+}", dep_v - 64), dep_v, 1, 127, &format!("ec-d-{c}")) {
+            if let Some(v) = cx.stepper(pos2(1098.0, cy), 134.0, "DEPTH", dep_v, 1, 127, ref_dep, |v| format!("{:+}", v - 64), &format!("ec-d-{c}")) {
                 self.set_common(base + 2, v as u8);
             }
         }

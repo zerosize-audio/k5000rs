@@ -77,6 +77,64 @@ pub enum Control {
     Stop,
 }
 
+/// Power-of-two lock-free stereo audio ring buffer for the live `ANALYZER` tab
+/// (16384 frames ≈ 341 ms at 48 kHz: covers 4096-pt FFT, 200 ms RMS/correlation, and scope trigger).
+pub const ANALYZER_RING_LEN: usize = 16384;
+const ANALYZER_RING_MASK: usize = ANALYZER_RING_LEN - 1;
+
+pub struct AnalyzerRing {
+    l: Box<[AtomicU32]>,
+    r: Box<[AtomicU32]>,
+    write_pos: AtomicU64,
+    sample_rate_hz: AtomicU32,
+}
+
+impl AnalyzerRing {
+    pub fn new() -> Self {
+        let make = || (0..ANALYZER_RING_LEN).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        Self {
+            l: make(),
+            r: make(),
+            write_pos: AtomicU64::new(0),
+            sample_rate_hz: AtomicU32::new(44_100),
+        }
+    }
+
+    #[inline]
+    pub fn set_sample_rate(&self, hz: f32) {
+        let clamped = hz.round().clamp(8_000.0, 384_000.0) as u32;
+        self.sample_rate_hz.store(clamped, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate_hz.load(Ordering::Relaxed).max(8_000) as f32
+    }
+
+    /// Lock-free single-producer push from the audio thread (`process()`).
+    #[inline]
+    pub fn push(&self, left: f32, right: f32) {
+        let wp = self.write_pos.load(Ordering::Relaxed);
+        let idx = (wp as usize) & ANALYZER_RING_MASK;
+        self.l[idx].store(left.to_bits(), Ordering::Relaxed);
+        self.r[idx].store(right.to_bits(), Ordering::Relaxed);
+        self.write_pos.store(wp.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Lock-free snapshot of the most recent `dst_l.len()` stereo samples in chronological order.
+    pub fn snapshot_latest(&self, dst_l: &mut [f32], dst_r: &mut [f32]) -> u64 {
+        let n = dst_l.len().min(dst_r.len()).min(ANALYZER_RING_LEN);
+        let wp = self.write_pos.load(Ordering::Acquire);
+        let start = wp.wrapping_sub(n as u64);
+        for i in 0..n {
+            let idx = (start.wrapping_add(i as u64) as usize) & ANALYZER_RING_MASK;
+            dst_l[i] = f32::from_bits(self.l[idx].load(Ordering::Relaxed));
+            dst_r[i] = f32::from_bits(self.r[idx].load(Ordering::Relaxed));
+        }
+        wp
+    }
+}
+
 pub struct Shared {
     pub status: AtomicU8,
     pub consumed: AtomicU64,
@@ -109,6 +167,7 @@ pub struct Shared {
     pub bank_a: RwLock<Vec<BankAEntry>>,
     pub active_patch: RwLock<SinglePatch>,
     pub firmware_bytes: RwLock<Option<Vec<u8>>>,
+    pub analyzer: AnalyzerRing,
     wake_mu: Mutex<bool>,
     wake_cv: Condvar,
 }
@@ -146,6 +205,7 @@ impl Shared {
             bank_a: RwLock::new(Vec::new()),
             active_patch: RwLock::new(SinglePatch::default()),
             firmware_bytes: RwLock::new(None),
+            analyzer: AnalyzerRing::new(),
             wake_mu: Mutex::new(false),
             wake_cv: Condvar::new(),
         })

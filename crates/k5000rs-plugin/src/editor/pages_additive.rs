@@ -221,23 +221,26 @@ impl Gui {
             pos2(332.0, 512.0),
             116.0,
             "",
-            &format!("HARM {:02}", h + 1),
             h as i32,
             0,
             63,
+            0,
+            |v| format!("HARM {:02}", v + 1),
             "he-sel-h",
         ) {
             self.sel_harm = nh as usize;
         }
         let env = self.patch.add_kits[s].harm_env[self.sel_harm];
+        let renv = self.reference.add_kits[s].harm_env[self.sel_harm];
         if let Some(lp) = cx.stepper(
             pos2(462.0, 512.0),
             116.0,
             "",
-            HARM_LOOP_NAMES[env.loop_mode as usize],
             env.loop_mode as i32,
             0,
             2,
+            renv.loop_mode as i32,
+            |v| HARM_LOOP_NAMES[v as usize].to_string(),
             "he-loop",
         ) {
             self.set_harm_env_loop(s, self.sel_harm, lp as u8);
@@ -272,11 +275,11 @@ impl Gui {
         let labels = ["R1 ATK", "L1 ATK", "R2 D1", "L2 D1", "R3 D2", "L3 D2", "R4 REL", "L4 REL"];
         for stg in 0..4 {
             let r_val = env.rate[stg] as i32;
-            if let Some(v) = cx.dial(pos2(xs[stg * 2], er_y), dr, labels[stg * 2], None, r_val, 0, 127, 64, false, None, &format!("he-r-{stg}")) {
+            if let Some(v) = cx.dial(pos2(xs[stg * 2], er_y), dr, labels[stg * 2], None, r_val, 0, 127, renv.rate[stg] as i32, false, None, &format!("he-r-{stg}")) {
                 self.set_harm_env_rate(s, self.sel_harm, stg, v as u8);
             }
             let l_val = env.level[stg] as i32;
-            if let Some(v) = cx.dial(pos2(xs[stg * 2 + 1], er_y), dr, labels[stg * 2 + 1], None, l_val, 0, 63, 48, false, None, &format!("he-l-{stg}")) {
+            if let Some(v) = cx.dial(pos2(xs[stg * 2 + 1], er_y), dr, labels[stg * 2 + 1], None, l_val, 0, 63, renv.level[stg] as i32, false, None, &format!("he-l-{stg}")) {
                 self.set_harm_env_level(s, self.sel_harm, stg, v as u8);
             }
         }
@@ -285,12 +288,15 @@ impl Gui {
         cx.vline(786.0, 502.0, TAB_BAR_Y - 24.0);
         cx.caption(pos2(814.0, 504.0), "ADDITIVE COMMON & MORPH", MUTED);
 
-        let hgrp = self.patch.add_kits[s].params[add_idx::HARM_GROUP].min(1) as usize;
-        if let Some(v) = cx.stepper(pos2(1018.0, 512.0), 102.0, "", if hgrp == 0 { "GRP LO" } else { "GRP HI" }, hgrp as i32, 0, 1, "ac-grp") {
+        let rp = self.reference.add_kits[s].params.clone();
+        let hgrp = self.patch.add_kits[s].params[add_idx::HARM_GROUP].min(1) as i32;
+        let ref_hgrp = rp[add_idx::HARM_GROUP].min(1) as i32;
+        if let Some(v) = cx.stepper(pos2(1018.0, 512.0), 102.0, "", hgrp, 0, 1, ref_hgrp, |v| if v == 0 { "GRP LO" } else { "GRP HI" }.to_string(), "ac-grp") {
             self.set_add_common(s, add_idx::HARM_GROUP, v as u8);
         }
-        let mlp = self.patch.add_kits[s].params[add_idx::MORF_LOOP].min(2) as usize;
-        if let Some(v) = cx.stepper(pos2(1130.0, 512.0), 102.0, "", HARM_LOOP_NAMES[mlp], mlp as i32, 0, 2, "ac-mlp") {
+        let mlp = self.patch.add_kits[s].params[add_idx::MORF_LOOP].min(2) as i32;
+        let ref_mlp = rp[add_idx::MORF_LOOP].min(2) as i32;
+        if let Some(v) = cx.stepper(pos2(1130.0, 512.0), 102.0, "", mlp, 0, 2, ref_mlp, |v| HARM_LOOP_NAMES[v as usize].to_string(), "ac-mlp") {
             self.set_add_common(s, add_idx::MORF_LOOP, v as u8);
         }
 
@@ -298,36 +304,36 @@ impl Gui {
         let gy1 = 594.0;
         let gy2 = 754.0;
         let tot = self.patch.add_kits[s].params[add_idx::HARM_TOTAL_GAIN] as i32;
-        if let Some(v) = cx.dial(pos2(rx[0], gy1), dr, "TOTAL GAIN", None, tot, 0, 127, 100, false, None, "ac-gain") {
+        if let Some(v) = cx.dial(pos2(rx[0], gy1), dr, "TOTAL GAIN", None, tot, 0, 127, rp[add_idx::HARM_TOTAL_GAIN] as i32, false, None, "ac-gain") {
             self.set_add_common(s, add_idx::HARM_TOTAL_GAIN, v as u8);
         }
         let ks = self.patch.add_kits[s].params[add_idx::HARM_KS_GAIN] as i32;
-        if let Some(v) = cx.dial(pos2(rx[1], gy1), dr, "KS GAIN", None, ks, 1, 127, 64, true, None, "ac-ks") {
+        if let Some(v) = cx.dial(pos2(rx[1], gy1), dr, "KS GAIN", None, ks, 1, 127, rp[add_idx::HARM_KS_GAIN] as i32, true, None, "ac-ks") {
             self.set_add_common(s, add_idx::HARM_KS_GAIN, v as u8);
         }
         let vc = self.patch.add_kits[s].params[add_idx::HARM_VELO_CURVE] as i32;
-        if let Some(v) = cx.dial(pos2(rx[2], gy1), dr, "VEL CURVE", None, vc, 0, 11, 0, false, None, "ac-vc") {
+        if let Some(v) = cx.dial(pos2(rx[2], gy1), dr, "VEL CURVE", None, vc, 0, 11, rp[add_idx::HARM_VELO_CURVE] as i32, false, None, "ac-vc") {
             self.set_add_common(s, add_idx::HARM_VELO_CURVE, v as u8);
         }
         let vd = self.patch.add_kits[s].params[add_idx::HARM_VELO_DEPTH] as i32;
-        if let Some(v) = cx.dial(pos2(rx[3], gy1), dr, "VEL DEPTH", None, vd, 1, 127, 64, true, None, "ac-vd") {
+        if let Some(v) = cx.dial(pos2(rx[3], gy1), dr, "VEL DEPTH", None, vd, 1, 127, rp[add_idx::HARM_VELO_DEPTH] as i32, true, None, "ac-vd") {
             self.set_add_common(s, add_idx::HARM_VELO_DEPTH, v as u8);
         }
 
         let mt1 = self.patch.add_kits[s].params[add_idx::MORF_TIME1] as i32;
-        if let Some(v) = cx.dial(pos2(rx[0], gy2), dr, "MORPH T1", None, mt1, 0, 127, 64, false, None, "ac-mt1") {
+        if let Some(v) = cx.dial(pos2(rx[0], gy2), dr, "MORPH T1", None, mt1, 0, 127, rp[add_idx::MORF_TIME1] as i32, false, None, "ac-mt1") {
             self.set_add_common(s, add_idx::MORF_TIME1, v as u8);
         }
         let mt2 = self.patch.add_kits[s].params[add_idx::MORF_TIME2] as i32;
-        if let Some(v) = cx.dial(pos2(rx[1], gy2), dr, "MORPH T2", None, mt2, 0, 127, 64, false, None, "ac-mt2") {
+        if let Some(v) = cx.dial(pos2(rx[1], gy2), dr, "MORPH T2", None, mt2, 0, 127, rp[add_idx::MORF_TIME2] as i32, false, None, "ac-mt2") {
             self.set_add_common(s, add_idx::MORF_TIME2, v as u8);
         }
         let mt3 = self.patch.add_kits[s].params[add_idx::MORF_TIME3] as i32;
-        if let Some(v) = cx.dial(pos2(rx[2], gy2), dr, "MORPH T3", None, mt3, 0, 127, 64, false, None, "ac-mt3") {
+        if let Some(v) = cx.dial(pos2(rx[2], gy2), dr, "MORPH T3", None, mt3, 0, 127, rp[add_idx::MORF_TIME3] as i32, false, None, "ac-mt3") {
             self.set_add_common(s, add_idx::MORF_TIME3, v as u8);
         }
         let mt4 = self.patch.add_kits[s].params[add_idx::MORF_TIME4] as i32;
-        if let Some(v) = cx.dial(pos2(rx[3], gy2), dr, "MORPH T4", None, mt4, 0, 127, 64, false, None, "ac-mt4") {
+        if let Some(v) = cx.dial(pos2(rx[3], gy2), dr, "MORPH T4", None, mt4, 0, 127, rp[add_idx::MORF_TIME4] as i32, false, None, "ac-mt4") {
             self.set_add_common(s, add_idx::MORF_TIME4, v as u8);
         }
     }
@@ -519,45 +525,47 @@ impl Gui {
         let exs = [104.0, 214.0, 324.0, 434.0, 544.0, 654.0, 764.0];
 
         let p = self.patch.add_kits[s].params.clone();
-        if let Some(v) = cx.dial(pos2(exs[0], y1), dr, "BIAS", None, p[add_idx::FF_BIAS] as i32, 0, 127, 64, true, None, "ff-bias") {
+        let rp = self.reference.add_kits[s].params.clone();
+        if let Some(v) = cx.dial(pos2(exs[0], y1), dr, "BIAS", None, p[add_idx::FF_BIAS] as i32, 0, 127, rp[add_idx::FF_BIAS] as i32, true, None, "ff-bias") {
             self.set_add_common(s, add_idx::FF_BIAS, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[1], y1), dr, "ENV DEPTH", None, p[add_idx::FF_ENV_DEPTH] as i32, 1, 127, 64, true, None, "ff-edep") {
+        if let Some(v) = cx.dial(pos2(exs[1], y1), dr, "ENV DEPTH", None, p[add_idx::FF_ENV_DEPTH] as i32, 1, 127, rp[add_idx::FF_ENV_DEPTH] as i32, true, None, "ff-edep") {
             self.set_add_common(s, add_idx::FF_ENV_DEPTH, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[2], y1), dr, "VEL DEPTH", None, p[add_idx::FF_VELO_DEPTH] as i32, 1, 127, 64, true, None, "ff-vdep") {
+        if let Some(v) = cx.dial(pos2(exs[2], y1), dr, "VEL DEPTH", None, p[add_idx::FF_VELO_DEPTH] as i32, 1, 127, rp[add_idx::FF_VELO_DEPTH] as i32, true, None, "ff-vdep") {
             self.set_add_common(s, add_idx::FF_VELO_DEPTH, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[3], y1), dr, "KS DEPTH", None, p[add_idx::FF_KS_DEPTH] as i32, 1, 127, 64, true, None, "ff-ksdep") {
+        if let Some(v) = cx.dial(pos2(exs[3], y1), dr, "KS DEPTH", None, p[add_idx::FF_KS_DEPTH] as i32, 1, 127, rp[add_idx::FF_KS_DEPTH] as i32, true, None, "ff-ksdep") {
             self.set_add_common(s, add_idx::FF_KS_DEPTH, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[4], y1), dr, "ATK RATE", None, p[add_idx::FF_ATK_RATE] as i32, 0, 127, 64, false, None, "ff-ar") {
+        if let Some(v) = cx.dial(pos2(exs[4], y1), dr, "ATK RATE", None, p[add_idx::FF_ATK_RATE] as i32, 0, 127, rp[add_idx::FF_ATK_RATE] as i32, false, None, "ff-ar") {
             self.set_add_common(s, add_idx::FF_ATK_RATE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[5], y1), dr, "ATK LVL", None, p[add_idx::FF_ATK_LVL] as i32, 0, 127, 64, true, None, "ff-al") {
+        if let Some(v) = cx.dial(pos2(exs[5], y1), dr, "ATK LVL", None, p[add_idx::FF_ATK_LVL] as i32, 0, 127, rp[add_idx::FF_ATK_LVL] as i32, true, None, "ff-al") {
             self.set_add_common(s, add_idx::FF_ATK_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[6], y1), dr, "D1 RATE", None, p[add_idx::FF_D1_RATE] as i32, 0, 127, 64, false, None, "ff-d1r") {
+        if let Some(v) = cx.dial(pos2(exs[6], y1), dr, "D1 RATE", None, p[add_idx::FF_D1_RATE] as i32, 0, 127, rp[add_idx::FF_D1_RATE] as i32, false, None, "ff-d1r") {
             self.set_add_common(s, add_idx::FF_D1_RATE, v as u8);
         }
 
-        if let Some(v) = cx.dial(pos2(exs[0], y2), dr, "D1 LVL", None, p[add_idx::FF_D1_LVL] as i32, 0, 127, 64, true, None, "ff-d1l") {
+        if let Some(v) = cx.dial(pos2(exs[0], y2), dr, "D1 LVL", None, p[add_idx::FF_D1_LVL] as i32, 0, 127, rp[add_idx::FF_D1_LVL] as i32, true, None, "ff-d1l") {
             self.set_add_common(s, add_idx::FF_D1_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[1], y2), dr, "D2 RATE", None, p[add_idx::FF_D2_RATE] as i32, 0, 127, 64, false, None, "ff-d2r") {
+        if let Some(v) = cx.dial(pos2(exs[1], y2), dr, "D2 RATE", None, p[add_idx::FF_D2_RATE] as i32, 0, 127, rp[add_idx::FF_D2_RATE] as i32, false, None, "ff-d2r") {
             self.set_add_common(s, add_idx::FF_D2_RATE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[2], y2), dr, "D2 LVL", None, p[add_idx::FF_D2_LVL] as i32, 0, 127, 64, true, None, "ff-d2l") {
+        if let Some(v) = cx.dial(pos2(exs[2], y2), dr, "D2 LVL", None, p[add_idx::FF_D2_LVL] as i32, 0, 127, rp[add_idx::FF_D2_LVL] as i32, true, None, "ff-d2l") {
             self.set_add_common(s, add_idx::FF_D2_LVL, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[3], y2), dr, "REL RATE", None, p[add_idx::FF_REL_RATE] as i32, 0, 127, 64, false, None, "ff-rr") {
+        if let Some(v) = cx.dial(pos2(exs[3], y2), dr, "REL RATE", None, p[add_idx::FF_REL_RATE] as i32, 0, 127, rp[add_idx::FF_REL_RATE] as i32, false, None, "ff-rr") {
             self.set_add_common(s, add_idx::FF_REL_RATE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(exs[4], y2), dr, "REL LVL", None, p[add_idx::FF_REL_LVL] as i32, 0, 127, 64, true, None, "ff-rl") {
+        if let Some(v) = cx.dial(pos2(exs[4], y2), dr, "REL LVL", None, p[add_idx::FF_REL_LVL] as i32, 0, 127, rp[add_idx::FF_REL_LVL] as i32, true, None, "ff-rl") {
             self.set_add_common(s, add_idx::FF_REL_LVL, v as u8);
         }
-        let ffloop = p[add_idx::FF_LOOP].min(2) as usize;
-        if let Some(v) = cx.dial(pos2(exs[5], y2), dr, "ENV LOOP", None, ffloop as i32, 0, 2, 0, false, Some(HARM_LOOP_NAMES[ffloop]), "ff-loop") {
+        let ffloop = p[add_idx::FF_LOOP].min(2) as i32;
+        let ref_ffloop = rp[add_idx::FF_LOOP].min(2) as i32;
+        if let Some(v) = cx.dial_with_labels(pos2(exs[5], y2), dr, "ENV LOOP", None, ffloop, 0, 2, ref_ffloop, false, |v| HARM_LOOP_NAMES[v as usize].to_string(), "ff-loop") {
             self.set_add_common(s, add_idx::FF_LOOP, v as u8);
         }
 
@@ -569,10 +577,10 @@ impl Gui {
         if let Some(v) = cx.selector(pos2(870.0, 558.0), &FF_LFO_SHAPE_NAMES, lfo_sh, 12.0, "ff-lfo-sh") {
             self.set_add_common(s, add_idx::FF_LFO_SHAPE, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(954.0, 686.0), 48.0, "LFO SPEED", None, p[add_idx::FF_LFO_SPEED] as i32, 0, 127, 40, false, None, "ff-lfo-spd") {
+        if let Some(v) = cx.dial(pos2(954.0, 686.0), 48.0, "LFO SPEED", None, p[add_idx::FF_LFO_SPEED] as i32, 0, 127, rp[add_idx::FF_LFO_SPEED] as i32, false, None, "ff-lfo-spd") {
             self.set_add_common(s, add_idx::FF_LFO_SPEED, v as u8);
         }
-        if let Some(v) = cx.dial(pos2(1134.0, 686.0), 48.0, "LFO DEPTH", None, p[add_idx::FF_LFO_DEPTH] as i32, 0, 127, 0, false, None, "ff-lfo-dep") {
+        if let Some(v) = cx.dial(pos2(1134.0, 686.0), 48.0, "LFO DEPTH", None, p[add_idx::FF_LFO_DEPTH] as i32, 0, 127, rp[add_idx::FF_LFO_DEPTH] as i32, false, None, "ff-lfo-dep") {
             self.set_add_common(s, add_idx::FF_LFO_DEPTH, v as u8);
         }
     }

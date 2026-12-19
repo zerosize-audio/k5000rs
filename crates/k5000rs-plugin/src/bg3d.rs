@@ -85,6 +85,7 @@ pub enum BgView {
     Amp,
     Mod,
     Fx,
+    Analyzer,
     Rom,
     Setup,
 }
@@ -322,6 +323,23 @@ const fn view_preset(view: BgView) -> ViewPreset {
                 w: 1.65,
                 h: 0.48,
                 d: 0.38,
+            }),
+        },
+        BgView::Analyzer => ViewPreset {
+            cam_pos: [-9.2, 6.4, -15.4],
+            look_at: [-1.40, -0.15, -2.20],
+            base_yaw: 0.0,
+            sway_amp: 0.045,
+            spin_speed: 0.04,
+            cutoff_alpha: 0.35,
+            hover_tilt_x: -0.012,
+            focus_box: Some(FocusBox {
+                x: -1.40,
+                y: -0.22,
+                z: -2.38,
+                w: 2.20,
+                h: 0.56,
+                d: 0.36,
             }),
         },
         // ROM Builder focuses right onto the K5000R's 3.5" Floppy Disk Drive!
