@@ -150,36 +150,66 @@ pub fn category_for_wave(idx: usize) -> WaveCategory {
         // === Bank B GM / Workstation PCM Waves (`0..340` == Kawai #1..#341) ===
         0..=9 => WaveCategory::Piano,           // OldUprit1..E.Grand3
         10..=15 => WaveCategory::EPiano,        // Metallic1, E.Piano1..4
-        16 => WaveCategory::Clavi,              // Clavi 1
+        16 => WaveCategory::Clavi,              // Clavi1
         17..=24 => WaveCategory::Organ,         // Drawbar1..ChrcOrg2
-        25..=33 => WaveCategory::Bell,          // Celesta..Stl Drum
+        25..=27 | 29 | 32 => WaveCategory::Bell,// Celesta1, Vibe, Glocken1..2, TubulBel
+        28 | 31 | 33 => WaveCategory::MalletPerc, // Marimba, Xylophon, Stl Drum
+        30 => WaveCategory::SynthPad,           // NewAge1
         34..=35 => WaveCategory::PercAttack,    // Timpani1, CncertBD1
-        36..=79 => WaveCategory::PluckGuitar,   // NylonGt1..Harp/Plucks
-        80..=98 => WaveCategory::AcousticBass,  // Ac.Bass..SlapBas
-        99..=104 => WaveCategory::SynthBass,    // HouseBass / SynBass
-        105..=123 => WaveCategory::Strings,     // Violin/Viola/Orch/Pizz
-        124..=127 => WaveCategory::Crystal,     // Rain/Bell FX
-        128..=135 => WaveCategory::Brass,       // SynBras
-        136..=141 => WaveCategory::SynthPad,    // Sci-Fi / Synth Pads
-        142..=159 => WaveCategory::VocalPad,    // Choir Aah / Voice Ooh / Bright Pad
-        160..=171 => WaveCategory::Brass,       // Orch Hit / Tuba / Horns
-        172..=176 => WaveCategory::Woodwind,    // Saxophones
-        177..=183 => WaveCategory::Brass,       // Brass / Trumpet
-        184..=201 => WaveCategory::Woodwind,    // Winds / Flute / Calliope
-        202..=211 => WaveCategory::MalletPerc,  // Melo.Tom / Castanet / Perc
-        212..=224 => WaveCategory::Woodwind,    // Recorder / TenorSax
-        225..=263 => WaveCategory::FxNoiseLoop, // Fret noise / SFX
-        264..=271 => WaveCategory::AcousticBass,// Finger Bass
-        272..=283 => WaveCategory::SynthSaw,    // SawLead / Bass&Lead
-        284..=291 => WaveCategory::SynthSquare, // SquareLead
-        292..=295 => WaveCategory::Clavi,       // Clavi2
-        296..=308 => WaveCategory::Organ,       // DetunOr / ReedOrgn
-        309..=313 => WaveCategory::Bandoneon,   // TangoAccordion
-        314..=323 => WaveCategory::PluckGuitar, // Kalimba / MellowGtr
+        36..=39 | 41 | 43..=52 | 54..=66 | 68..=78 => WaveCategory::PluckGuitar, // Guitars/Banjo/Sitar/Harp
+        40 | 42 => WaveCategory::SynthPad,      // Atmosphr1, Sci-Fi1
+        53 => WaveCategory::SynthBass,          // TubeBass1
+        67 => WaveCategory::Organ,              // RockOrgn1
+        79..=86 | 88 | 90..=91 | 94..=96 => WaveCategory::AcousticBass, // Ac.Bass1..4, FngBass, PickBass, Fretless, SlapBas
+        87 | 89 | 92..=93 => WaveCategory::PluckGuitar, // MutePlck1..2, FunkGtr1..2
+        97..=103 => WaveCategory::SynthBass,    // SynBass1..5, HouseBass1..2
+        104..=116 | 119..=121 | 123 => WaveCategory::Strings, // Violin..Strings4, Pizzicto, SynStrg1..2
+        117..=118 | 124 | 126..=127 => WaveCategory::SynthPad, // Atmosphr2, Sweep1, Poly Syn1, Soundtrk1..2
+        122 => WaveCategory::Brass,             // SynBras1
+        125 => WaveCategory::Crystal,           // Rain1
+        128 => WaveCategory::SynthBass,         // SynBass5
+        129..=130 => WaveCategory::Strings,     // SynStrg3..4
+        131..=132 => WaveCategory::Brass,       // SynBras2..3
+        133..=137 | 140..=141 | 144 | 147..=149 | 152 | 154 => WaveCategory::SynthPad, // Chiff/Fifth/Sci-Fi2/Halo/Sweep2/NewAge2
+        138..=139 | 142..=143 | 146 | 150..=151 | 153 | 155 => WaveCategory::VocalPad, // ChorAah/Voice1/Choir/Voi Ooh/SynVoice
+        145 => WaveCategory::Organ,             // RockOrgn2
+        156 => WaveCategory::Strings,           // Orchstra2
+        157..=172 | 179 => WaveCategory::Brass, // Oct.Bras, BrasSect, Brass, Orch hit, Trumpet, Tuba, TromBone, FrenchHr1..2
+        173..=178 | 180..=182 => WaveCategory::Woodwind, // Saxes, Bassoon, EnglHorn
+        183 => WaveCategory::Oboe,              // Oboe
+        184..=197 | 199 => WaveCategory::Woodwind, // Winds, Shanai, BagPipe, Clarinet, Flute, Piccolo, PanFlute, Calliope, Shakhach
+        198 => WaveCategory::VocalPad,          // Voice2
+        200 => WaveCategory::MalletPerc,        // Kalimba1
+        201..=210 => WaveCategory::PercAttack,  // Agogo, WoodBlok, Toms, Syn.Drum, E.Percus, Scratch, Castanet, TaikoDrm
+        211 => WaveCategory::FxNoiseLoop,       // RevCymb1
+        212 => WaveCategory::Crystal,           // WndChime
+        213 => WaveCategory::BreathAirLoop,     // BrthNoiz
+        214..=218 | 220..=222 => WaveCategory::Woodwind, // Flute3..4, Recorder1, PanFlute2, Ocarina1, Piccolo2, TenorSax2
+        219 => WaveCategory::Organ,             // DrawBar4
+        223..=263 => WaveCategory::FxNoiseLoop, // SeaShore, Wind, FretNoiz, SFX, Omni1..2, Rain3
+        264 | 270 => WaveCategory::PluckGuitar, // MuteGtr2, FeedbkGt2
+        265 => WaveCategory::Bell,              // MusicBox1
+        266 => WaveCategory::BottomBass,        // Sine (pure fundamental)
+        267 => WaveCategory::Strings,           // Bowed1
+        268 | 271 => WaveCategory::PercAttack,  // ConcrtBD2, Timpani2
+        269 => WaveCategory::AcousticBass,      // FngBass3
+        272..=283 => WaveCategory::SynthSaw,    // SawLead / Dr.Solo / DistClav / Bass&Ld / Poly Syn2
+        284..=289 => WaveCategory::SynthSquare, // SquarLd1..4, Dist.Sqr1..2
+        290..=292 => WaveCategory::EPiano,      // E.Piano5..7
+        293 => WaveCategory::Clavi,             // Clavi2
+        294..=295 => WaveCategory::Harpsichord, // Hrpschrd1..2
+        296..=300 | 302..=305 => WaveCategory::Organ, // PercOrg3..4, DrawBar5, DetunOr2..3, 60's Org, ChrcOrg3, ReedOrgn1..2
+        301 => WaveCategory::CheesyOrgan,       // CheseOrg
+        306..=312 => WaveCategory::Bandoneon,   // Accord.1..4, TangoAcd1..2, Harmnica
+        313..=314 | 318..=319 => WaveCategory::Bell, // Celesta2, MusicBox2, TnklBell1..2
+        315..=316 => WaveCategory::Crystal,     // Crystal1..2
+        317 => WaveCategory::MalletPerc,        // Kalimba2
+        320..=323 => WaveCategory::PluckGuitar, // JazzGtr2, MelowGt1..2, Hawaiian
         324..=326 => WaveCategory::SynthBass,   // SynBass6..8
         327..=328 => WaveCategory::Brass,       // SynBras4..5
-        329..=334 => WaveCategory::SynthPad,    // Warm1..Goblns2
-        335..=340 => WaveCategory::Woodwind,    // Whistle..Shanai2
+        329..=330 | 332..=334 => WaveCategory::SynthPad, // Warm1..2, Sweep3..4, Goblns2
+        331 => WaveCategory::Strings,           // Bowed2
+        335..=340 => WaveCategory::Woodwind,    // Whistle1..2, Ocarina2, Recorder2, BagPipe2, Shanai2
 
         // === K5000 S/R/W Additive-Bank PCM Waves (`341..463` == Kawai #342..#464) ===
         // 341..348: #342 Piano Noise Attack .. #349 Zipper Noise Attack (8 one-shot noise/inst attacks)
@@ -584,11 +614,15 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             (out, true)
         }
         WaveCategory::BottomBass => {
-            // Deep sub-fundamental warm bass (#422 Bottom Cyc)
+            // Deep sub-fundamental warm bass (#422 Bottom Cyc) or pure Sine (#267 Sine)
             let n = loop_len_32;
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
-            let weights = [1.0f32, 0.48, 0.18, 0.08, 0.03];
+            let weights: &[f32] = if idx == 266 {
+                &[1.0]
+            } else {
+                &[1.0, 0.48, 0.18, 0.08, 0.03]
+            };
             let max_h = cap_harmonics(weights.len(), mip_tier);
             for h0 in 0..max_h {
                 let w = std::f64::consts::TAU * cycles * ((h0 + 1) as f64) / (n as f64);
@@ -867,27 +901,29 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             (out, true)
         }
         WaveCategory::BreathAirLoop => {
-            // Instrument-tailored tonal breath/chiff/bow/sparkle noise loops (#350..#357)!
-            // 128-cycle (0.49s) + 1024-sample crossfade -> silky, distinct per instrument, zero flutter!
+            // Instrument-tailored spectral breath/chiff/bow/motor noise residuals (#350..#357, #214 BrthNoiz)!
+            // On the real K5000, these are sculpted air/friction residuals layered with ADD sources
+            // (used in EvilNoiz, SciFi, ScrmNoyz, BladeRun, Boreal, CalZone, GlassPad, Breath).
+            // Sculpted bandpassed air leads with a subtle (-10 dB) ghostly tonal core; 128-cycle + 1024-sample xfade.
             let n = loop_len_128;
             let mut out = vec![0.0f32; n];
             let (harms, a_lp, a_hp, air_gain): (&[(usize, f32)], f32, f32, f32) = match idx {
-                // #350 Organ Noise Loop (CalZone, GlassPad, BritLite): warm drawbar + silky blower air
-                349 => (&[(1, 0.65), (2, 0.42), (3, 0.22), (4, 0.16)], 0.18, 0.06, 0.32),
-                // #351 Violin Noise Loop (BladeRun, Celleadd): warm bowed core + rosin bow air
-                350 => (&[(1, 0.58), (2, 0.44), (3, 0.32), (4, 0.18)], 0.24, 0.09, 0.34),
-                // #352 Crystal Noise Loop (KitaroLd, Micron): delicate glassy overtones + high sparkle air
-                351 => (&[(1, 0.45), (2, 0.32), (4, 0.28), (6, 0.20)], 0.32, 0.14, 0.36),
-                // #353 Sax Breath Loop (Ancient, BladeRun): reedy breath core + warm mid breath
-                352 => (&[(1, 0.55), (2, 0.36), (3, 0.28), (5, 0.14)], 0.19, 0.06, 0.38),
-                // #354 Panflute Noise Loop (Boreal, Breath): hollow odd-harmonic flute + classic chiff air
-                353 => (&[(1, 0.70), (3, 0.28), (5, 0.10)], 0.22, 0.07, 0.42),
-                // #355 Pipe Noise Loop (@Vocodor, DaMachin): hollow pipe fundamental + smooth tube air
-                354 => (&[(1, 0.65), (2, 0.25), (3, 0.18)], 0.16, 0.05, 0.38),
-                // #356 Saw Noise Loop (NoyxHit1): filtered saw buzz + bright air
-                355 => (&[(1, 0.60), (2, 0.45), (3, 0.32), (4, 0.24), (5, 0.18), (6, 0.14)], 0.28, 0.08, 0.38),
-                // #357 Gorgo Noise Loop (NoyxHit1): dark guttural formant breath
-                _ => (&[(1, 0.60), (2, 0.48), (3, 0.36)], 0.13, 0.04, 0.40),
+                // #350 Organ Noise Loop (EvilNoiz, CalZone, GlassPad, BritLite): blower air + faint drawbar whisper
+                349 => (&[(1, 0.14), (2, 0.09), (3, 0.06)], 0.20, 0.06, 0.95),
+                // #351 Violin Noise Loop (SciFi, ScrmNoyz, BladeRun, Celleadd): silky rosin bow noise + soft string body
+                350 => (&[(1, 0.12), (2, 0.10), (3, 0.07)], 0.28, 0.10, 0.95),
+                // #352 Crystal Noise Loop (KitaroLd, Micron): airy high-band shimmer + delicate glassy partials
+                351 => (&[(2, 0.14), (4, 0.12), (6, 0.08)], 0.36, 0.16, 0.95),
+                // #353 Sax Breath Loop (SciFi, Ancient, BladeRun): warm mid-band breathy sax reed air
+                352 => (&[(1, 0.14), (2, 0.09), (3, 0.07)], 0.21, 0.07, 0.95),
+                // #354 Panflute Noise Loop (Boreal, Breath): classic hollow flute chiff air + gentle odd whisper
+                353 => (&[(1, 0.18), (3, 0.08)], 0.24, 0.08, 0.95),
+                // #355 Pipe Noise Loop (@Vocodor, DaMachin): smooth hollow tube wind + faint pipe fundamental
+                354 => (&[(1, 0.16), (2, 0.06)], 0.17, 0.05, 0.95),
+                // #356 Saw Noise Loop (NoyxHit1): bright raspy filtered saw-chiff noise
+                355 => (&[(1, 0.16), (2, 0.12), (3, 0.09), (4, 0.06)], 0.34, 0.09, 0.95),
+                // #357 Gorgo Noise Loop (NoyxHit1) & #214 BrthNoiz: dark guttural formant breath
+                _ => (&[(1, 0.15), (2, 0.11), (3, 0.08)], 0.14, 0.04, 0.95),
             };
             for &(h, a) in harms {
                 let w = std::f64::consts::TAU * 128.0 * (h as f64) / (n as f64);
@@ -1083,29 +1119,39 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             (out, false)
         }
         WaveCategory::OmnibusLoop => {
-            // Evolving rhythmic/metallic tonal synth loops (#457..#464 Omnibus Loop 1..8)
-            // 128-cycle (0.49s) with distinct rhythmic harmonic patterns per Omnibus 1..8!
+            // 8 genuinely distinct evolving electronic/rhythmic synth loops (#457..#464 Omnibus Loop 1..8)!
+            // Used in ElectHvn (#459), Steel & Thumper (#464), Gate4_#1/#2/#4 (#461/#458), Cyber@FX (#463), Gruppen (#460).
             let n = loop_len_128;
             let mut out = vec![0.0f32; n];
             let max_h = cap_harmonics(10, mip_tier);
-            let partials: &[(f64, f32)] = &[
-                (128.0, 0.85),
-                (192.0, 0.50),
-                (256.0, 0.42),
-                (384.0, 0.30),
-                (512.0, 0.22),
-            ];
+            let (partials, beats, mod_depth): (&[(f64, f32)], f32, f32) = match idx {
+                // Omnibus 1 (#457): bright rhythmic fifth arpeggio pulse
+                456 => (&[(128.0, 0.85), (192.0, 0.58), (256.0, 0.45), (384.0, 0.30)], 4.0, 0.48),
+                // Omnibus 2 (#458, Gate4_#4): punchy gated octave-chord pulse
+                457 => (&[(128.0, 0.90), (256.0, 0.65), (384.0, 0.42), (512.0, 0.32), (640.0, 0.22)], 4.0, 0.58),
+                // Omnibus 3 (#459, ElectHvn): ethereal shimmering bell-pad texture
+                458 => (&[(128.0, 0.72), (256.0, 0.48), (384.0, 0.42), (512.0, 0.32), (768.0, 0.22)], 2.0, 0.30),
+                // Omnibus 4 (#460, Gruppen): metallic FM-clang rhythmic sequence
+                459 => (&[(128.0, 0.80), (180.0, 0.52), (256.0, 0.40), (360.0, 0.32), (512.0, 0.20)], 3.0, 0.52),
+                // Omnibus 5 (#461, Gate4_#1/#2): syncopated harmonic synth gate
+                460 => (&[(128.0, 0.88), (192.0, 0.55), (320.0, 0.44), (448.0, 0.28), (512.0, 0.22)], 3.0, 0.56),
+                // Omnibus 6 (#462): sweeping hollow odd-harmonic pulse
+                461 => (&[(128.0, 0.90), (384.0, 0.55), (640.0, 0.34), (896.0, 0.18)], 2.0, 0.45),
+                // Omnibus 7 (#463, Cyber@FX): sci-fi crystalline FM pulse
+                462 => (&[(128.0, 0.75), (256.0, 0.48), (354.0, 0.44), (512.0, 0.30), (692.0, 0.22)], 4.0, 0.50),
+                // Omnibus 8 (#464, Steel & Thumper): deep pulsing metallic/sub-harmonic industrial groove
+                _ => (&[(128.0, 1.00), (192.0, 0.46), (256.0, 0.62), (384.0, 0.34), (512.0, 0.28), (640.0, 0.20)], 2.0, 0.54),
+            };
             for (pi, &(cyc, a)) in partials.iter().enumerate() {
                 if pi >= max_h {
                     break;
                 }
                 let w = std::f64::consts::TAU * cyc / (n as f64);
-                add_sine(&mut out, a, w, (variant * 0.6) as f64);
+                add_sine(&mut out, a, w, (pi as f64) * 0.55 + (variant as f64) * 0.4);
             }
-            let beats = 2.0 + ((idx % 3) as f32);
             for (i, x) in out.iter_mut().enumerate() {
                 let t = (i as f32) / (n as f32);
-                let pulse = 0.52 + 0.48 * (TAU * beats * t + variant).sin();
+                let pulse = (1.0 - mod_depth) + mod_depth * (0.5 + 0.5 * (TAU * beats * t).sin());
                 *x *= pulse;
             }
             (out, true)
