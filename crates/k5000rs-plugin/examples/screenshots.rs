@@ -9,6 +9,13 @@
 //! Usage:
 //!   K5000_FW_PATH=/path/to/STMATE.SYS cargo run --release -p k5000rs-plugin --example screenshots -- <out-dir>
 
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("screenshots example requires macOS CGL offscreen OpenGL.");
+}
+
+#[cfg(target_os = "macos")]
+mod macos_screenshots {
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
 use std::io::BufWriter;
@@ -288,7 +295,7 @@ fn capture_page(
     println!("Saved {}", path.display());
 }
 
-fn main() {
+pub fn main() {
     let out_dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)
@@ -456,4 +463,10 @@ fn main() {
 
     drop(engine);
     println!("Screenshots rendered cleanly to {}", out_dir.display());
+}
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos_screenshots::main();
 }

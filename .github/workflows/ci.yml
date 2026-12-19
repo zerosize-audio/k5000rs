@@ -1,0 +1,204 @@
+# Tests and plugin release builds for macOS (Universal: CLAP, VST3, AUv2),
+# Windows (x86_64: CLAP, VST3), and Linux (x86_64: CLAP, VST3).
+#
+# Plugins are only built once every test passes on all three platforms. Warnings are
+# errors throughout. On main, when the plugin's version (in crates/k5000rs-plugin/Cargo.toml)
+# has no release yet, the built plugins are published as that release (creating the
+# `v<version>` tag); pushes without a version bump release nothing. Release notes come
+# from .github/release-notes/v<version>.md when present.
+#
+# Tests that exercise the real FR30/K018/K015 silicon fetch Kawai's OS v4.03 archive at
+# run time (.github/scripts/fetch-os-files.sh) into the runner's temp folder. It is never
+# committed, cached, or uploaded; plugins load the user's own STMATE.SYS at run time.
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  LINUX_DEPS: >-
+    libasound2-dev libgl-dev libegl-dev libjack-dev libx11-xcb-dev libxcb1-dev
+    libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev
+    libxcb-xfixes0-dev libwayland-dev libgtk-3-dev
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: macos-arm64, os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.name }}
+
+      - name: Fetch Kawai K5000W OS v4.03 for silicon tests
+        run: |
+          .github/scripts/fetch-os-files.sh "$RUNNER_TEMP/os-files"
+          fw_dir="$(cd "$RUNNER_TEMP/os-files" && (pwd -W 2>/dev/null || pwd))"
+          echo "K5000_FW_PATH=$fw_dir/STMATE.SYS" >> "$GITHUB_ENV"
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --release --locked --no-fail-fast
+
+  package:
+    name: package (${{ matrix.name }})
+    needs: [test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: macos-universal, os: macos-latest }
+          - { name: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package-${{ matrix.name }}
+
+      - name: Bundle CLAP and VST3
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+            cargo xtask bundle-universal k5000rs-plugin --release
+          else
+            cargo xtask bundle k5000rs-plugin --release
+          fi
+
+      - name: Wrap CLAP as Audio Unit (v2)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cmake -S packaging/auv2 -B target/auv2 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          cmake --build target/auv2
+          cp -R target/auv2/k5000rs.component target/bundled/
+          codesign --force --deep --sign - target/bundled/k5000rs.clap
+          codesign --force --deep --sign - target/bundled/k5000rs.vst3
+          codesign --force --deep --sign - target/bundled/k5000rs.component
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k5000rs-${{ matrix.name }}
+          path: target/bundled/
+
+      # Zipped on the runner so macOS/Linux bundles preserve executable file modes.
+      - name: Zip for release
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/k5000rs-plugin/Cargo.toml | head -1)
+          dir="k5000rs-${version}-${{ matrix.name }}"
+          mkdir -p "dist/$dir"
+          cp -R target/bundled/. "dist/$dir/"
+          cp LICENSE README.md "dist/$dir/"
+          cd dist
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            7z a "$dir.zip" "$dir" > /dev/null
+          else
+            zip -qry "$dir.zip" "$dir"
+          fi
+          rm -rf "$dir"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*.zip
+
+  # Decide whether this commit should cut a release: on main, with a version not yet tagged.
+  plan:
+    needs: package
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/k5000rs-plugin/Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" > /dev/null 2>&1; then
+            echo "v$version is already released"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "releasing v$version"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ needs.plan.outputs.version }}"
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+          notes=".github/release-notes/v$version.md"
+          if [[ -f "$notes" ]]; then
+            set -- --notes-file "$notes"
+          else
+            set -- --generate-notes
+          fi
+          gh release create "v$version" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "k5000rs $version" "$@"

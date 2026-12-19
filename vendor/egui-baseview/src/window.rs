@@ -537,6 +537,7 @@ where
         self.had_keyboard_input = wants_kb;
     }
 
+    #[allow(unused_variables)]
     fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
         match &event {
             baseview::Event::Mouse(event) => match event {
