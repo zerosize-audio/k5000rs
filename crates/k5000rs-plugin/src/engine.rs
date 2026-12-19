@@ -147,6 +147,15 @@ pub struct Shared {
     pub peak_r_x1000: AtomicU32,
     pub mn19412_tx: AtomicU64,
     pub offline: AtomicBool,
+    /// Dynamic ring lead in native 44.1 kHz frames (matches reported DAW PDC, >= max buffer size).
+    pub lead_frames: AtomicU32,
+    /// True once `Engine::spawn_with_state` has launched the worker thread.
+    pub engine_spawned: AtomicBool,
+    /// Set by `SavedProjectField::set()` so `process()` re-syncs cached DAW macro values
+    /// without overwriting the restored patch's per-source parameters.
+    pub macros_resync_needed: AtomicBool,
+    /// Lock-free, allocation-free MIDI Program Change slot queued from `process()` (`-1` = none).
+    pub pending_bank_a_pc: AtomicI32,
     pub patch_rev: AtomicU64,
     /// Bumped ONLY when a new program is loaded / booted (resets the editor's "reference" baseline).
     pub program_rev: AtomicU64,
@@ -168,6 +177,7 @@ pub struct Shared {
     pub active_patch: RwLock<SinglePatch>,
     pub firmware_bytes: RwLock<Option<Vec<u8>>>,
     pub analyzer: AnalyzerRing,
+    wake_flag: AtomicBool,
     wake_mu: Mutex<bool>,
     wake_cv: Condvar,
 }
@@ -186,6 +196,10 @@ impl Shared {
             peak_r_x1000: AtomicU32::new(0),
             mn19412_tx: AtomicU64::new(0),
             offline: AtomicBool::new(false),
+            lead_frames: AtomicU32::new(TARGET_LEAD_FRAMES as u32),
+            engine_spawned: AtomicBool::new(false),
+            macros_resync_needed: AtomicBool::new(false),
+            pending_bank_a_pc: AtomicI32::new(-1),
             patch_rev: AtomicU64::new(1),
             program_rev: AtomicU64::new(1),
             current_bank_a_idx: AtomicU32::new(0),
@@ -206,6 +220,7 @@ impl Shared {
             active_patch: RwLock::new(SinglePatch::default()),
             firmware_bytes: RwLock::new(None),
             analyzer: AnalyzerRing::new(),
+            wake_flag: AtomicBool::new(false),
             wake_mu: Mutex::new(false),
             wake_cv: Condvar::new(),
         })
@@ -222,15 +237,18 @@ impl Shared {
     }
 
     pub fn wake(&self) {
+        self.wake_flag.store(true, Ordering::Release);
         if let Ok(mut guard) = self.wake_mu.lock() {
             *guard = true;
             self.wake_cv.notify_one();
         }
     }
 
-    /// Non-blocking wakeup safe for the DAW audio thread (never sleeps or allocates).
+    /// Non-blocking wakeup safe for the DAW audio thread (never blocks, sleeps, or allocates).
+    /// Setting `wake_flag` before `try_lock()` prevents lost wakeups under mutex contention.
     #[inline]
     pub fn wake_try(&self) {
+        self.wake_flag.store(true, Ordering::Release);
         if let Ok(mut guard) = self.wake_mu.try_lock() {
             *guard = true;
             self.wake_cv.notify_one();
@@ -238,13 +256,17 @@ impl Shared {
     }
 
     fn wait_timeout(&self, dur: Duration) {
+        if self.wake_flag.swap(false, Ordering::AcqRel) {
+            return;
+        }
         if let Ok(mut guard) = self.wake_mu.lock() {
-            if !*guard {
+            if !*guard && !self.wake_flag.swap(false, Ordering::AcqRel) {
                 let (mut g, _) = self
                     .wake_cv
                     .wait_timeout(guard, dur)
                     .unwrap_or_else(|e| e.into_inner());
                 *g = false;
+                self.wake_flag.store(false, Ordering::Relaxed);
             } else {
                 *guard = false;
             }
@@ -561,6 +583,7 @@ fn worker_main(
                 Control::ReloadFirmware(settings) => {
                     machine = boot_machine(&shared, &settings);
                     cycle_accum = 0.0;
+                    pending_midi = None;
                 }
                 Control::RebuildRom(settings) => {
                     if let Some((ref mut _cpu, ref mut bus, ref fw_bytes)) = machine {
@@ -639,6 +662,7 @@ fn worker_main(
                             *ap = *patch;
                         }
                         shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                        shared.program_rev.fetch_add(1, Ordering::Release);
                         shared.patch_rev.fetch_add(1, Ordering::Release);
                     }
                 }
@@ -686,6 +710,40 @@ fn worker_main(
                         bus.synth.reset_voices();
                     }
                 }
+            }
+        }
+
+        // 1a. Handle lock-free MIDI Program Change queued from the audio thread
+        let pc = shared.pending_bank_a_pc.swap(-1, Ordering::AcqRel);
+        if pc >= 0 {
+            if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                let idx = (pc as u8).min(63);
+                bus.push_midi(&[
+                    0xB0, 123, 0,
+                    0xB0, 74, 64,
+                    0xB0, 71, 64,
+                    0xB0, 73, 64,
+                    0xB0, 75, 64,
+                    0xB0, 72, 64,
+                    0xB0, 0, 100,
+                    0xB0, 32, 0,
+                    0xC0, idx,
+                ]);
+                step_cpu_cycles(cpu, bus, 3_000_000);
+                bus.synth.reset_voices();
+                bus.sync_fx();
+                if let Ok(bank_a) = shared.bank_a.read() {
+                    if let Some(entry) = bank_a.get(idx as usize) {
+                        let mut p = entry.patch.clone();
+                        p.sync_from_work_ram(&*bus.work_ram);
+                        if let Ok(mut ap) = shared.active_patch.write() {
+                            *ap = p;
+                        }
+                    }
+                }
+                shared.current_bank_a_idx.store(idx as u32, Ordering::Relaxed);
+                shared.program_rev.fetch_add(1, Ordering::Release);
+                shared.patch_rev.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -866,9 +924,11 @@ fn worker_main(
             continue;
         };
 
-        // 3. Decide how many frames to render ahead into the lock-free ringbuffer
-        let offline = shared.offline.load(Ordering::Acquire);
-        let target_lead = if offline { AUDIO_RING_CAP / 2 } else { TARGET_LEAD_FRAMES };
+        // 3. Decide how many frames to render ahead into the lock-free ringbuffer.
+        // Use the exact same lead in both realtime & offline modes so offline bounce alignment
+        // matches the DAW PDC reported in `initialize()`.
+        let target_lead = (shared.lead_frames.load(Ordering::Acquire) as usize)
+            .clamp(TARGET_LEAD_FRAMES, AUDIO_RING_CAP / 2);
         let queued = AUDIO_RING_CAP - audio_out.slots();
         if queued >= target_lead || audio_out.slots() < BLOCK_FRAMES {
             shared.wait_timeout(Duration::from_millis(2));

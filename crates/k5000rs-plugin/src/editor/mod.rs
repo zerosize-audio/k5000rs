@@ -272,15 +272,15 @@ pub(crate) struct Gui {
     pub(crate) rand_scope: usize,
     pub(crate) undo_stack: Vec<SinglePatch>,
 
-    // Audition button toggle
-    pub(crate) audition_held: bool,
+    // Audition button state (stores the exact MIDI note sent so AuditionOff / Drop releases it)
+    pub(crate) audition_note: Option<u8>,
 
     // ROM Builder state
     pub(crate) rom_search: String,
     pub(crate) rom_group_filter: usize, // 0 = ALL, 1 = S/R/W (341..463), 2 = GM (0..340), 3 = CUSTOM ONLY
     pub(crate) rom_selected_slot: usize,
     pub(crate) rom_scroll_page: usize,
-    pub(crate) rom_preview_cache: Option<(PathBuf, Vec<(f32, f32)>)>,
+    pub(crate) rom_preview_cache: Option<(PathBuf, Option<Vec<(f32, f32)>>)>,
     pub(crate) rom_cc0_preview_cache: Option<(usize, Vec<(f32, f32)>)>,
     pub(crate) rom_msg: Option<String>,
 
@@ -294,6 +294,14 @@ pub(crate) struct Gui {
     pub(crate) rng: Rng,
     pub(crate) last_interaction: Option<Instant>,
     pub(crate) last_pointer_pos: Option<Pos2>,
+}
+
+impl Drop for Gui {
+    fn drop(&mut self) {
+        if let Some(note) = self.audition_note.take() {
+            self.shared.push_control(Control::AuditionOff { note });
+        }
+    }
 }
 
 impl Gui {
@@ -310,6 +318,25 @@ impl Gui {
             .unwrap_or_default();
         let rev = shared.patch_rev.load(Ordering::Acquire);
         let prog_rev = shared.program_rev.load(Ordering::Acquire);
+        let saved = params.saved_project.read_clone();
+        let imported_bank = if !saved.imported_bank.is_empty() {
+            Some(crate::patch::ImportedBank {
+                title: saved
+                    .imported_bank_name
+                    .unwrap_or_else(|| "USER BANK".into()),
+                patches: saved.imported_bank,
+            })
+        } else {
+            None
+        };
+        let imported_loaded_idx = saved.imported_idx.filter(|&i| {
+            imported_bank
+                .as_ref()
+                .is_some_and(|b| i < b.patches.len())
+        });
+        let showing_imported_bank = imported_loaded_idx.is_some();
+        let prog_sel = imported_loaded_idx
+            .unwrap_or_else(|| shared.current_bank_a_idx.load(Ordering::Relaxed) as usize);
         Self {
             params,
             shared,
@@ -323,18 +350,18 @@ impl Gui {
             harm_loud: true,
             sel_harm: 0,
             fx_slot: 0,
-            prog_page: 0,
-            prog_sel: 0,
-            imported_bank: None,
-            showing_imported_bank: false,
-            imported_loaded_idx: None,
+            prog_page: prog_sel / 28,
+            prog_sel,
+            imported_bank,
+            showing_imported_bank,
+            imported_loaded_idx,
             renaming: None,
             wave_search: String::new(),
             wave_picker_open: false,
             rand_amt: 0.25,
             rand_scope: 0,
             undo_stack: Vec::new(),
-            audition_held: false,
+            audition_note: None,
             rom_search: String::new(),
             rom_group_filter: 1, // Default to K5000 S/R/W Bank A waves (341..463) for immediate relevance!
             rom_selected_slot: 396, // Texture Loop
@@ -349,6 +376,12 @@ impl Gui {
             rng: Rng::new(),
             last_interaction: None,
             last_pointer_pos: None,
+        }
+    }
+
+    pub(crate) fn release_audition(&mut self) {
+        if let Some(note) = self.audition_note.take() {
+            self.shared.push_control(Control::AuditionOff { note });
         }
     }
 
@@ -454,9 +487,35 @@ impl Gui {
             wave_id.clamp(341, 463)
         };
         if src < 6 && self.patch.sources[src].wave_id() != hw_wave {
+            let was_pcm = !self.patch.sources[src].is_additive();
             self.patch.sources[src].set_wave_id(hw_wave);
-            self.shared
-                .push_control(Control::SendSysex(sysex_source_wave(src as u8, hw_wave).to_vec()));
+            let mut syx = Vec::new();
+            syx.extend_from_slice(&sysex_source_wave(src as u8, hw_wave));
+            // When switching PCM -> K018 Additive, push the UI's AdditiveKit right after the
+            // structural wave change (which gets 450k settle cycles in send_sysex_drained_paced)
+            // so STMATE.SYS's freshly allocated kit matches the editor's drawbars & formant.
+            if hw_wave == 512 && was_pcm {
+                let kit = &self.patch.add_kits[src];
+                for i in 0..36 {
+                    syx.extend_from_slice(&sysex_add_common(src as u8, i as u8, kit.params[i]));
+                }
+                for h in 0..64 {
+                    syx.extend_from_slice(&sysex_soft_harm(src as u8, h as u8, kit.soft_harm[h]));
+                    syx.extend_from_slice(&sysex_loud_harm(src as u8, h as u8, kit.loud_harm[h]));
+                }
+                for b in 0..128 {
+                    syx.extend_from_slice(&sysex_formant(src as u8, b as u8, kit.formant[b]));
+                }
+                for h in 0..64 {
+                    let e = kit.harm_env[h];
+                    for stg in 0..4 {
+                        syx.extend_from_slice(&sysex_harm_env(src as u8, h as u8, (stg * 2) as u8, e.rate[stg]));
+                        syx.extend_from_slice(&sysex_harm_env(src as u8, h as u8, (stg * 2 + 1) as u8, e.level[stg]));
+                    }
+                    syx.extend_from_slice(&sysex_harm_env(src as u8, h as u8, 8, e.loop_mode));
+                }
+            }
+            self.shared.push_control(Control::SendSysex(syx));
             self.persist_patch();
         }
     }
@@ -641,6 +700,7 @@ impl Gui {
     }
 
     pub(crate) fn apply_full_patch(&mut self, next: SinglePatch, set_as_ref: bool) {
+        self.release_audition();
         let prev = std::mem::replace(&mut self.patch, next.clone());
         if set_as_ref {
             self.reference = next.clone();
@@ -682,9 +742,8 @@ impl Gui {
                     },
                     PickKind::CustomWavSlot(w) => match import_custom_wav(w, &path) {
                         Ok((stored, info)) => {
-                            if let Some(p) = wav_preview_peaks(&stored, 160) {
-                                self.rom_preview_cache = Some((stored.clone(), p));
-                            }
+                            let peaks = wav_preview_peaks(&stored, 160);
+                            self.rom_preview_cache = Some((stored.clone(), peaks));
                             self.update_settings(|st| {
                                 st.custom_wav_slots.insert(w, stored.clone());
                                 st.rom_mode = RomMode::CustomBuilt;
@@ -764,6 +823,7 @@ impl Gui {
                                 let nm = p.name().to_uppercase();
                                 self.apply_full_patch(p, true);
                                 self.imported_loaded_idx = None;
+                                self.params.saved_project.write_imported_idx(None);
                                 self.fw_msg = Some(format!("IMPORTED PATCH: {nm}"));
                             }
                             Ok(crate::patch::ImportedPatches::Bank(bank)) => {
@@ -772,6 +832,11 @@ impl Gui {
                                 if let Some(first) = bank.patches.first().cloned() {
                                     self.apply_full_patch(first, true);
                                 }
+                                self.params.saved_project.write_imported_bank(
+                                    Some(bank.title.clone()),
+                                    bank.patches.clone(),
+                                    Some(0),
+                                );
                                 self.imported_bank = Some(bank);
                                 self.showing_imported_bank = true;
                                 self.prog_page = 0;
@@ -787,8 +852,13 @@ impl Gui {
                     },
                     PickKind::ExportSysex => {
                         let dump = self.patch.to_sysex_dump();
-                        if std::fs::write(&path, dump).is_ok() {
-                            self.fw_msg = Some(format!("EXPORTED .SYX TO {}", shown_path(&path)));
+                        match std::fs::write(&path, dump) {
+                            Ok(()) => {
+                                self.fw_msg = Some(format!("EXPORTED .SYX TO {}", shown_path(&path)));
+                            }
+                            Err(e) => {
+                                self.fw_msg = Some(format!("EXPORT FAILED: {e}"));
+                            }
                         }
                     }
                     PickKind::ExportRomDir => {
@@ -821,15 +891,40 @@ impl Gui {
             let new_program = prog_rev != self.last_program_rev;
             self.last_patch_rev = rev;
             self.last_program_rev = prog_rev;
-            if let Ok(p) = self.shared.active_patch.read() {
+            let active = self.shared.active_patch.read().ok().map(|p| p.clone());
+            if let Some(p) = active {
                 self.patch = p.clone();
                 if new_program {
+                    self.release_audition();
                     self.reference = p.clone();
                     self.undo_stack.clear();
-                    self.prog_sel = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                    let saved = self.params.saved_project.read_clone();
+                    if !saved.imported_bank.is_empty() && self.imported_bank.is_none() {
+                        self.imported_bank = Some(crate::patch::ImportedBank {
+                            title: saved
+                                .imported_bank_name
+                                .unwrap_or_else(|| "USER BANK".into()),
+                            patches: saved.imported_bank,
+                        });
+                    }
+                    let valid_imp = saved.imported_idx.filter(|&i| {
+                        self.imported_bank
+                            .as_ref()
+                            .is_some_and(|b| i < b.patches.len())
+                    });
+                    if let Some(imp_i) = valid_imp {
+                        self.imported_loaded_idx = Some(imp_i);
+                        self.showing_imported_bank = true;
+                        self.prog_sel = imp_i;
+                        self.prog_page = imp_i / 28;
+                    } else {
+                        self.imported_loaded_idx = None;
+                        self.prog_sel = self.shared.current_bank_a_idx.load(Ordering::Relaxed) as usize;
+                        self.prog_page = self.prog_sel / 28;
+                    }
                     self.params
                         .saved_project
-                        .write_patch(self.prog_sel as u8, p.clone());
+                        .write_patch(self.shared.current_bank_a_idx.load(Ordering::Relaxed) as u8, p);
                 }
                 // Ensure active source index points to an existing source
                 let n = self.patch.common.num_sources() as usize;
@@ -896,6 +991,9 @@ impl Gui {
         let prev_page = self.page;
         let prev_src = self.src;
         let prev_prog = self.prog_sel;
+        let prev_fx_slot = self.fx_slot;
+        let prev_sel_harm = self.sel_harm;
+        let prev_edit_all = self.edit_all_sources;
         let prev_wave_picker = self.wave_picker_open;
         self.sync_from_engine();
         self.update_bg3d(ctx);
@@ -934,7 +1032,14 @@ impl Gui {
             });
 
         let page_changed = self.page != prev_page;
-        if page_changed || self.src != prev_src || self.prog_sel != prev_prog || (self.wave_picker_open && !prev_wave_picker) {
+        if page_changed
+            || self.src != prev_src
+            || self.prog_sel != prev_prog
+            || self.fx_slot != prev_fx_slot
+            || self.sel_harm != prev_sel_harm
+            || self.edit_all_sources != prev_edit_all
+            || (self.wave_picker_open && !prev_wave_picker)
+        {
             clear_inline_edit(ctx);
         }
         if page_changed {
@@ -974,8 +1079,9 @@ impl Gui {
 
         cx.text(pos2(36.0, y), Align2::LEFT_CENTER, "K5000RS", 16.0, INK, true, 5.0);
 
-        let prog_str = if let (true, Some(idx)) =
-            (self.showing_imported_bank && self.imported_bank.is_some(), self.imported_loaded_idx)
+        let prog_str = if let Some(idx) = self
+            .imported_loaded_idx
+            .filter(|_| self.imported_bank.is_some())
         {
             format!("U·{:02}", idx + 1)
         } else {
@@ -1021,12 +1127,15 @@ impl Gui {
         }
 
         let aud_rect = Rect::from_min_size(pos2(912.0, top), vec2(120.0, BUTTON_H));
-        if cx.capsule(aud_rect, if self.audition_held { "STOP NOTE" } else { "AUDITION" }, self.audition_held, "hdr-aud") {
-            self.audition_held = !self.audition_held;
-            if self.audition_held {
-                self.shared.push_control(Control::AuditionNote { note: 60, velocity: 105 });
+        let aud_held = self.audition_note.is_some();
+        if cx.capsule(aud_rect, if aud_held { "STOP NOTE" } else { "AUDITION" }, aud_held, "hdr-aud") {
+            if let Some(note) = self.audition_note.take() {
+                self.shared.push_control(Control::AuditionOff { note });
             } else {
-                self.shared.push_control(Control::AuditionOff { note: 60 });
+                let note = crate::patch::audition_note_for_patch(&self.patch);
+                self.audition_note = Some(note);
+                self.shared
+                    .push_control(Control::AuditionNote { note, velocity: 105 });
             }
         }
 
@@ -1039,7 +1148,7 @@ impl Gui {
         }
 
         if cx.button(Rect::from_min_size(pos2(1168.0, top), vec2(76.0, BUTTON_H)), "PANIC", false, "hdr-panic") {
-            self.audition_held = false;
+            self.audition_note = None;
             self.shared.push_control(Control::Panic);
         }
     }

@@ -236,6 +236,11 @@ impl K5000Bus {
 
     #[inline]
     pub fn push_midi(&mut self, bytes: &[u8]) {
+        // Track MIDI Note-On velocity so K018-FP Soft/Loud harmonic crossfade uses real velocity
+        // even on slow-attack patches whose live DCA gain starts near 0.
+        if bytes.len() >= 3 && (bytes[0] & 0xF0) == 0x90 && (bytes[2] & 0x7F) > 0 {
+            self.synth.last_midi_velocity = bytes[2] & 0x7F;
+        }
         for &b in bytes {
             self.midi_rx_queue.push_back(b);
         }
@@ -488,7 +493,7 @@ impl K5000Bus {
                 if off < 0x2_0000 {
                     self.k018_ram[off] = val;
                     self.k018_writes += 1;
-                    if off < 0x300 && (off & 1) == 1 {
+                    if off < 0x300 {
                         self.synth.on_k018_ctrl_write(off & !1, &self.k018_ram[..]);
                     }
                 }

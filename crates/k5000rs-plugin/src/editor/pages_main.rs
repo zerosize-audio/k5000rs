@@ -524,10 +524,13 @@ impl Gui {
             if self.showing_imported_bank {
                 if let Some(p) = self.imported_bank.as_ref().and_then(|b| b.patches.get(idx)).cloned() {
                     self.imported_loaded_idx = Some(idx);
+                    self.params.saved_project.write_imported_idx(Some(idx));
                     self.apply_full_patch(p, true);
                 }
             } else {
+                self.release_audition();
                 self.imported_loaded_idx = None;
+                self.params.saved_project.write_imported_idx(None);
                 self.shared.push_control(Control::LoadBankAPatch(idx as u8));
             }
         }
@@ -571,10 +574,15 @@ impl Gui {
                     .cloned()
                 {
                     self.imported_loaded_idx = Some(self.prog_sel);
+                    self.params
+                        .saved_project
+                        .write_imported_idx(Some(self.prog_sel));
                     self.apply_full_patch(p, true);
                 }
             } else {
+                self.release_audition();
                 self.imported_loaded_idx = None;
+                self.params.saved_project.write_imported_idx(None);
                 self.shared.push_control(Control::LoadBankAPatch(self.prog_sel as u8));
             }
         }
@@ -600,7 +608,7 @@ impl Gui {
             });
         }
         if cx.button(Rect::from_min_size(pos2(rx, 426.0), vec2(170.0, BUTTON_H)), "EXPORT .SYX", false, "prog-exp-syx") {
-            let def_name = format!("{}.syx", self.patch.name().replace(' ', "_"));
+            let def_name = format!("{}.syx", crate::patch::sanitize_filename(&self.patch.name()));
             open_dialog(&self.pick, PickKind::ExportSysex, move || {
                 Box::pin(
                     rfd::AsyncFileDialog::new()
@@ -612,28 +620,41 @@ impl Gui {
             });
         }
 
-        // Inline Patch Rename
+        // Inline Patch Rename (auto-focused, Escape cancels, batched 8-byte SysEx)
         if let Some(ref mut editing) = self.renaming {
             let edit_r = Rect::from_min_size(pos2(rx, 480.0), vec2(230.0, 32.0));
-            cx.ui.put(
+            let resp = cx.ui.put(
                 edit_r,
                 egui::TextEdit::singleline(editing)
+                    .id(egui::Id::new("prog-ren-input"))
                     .char_limit(8)
                     .font(egui::FontId::monospace(15.0))
                     .vertical_align(egui::Align::Center)
                     .min_size(edit_r.size())
                     .margin(egui::Margin::symmetric(8, 0)),
             );
+            if !resp.has_focus() {
+                resp.request_focus();
+            }
             let done_click = cx.button(Rect::from_min_size(pos2(rx + 242.0, 480.0), vec2(112.0, BUTTON_H)), "APPLY", true, "prog-ren-ok");
-            let enter = cx.ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if done_click || enter {
+            let (enter, esc) = cx.ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if esc {
+                self.renaming = None;
+            } else if done_click || enter {
                 let new_name = editing.clone();
                 self.renaming = None;
                 self.patch.set_name(&new_name);
+                let mut syx = Vec::with_capacity(8 * 14);
                 for i in 0..8 {
                     let b = self.patch.common.raw[i];
-                    self.shared.push_control(Control::SendSysex(crate::patch::sysex_common(i as u8, b).to_vec()));
+                    syx.extend_from_slice(&crate::patch::sysex_common(i as u8, b));
                 }
+                self.shared.push_control(Control::SendSysex(syx));
                 self.persist_patch();
             }
         } else if cx.button(Rect::from_min_size(pos2(rx + 184.0, 426.0), vec2(170.0, BUTTON_H)), "RENAME", false, "prog-ren") {
@@ -808,19 +829,19 @@ impl Gui {
             self.set_source_param(s, src_idx::PAN_TYPE, v as u8);
         }
 
-        // Velocity Switch + Curve (`VELO_SW_CURVE`) & FX Routing Path (`ZONE_PATH`)
+        // Velocity Switch (bits 5..6) + Velocity Curve (bits 0..4) in `VELO_SW_CURVE` & FX Routing Path (`ZONE_PATH`)
         let vsc = self.patch.sources[s].get(src_idx::VELO_SW_CURVE);
-        let vsw = ((vsc >> 4) & 0x03).min(2) as i32;
-        let vcrv = (vsc & 0x0F).min(11) as i32;
+        let vsw = ((vsc >> 5) & 0x03).min(2) as i32;
+        let vcrv = (vsc & 0x1F).min(11) as i32;
         let rvsc = rsrc.get(src_idx::VELO_SW_CURVE);
-        let ref_vsw = ((rvsc >> 4) & 0x03).min(2) as i32;
-        let ref_vcrv = (rvsc & 0x0F).min(11) as i32;
+        let ref_vsw = ((rvsc >> 5) & 0x03).min(2) as i32;
+        let ref_vcrv = (rvsc & 0x1F).min(11) as i32;
         if let Some(v) = cx.stepper(pos2(796.0, 544.0), 130.0, "VELO SW", vsw, 0, 2, ref_vsw, |v| VELO_SW_NAMES[v as usize].to_string(), "src-vsw") {
-            let next_byte = ((v as u8) << 4) | (vcrv as u8);
+            let next_byte = ((v as u8) << 5) | ((vcrv as u8) & 0x1F);
             self.set_source_param(s, src_idx::VELO_SW_CURVE, next_byte);
         }
         if let Some(v) = cx.stepper(pos2(944.0, 544.0), 130.0, "VEL CURVE", vcrv, 0, 11, ref_vcrv, |v| format!("CURVE {}", v + 1), "src-vcrv") {
-            let next_byte = ((vsw as u8) << 4) | (v as u8);
+            let next_byte = ((vsw as u8) << 5) | ((v as u8) & 0x1F);
             self.set_source_param(s, src_idx::VELO_SW_CURVE, next_byte);
         }
         let zpath = self.patch.sources[s].get(src_idx::ZONE_PATH).min(3) as i32;
@@ -967,9 +988,24 @@ impl Gui {
     }
 
     fn draw_wave_picker_overlay(&mut self, cx: &mut Cx, s: usize) {
+        if cx.ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.wave_picker_open = false;
+            return;
+        }
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(W, super::H));
         let panel = Rect::from_min_max(pos2(120.0, HEADER + 60.0), pos2(W - 120.0, TAB_BAR_Y - 24.0));
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wave-picker-fg"));
-        let mut ui = cx.ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(panel));
+        let mut ui = cx.ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(full));
+        let backdrop = ui.interact(full, egui::Id::new("wave-picker-backdrop"), Sense::click());
+        ui.painter().rect_filled(full, 0.0, black_alpha(0.22));
+        if backdrop.clicked() {
+            if let Some(p) = backdrop.interact_pointer_pos() {
+                if !panel.contains(p) {
+                    self.wave_picker_open = false;
+                    return;
+                }
+            }
+        }
         let _ = ui.interact(panel, egui::Id::new("wave-picker-bg"), Sense::click());
         ui.painter().rect(panel, CornerRadius::same(6), BG, st(1.5, INK), StrokeKind::Inside);
 

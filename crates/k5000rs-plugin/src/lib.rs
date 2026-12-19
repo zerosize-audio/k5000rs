@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
 
-use crate::engine::{Engine, EngineStatus, MidiEvent, Shared, NATIVE_SAMPLE_RATE, TARGET_LEAD_FRAMES};
+use crate::engine::{
+    Engine, EngineStatus, MidiEvent, Shared, AUDIO_RING_CAP, BLOCK_FRAMES, NATIVE_SAMPLE_RATE,
+    TARGET_LEAD_FRAMES,
+};
 use crate::params::{K5000Params, SavedProjectState};
 use crate::resampler::StereoResampler;
 
@@ -72,6 +75,18 @@ impl Default for K5000Plugin {
 }
 
 impl K5000Plugin {
+    #[inline]
+    fn sync_cached_macros(&mut self) {
+        self.last_cutoff = self.params.macro_cutoff.value();
+        self.last_reso = self.params.macro_reso.value();
+        self.last_ff_bias = self.params.macro_ff_bias.value();
+        self.last_attack = self.params.macro_attack.value();
+        self.last_decay = self.params.macro_decay.value();
+        self.last_release = self.params.macro_release.value();
+        self.last_reverb = self.params.macro_reverb.value();
+        self.last_fx_enable = self.params.fx_enable.value();
+    }
+
     fn wait_for_boot_if_offline(&self) {
         if !self.offline {
             return;
@@ -221,11 +236,33 @@ impl Plugin for K5000Plugin {
         self.offline = buffer_config.process_mode == ProcessMode::Offline;
         self.shared.offline.store(self.offline, Ordering::Release);
 
-        // Report low ring-buffer latency to DAW for accurate PDC
-        let latency_host = ((TARGET_LEAD_FRAMES as f64) * (self.host_rate as f64)
+        // Size ring-buffer lead to cover the host's max buffer size without underruns
+        // (staying at 512 native frames / ~11.6 ms for <=512 buffers, scaling cleanly for 1024/2048).
+        let max_buf_native = ((buffer_config.max_buffer_size as f64)
+            * (NATIVE_SAMPLE_RATE as f64)
+            / (self.host_rate as f64))
+            .ceil() as usize;
+        let lead_native = (max_buf_native
+            .max(TARGET_LEAD_FRAMES)
+            .div_ceil(BLOCK_FRAMES)
+            * BLOCK_FRAMES)
+            .min(AUDIO_RING_CAP / 2);
+        self.shared
+            .lead_frames
+            .store(lead_native as u32, Ordering::Release);
+
+        // Report exact ring-buffer latency to DAW for accurate realtime & offline PDC
+        let latency_host = ((lead_native as f64) * (self.host_rate as f64)
             / (NATIVE_SAMPLE_RATE as f64))
             .round() as u32;
         context.set_latency_samples(latency_host);
+
+        // Snapshot restored DAW macro values so the first process() call does not treat
+        // project-restored parameter values as live automation and overwrite per-source edits.
+        self.sync_cached_macros();
+        self.shared
+            .macros_resync_needed
+            .store(false, Ordering::Release);
 
         let settings = self
             .params
@@ -236,7 +273,7 @@ impl Plugin for K5000Plugin {
         let saved: SavedProjectState = self.params.saved_project.read_clone();
 
         if self.engine.is_none() {
-            // Drain any RestoreProject queued by an earlier set_state() so ReloadFirmware runs first
+            // Drain any stale Control items queued before first spawn
             while self.shared.control.pop().is_some() {}
             self.engine = Some(Engine::spawn_with_state(
                 self.shared.clone(),
@@ -244,14 +281,9 @@ impl Plugin for K5000Plugin {
                 saved.bank_a_idx,
                 saved.patch,
             ));
+            self.shared.engine_spawned.store(true, Ordering::Release);
         } else if let Some(ref eng) = self.engine {
-            if let Some(p) = saved.patch {
-                self.shared
-                    .push_control(crate::engine::Control::RestoreProject {
-                        bank_a_idx: saved.bank_a_idx,
-                        patch: Box::new(p),
-                    });
-            }
+            // Re-initialization (e.g. host sample-rate or buffer-size change): keep live patch intact.
             eng.wake();
         }
         self.wait_for_boot_if_offline();
@@ -288,25 +320,65 @@ impl Plugin for K5000Plugin {
             self.wait_for_boot_if_offline();
         }
 
+        if self
+            .shared
+            .macros_resync_needed
+            .swap(false, Ordering::AcqRel)
+        {
+            self.sync_cached_macros();
+        }
         let mut woke = self.sync_daw_macros() || !self.shared.control.is_empty();
 
-        // Forward sample-accurate MIDI events to the FR30 UART0 MIDI queue (zero allocations)
+        // Forward sample-accurate MIDI events to the FR30 UART0 MIDI queue (zero locks/allocations).
+        // Stamp relative to `consumed + lead_frames` so sub-block offsets align with the worker's
+        // current `produced_frames` frontier (and match reported DAW PDC).
         let base_stamp = self.shared.consumed.load(Ordering::Relaxed);
+        let lead_native = self.shared.lead_frames.load(Ordering::Acquire) as u64;
         let rate_ratio = (NATIVE_SAMPLE_RATE as f64) / (self.host_rate as f64);
         while let Some(event) = context.next_event() {
-            if let Some(MidiResult::Basic(bytes)) = event.as_midi() {
-                let offset_native = ((event.timing() as f64) * rate_ratio).round() as u64;
-                let status = bytes[0];
-                let len = match status & 0xF0 {
-                    0xC0 | 0xD0 => 2,
-                    _ => 3,
-                };
+            let offset_native = ((event.timing() as f64) * rate_ratio).round() as u64;
+            let stamp = base_stamp
+                .saturating_add(lead_native)
+                .saturating_add(offset_native);
+            let midi_bytes: Option<([u8; 3], u8)> = match event {
+                NoteEvent::NoteOn { note, velocity, .. } => {
+                    let vel = ((velocity * 127.0).round() as i32).clamp(1, 127) as u8;
+                    Some(([0x90, note & 0x7F, vel], 3))
+                }
+                NoteEvent::NoteOff { note, velocity, .. } => {
+                    let vel = ((velocity * 127.0).round() as i32).clamp(0, 127) as u8;
+                    Some(([0x80, note & 0x7F, vel], 3))
+                }
+                NoteEvent::Choke { note, .. } => Some(([0x80, note & 0x7F, 0], 3)),
+                NoteEvent::MidiProgramChange { program, .. } => {
+                    self.shared
+                        .pending_bank_a_pc
+                        .store((program & 63) as i32, Ordering::Release);
+                    woke = true;
+                    None
+                }
+                other => match other.as_midi() {
+                    Some(MidiResult::Basic(mut bytes)) => {
+                        let status = bytes[0];
+                        // Map channel voice messages to MIDI Ch 1 (omni receive in K5000W Single Mode)
+                        // and prevent CLAP wildcard channel (-1) from ever becoming 0xFF System Reset.
+                        if (0x80..0xF0).contains(&status) {
+                            bytes[0] = status & 0xF0;
+                        } else if status == 0xFF {
+                            continue;
+                        }
+                        let len = match bytes[0] & 0xF0 {
+                            0xC0 | 0xD0 => 2,
+                            _ => 3,
+                        };
+                        Some((bytes, len))
+                    }
+                    _ => None,
+                },
+            };
+            if let Some((data, len)) = midi_bytes {
                 if let Some(ref mut eng) = self.engine {
-                    let _ = eng.midi.push(MidiEvent {
-                        stamp: base_stamp.saturating_add(offset_native),
-                        data: bytes,
-                        len,
-                    });
+                    let _ = eng.midi.push(MidiEvent { stamp, data, len });
                     woke = true;
                 }
             }

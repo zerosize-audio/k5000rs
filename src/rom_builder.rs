@@ -1609,9 +1609,14 @@ pub fn build_cc0_rom_with_slots(
     let mut wave_spans: Vec<(u32, u16, bool)> = Vec::with_capacity(NUM_PCM_WAVES);
 
     // Extra sample header allocator for multi-zone bandlimited mip-maps (slots 464..1478, reserving 1182 & 1183 for Flash w397!)
+    // Guard against K015-FP's 24-bit sample address limit (`0x00FF_FFFF` = 16,777,215 samples).
+    const MAX_K015_SAMPLES: usize = 0x00FF_FFFF;
     let mut next_extra_slot: usize = NUM_PCM_WAVES;
+    let mut rom_full_warned = false;
     let mut alloc_extra_slot = |pcm_samples: &mut Vec<i16>,
                                 boot_rom: &mut [u8],
+                                warnings: &mut Vec<String>,
+                                rom_full_warned: &mut bool,
                                 samples: &[i16],
                                 looped: bool|
      -> Option<u16> {
@@ -1623,10 +1628,20 @@ pub fn build_cc0_rom_with_slots(
         if next_extra_slot >= NUM_SAMPLE_HDRS {
             return None;
         }
+        let len_u16 = samples.len().min(65535) as u16;
+        if pcm_samples.len().saturating_add(len_u16 as usize) > MAX_K015_SAMPLES {
+            if !*rom_full_warned {
+                *rom_full_warned = true;
+                warnings.push(
+                    "PCM ROM reached K015-FP 24-bit limit (16.7M samples); skipping extra mip-map tiers"
+                        .into(),
+                );
+            }
+            return None;
+        }
         let slot = next_extra_slot;
         next_extra_slot += 1;
         let start = pcm_samples.len() as u32;
-        let len_u16 = samples.len().min(65535) as u16;
         pcm_samples.extend_from_slice(&samples[..len_u16 as usize]);
         write_sample_header(boot_rom, SAMPLE_HDR_TABLE_VA, slot, start, len_u16, looped);
         Some((slot + 1) as u16) // 1-indexed sample_id
@@ -1666,11 +1681,20 @@ pub fn build_cc0_rom_with_slots(
             generate_cc0_wave(w, cat, 0)
         };
 
-        let start_lo = pcm_samples.len() as u32;
         let len_lo = samples_lo.len().min(65535) as u16;
-        pcm_samples.extend_from_slice(&samples_lo[..len_lo as usize]);
-        wave_spans.push((start_lo, len_lo, looped));
-        write_sample_header(boot_rom.as_mut_slice(), SAMPLE_HDR_TABLE_VA, w, start_lo, len_lo, looped);
+        let (start_lo, actual_len_lo) = if pcm_samples.len().saturating_add(len_lo as usize) <= MAX_K015_SAMPLES {
+            let st = pcm_samples.len() as u32;
+            pcm_samples.extend_from_slice(&samples_lo[..len_lo as usize]);
+            (st, len_lo)
+        } else {
+            if !rom_full_warned {
+                rom_full_warned = true;
+                warnings.push("PCM ROM reached K015-FP 24-bit limit (16.7M samples); reusing earlier span".into());
+            }
+            wave_spans.first().map(|&(st, ln, _)| (st, ln)).unwrap_or((0, 0))
+        };
+        wave_spans.push((start_lo, actual_len_lo, looped));
+        write_sample_header(boot_rom.as_mut_slice(), SAMPLE_HDR_TABLE_VA, w, start_lo, actual_len_lo, looped);
 
         // Special case: wave[397] (#398 MMBass Loop) lives in Flash @ 0x0017D628 and references
         // 1-indexed sample_ids 1183 (zones 0..8) and 1184 (zones 9..13)!
@@ -1680,7 +1704,7 @@ pub fn build_cc0_rom_with_slots(
                 SAMPLE_HDR_TABLE_VA,
                 FLASH_W397_SAMPLE_LO - 1,
                 start_lo,
-                len_lo,
+                actual_len_lo,
                 looped,
             );
             let (samples_hi, looped_hi) = if let Some(ref cf32) = custom_f32 {
@@ -1688,15 +1712,21 @@ pub fn build_cc0_rom_with_slots(
             } else {
                 generate_cc0_wave(w, cat, 1)
             };
-            let start_hi = pcm_samples.len() as u32;
             let len_hi = samples_hi.len().min(65535) as u16;
-            pcm_samples.extend_from_slice(&samples_hi[..len_hi as usize]);
+            let (start_hi, actual_len_hi) =
+                if pcm_samples.len().saturating_add(len_hi as usize) <= MAX_K015_SAMPLES {
+                    let st = pcm_samples.len() as u32;
+                    pcm_samples.extend_from_slice(&samples_hi[..len_hi as usize]);
+                    (st, len_hi)
+                } else {
+                    (start_lo, actual_len_lo)
+                };
             write_sample_header(
                 boot_rom.as_mut_slice(),
                 SAMPLE_HDR_TABLE_VA,
                 FLASH_W397_SAMPLE_HI - 1,
                 start_hi,
-                len_hi,
+                actual_len_hi,
                 looped_hi,
             );
             continue;
@@ -1727,10 +1757,24 @@ pub fn build_cc0_rom_with_slots(
                     let (sh, lh) = generate_cc0_wave(w, cat, 2);
                     (sm, lm, sh, lh)
                 };
-                let mid_id = alloc_extra_slot(&mut pcm_samples, &mut boot_rom, &s_mid, l_mid)
-                    .unwrap_or(base_sample_id);
-                let hi_id = alloc_extra_slot(&mut pcm_samples, &mut boot_rom, &s_hi, l_hi)
-                    .unwrap_or(mid_id);
+                let mid_id = alloc_extra_slot(
+                    &mut pcm_samples,
+                    &mut boot_rom,
+                    &mut warnings,
+                    &mut rom_full_warned,
+                    &s_mid,
+                    l_mid,
+                )
+                .unwrap_or(base_sample_id);
+                let hi_id = alloc_extra_slot(
+                    &mut pcm_samples,
+                    &mut boot_rom,
+                    &mut warnings,
+                    &mut rom_full_warned,
+                    &s_hi,
+                    l_hi,
+                )
+                .unwrap_or(mid_id);
 
                 // split_mode = 0x01 (STMATE.SYS 0x11231E..0x112344):
                 //   zone 0 (<C2), zone 1 (C2..B2), zone 2 (C3..B3), zone 3 (C4..B4) -> base (full BW)
@@ -1780,11 +1824,10 @@ pub fn build_cc0_rom_with_slots(
     }
 
     // 3. Populate 224-slot Drum/Kit table at `0x000D5A9C` with CC0 percussion transients
+    // Reuse already-packed percussion spans (`424..453`) when available so the 24-bit ROM budget is never exceeded.
     for k in 0..NUM_KIT_SAMPLES {
-        let (samples, looped) = generate_cc0_wave(424 + (k % 29), WaveCategory::PercAttack, 0);
-        let start_sample = pcm_samples.len() as u32;
-        let len_u16 = samples.len().min(65535) as u16;
-        pcm_samples.extend_from_slice(&samples[..len_u16 as usize]);
+        let perc_idx = 424 + (k % 29);
+        let (start_sample, len_u16, looped) = wave_spans[perc_idx];
         write_sample_header(&mut boot_rom, KIT_HDR_TABLE_VA, k, start_sample, len_u16, looped);
     }
 

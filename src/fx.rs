@@ -110,7 +110,10 @@ struct BiquadStereo {
 impl BiquadStereo {
     fn set_peaking(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.05 {
-            self.active = false;
+            if self.active {
+                self.active = false;
+                self.reset();
+            }
             return;
         }
         self.active = true;
@@ -186,7 +189,7 @@ impl DelayLine {
 
     #[inline(always)]
     fn read_int(&self, delay: usize) -> f32 {
-        let d = delay.min(self.mask);
+        let d = delay.clamp(1, self.mask);
         self.buf[(self.pos.wrapping_sub(d)) & self.mask]
     }
 
@@ -276,15 +279,21 @@ impl EfxSlot {
         self.env = 0.0;
     }
 
+    #[inline(always)]
+    fn is_active(&self) -> bool {
+        self.cfg.depth > 0 && (11..=47).contains(&self.cfg.fx_type)
+    }
+
     #[inline]
     fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let wet = (self.cfg.depth as f32) * 0.01;
         if wet <= 0.001 || self.cfg.fx_type < 11 || self.cfg.fx_type > 47 {
             return (l, r);
         }
-        // Unity-gain dry/wet balance so serial 4-slot chains never accumulate +12 dB overload!
-        let dry = 1.0 - wet * 0.75;
-        let wet_gain = wet * 0.75;
+        // True 0..100% unity-gain dry/wet crossfade (dry + wet == 1.0 so serial chains never overload
+        // and depth=100 has zero permanent dry bleed).
+        let dry = 1.0 - wet;
+        let wet_gain = wet;
         let sr = self.sr;
         let t = self.cfg.fx_type;
         let p1 = self.cfg.p1 as f32;
@@ -511,6 +520,7 @@ impl EfxSlot {
 struct K5000Reverb {
     sr: f32,
     predelay: DelayLine,
+    predelay_r: DelayLine,
     combs_l: [DelayLine; 4],
     combs_r: [DelayLine; 4],
     comb_lp_l: [f32; 4],
@@ -523,6 +533,7 @@ struct K5000Reverb {
     damp: f32,
     wet: f32,
     predelay_samp: usize,
+    long_delay_samp: usize,
     is_long_delay: bool,
     is_reverse: bool,
     rev_taps_l: [usize; 8],
@@ -535,18 +546,18 @@ struct K5000Reverb {
 impl K5000Reverb {
     fn new(sr: f32) -> Self {
         let scale = sr / 44100.0;
-        let comb_lens = [1557, 1617, 1491, 1422];
+        let max_comb = [1760usize, 1820, 1700, 1640];
         let combs_l = [
-            DelayLine::new((comb_lens[0] as f32 * scale) as usize + 64),
-            DelayLine::new((comb_lens[1] as f32 * scale) as usize + 64),
-            DelayLine::new((comb_lens[2] as f32 * scale) as usize + 64),
-            DelayLine::new((comb_lens[3] as f32 * scale) as usize + 64),
+            DelayLine::new((max_comb[0] as f32 * scale) as usize + 64),
+            DelayLine::new((max_comb[1] as f32 * scale) as usize + 64),
+            DelayLine::new((max_comb[2] as f32 * scale) as usize + 64),
+            DelayLine::new((max_comb[3] as f32 * scale) as usize + 64),
         ];
         let combs_r = [
-            DelayLine::new(((comb_lens[0] + 23) as f32 * scale) as usize + 64),
-            DelayLine::new(((comb_lens[1] + 23) as f32 * scale) as usize + 64),
-            DelayLine::new(((comb_lens[2] + 23) as f32 * scale) as usize + 64),
-            DelayLine::new(((comb_lens[3] + 23) as f32 * scale) as usize + 64),
+            DelayLine::new(((max_comb[0] + 23) as f32 * scale) as usize + 64),
+            DelayLine::new(((max_comb[1] + 23) as f32 * scale) as usize + 64),
+            DelayLine::new(((max_comb[2] + 23) as f32 * scale) as usize + 64),
+            DelayLine::new(((max_comb[3] + 23) as f32 * scale) as usize + 64),
         ];
         let ap_l = [
             DelayLine::new((556.0 * scale) as usize + 32),
@@ -558,7 +569,8 @@ impl K5000Reverb {
         ];
         Self {
             sr,
-            predelay: DelayLine::new((sr * 0.5) as usize),
+            predelay: DelayLine::new((sr * 0.55) as usize),
+            predelay_r: DelayLine::new((sr * 0.55) as usize),
             combs_l,
             combs_r,
             comb_lp_l: [0.0; 4],
@@ -576,6 +588,7 @@ impl K5000Reverb {
             damp: 0.35,
             wet: 0.25,
             predelay_samp: 441,
+            long_delay_samp: (sr * 0.25) as usize,
             is_long_delay: false,
             is_reverse: false,
             rev_taps_l: [1200, 2100, 3200, 4500, 6000, 7700, 9600, 11800],
@@ -587,16 +600,37 @@ impl K5000Reverb {
     }
 
     fn configure(&mut self, cfg: &K5000FxConfig) {
+        let scale = self.sr / 44100.0;
         self.wet = (cfg.reverb_wet as f32) * 0.0055; // tasteful studio reverb wet scale
         let time_norm = (cfg.reverb_time as f32 / 100.0).clamp(0.0, 1.0);
+        // Differentiate comb lengths across Hall 1-3, Room 1-3, and Plate 1-3
+        let base_combs: [f32; 4] = match cfg.reverb_type {
+            0 => [1557.0, 1617.0, 1491.0, 1422.0], // Hall 1
+            1 => [1687.0, 1741.0, 1601.0, 1523.0], // Hall 2 (larger)
+            2 => [1613.0, 1699.0, 1553.0, 1471.0], // Hall 3 (bright)
+            3 => [941.0, 1013.0, 1087.0, 1153.0],  // Room 1
+            4 => [1123.0, 1217.0, 1291.0, 1367.0], // Room 2
+            5 => [1031.0, 1109.0, 1187.0, 1259.0], // Room 3 (bright)
+            6 => [1277.0, 1356.0, 1422.0, 1499.0], // Plate 1
+            7 => [1381.0, 1459.0, 1531.0, 1597.0], // Plate 2
+            _ => [1327.0, 1409.0, 1483.0, 1559.0], // Plate 3 / Reverse / Long Delay
+        };
+        for i in 0..4 {
+            let max_d = self.combs_l[i].mask.saturating_sub(24);
+            self.comb_d[i] = ((base_combs[i] * scale) as usize).clamp(32, max_d);
+        }
         let type_fb_bias = match cfg.reverb_type {
             0..=2 => 0.80, // Hall 1..3
             3..=5 => 0.72, // Room 1..3
             6..=8 => 0.76, // Plate 1..3
             9 => 0.68,     // Reverse
-            _ => 0.55,     // Long Delay
+            _ => 0.22,     // Long Delay (feedback scaled by damp/time)
         };
-        self.feedback = (type_fb_bias + time_norm * 0.14).clamp(0.45, 0.91);
+        self.feedback = if cfg.reverb_type == 10 {
+            (0.18 + (cfg.reverb_damp as f32 / 100.0) * 0.58).clamp(0.10, 0.80)
+        } else {
+            (type_fb_bias + time_norm * 0.14).clamp(0.45, 0.91)
+        };
         self.damp = match cfg.reverb_type {
             2 | 5 => 0.15 + (cfg.reverb_damp as f32) * 0.003, // Bright
             8 => 0.45 + (cfg.reverb_damp as f32) * 0.004,     // Mellow Plate
@@ -605,6 +639,9 @@ impl K5000Reverb {
         .clamp(0.1, 0.75);
         self.predelay_samp =
             (((5.0 + (cfg.reverb_predelay as f32) * 1.2) * 0.001 * self.sr) as usize).max(1);
+        // Long Delay (type 10): delay time from reverb_time (40 ms .. 480 ms)
+        self.long_delay_samp =
+            (((40.0 + time_norm * 440.0) * 0.001 * self.sr) as usize).clamp(16, self.predelay.mask);
         self.is_long_delay = cfg.reverb_type == 10;
         self.is_reverse = cfg.reverb_type == 9;
         // Scale reverse multi-tap span by reverb_time (90 ms .. 380 ms)
@@ -614,18 +651,19 @@ impl K5000Reverb {
             self.rev_taps_l[i] = ((rev_span * FRACS[i]) as usize).max(16);
             self.rev_taps_r[i] = ((rev_span * (FRACS[i] * 1.031)) as usize).max(16);
         }
-        // Wire reverb_hicut (0 = open 18 kHz, 100 = warm 1.2 kHz lowpass on wet return)
+        // Exact 1-pole lowpass coefficient for reverb_hicut (0 = bypass, 1..100 = 16 kHz -> 1.0 kHz)
         if cfg.reverb_hicut == 0 {
             self.hicut_alpha = 1.0;
         } else {
             let hc_norm = (cfg.reverb_hicut as f32 / 100.0).clamp(0.0, 1.0);
-            let fc = 18000.0 * (1200.0f32 / 18000.0).powf(hc_norm);
-            self.hicut_alpha = (TAU * fc / self.sr).clamp(0.04, 1.0);
+            let fc = 16000.0 * (1000.0f32 / 16000.0).powf(hc_norm);
+            self.hicut_alpha = (1.0 - (-TAU * fc / self.sr).exp()).clamp(0.02, 1.0);
         }
     }
 
     fn reset(&mut self) {
         self.predelay.clear();
+        self.predelay_r.clear();
         for c in &mut self.combs_l {
             c.clear();
         }
@@ -649,13 +687,18 @@ impl K5000Reverb {
         if self.wet <= 0.001 {
             return (l, r);
         }
+        if self.is_long_delay {
+            // True stereo Long Delay driven by reverb_time (delay) and feedback, with Hi-Cut return
+            let dl = self.predelay.read_int(self.long_delay_samp);
+            let dr = self.predelay_r.read_int((self.long_delay_samp * 103 / 100).min(self.predelay_r.mask));
+            self.hicut_l += (dl - self.hicut_l) * self.hicut_alpha;
+            self.hicut_r += (dr - self.hicut_r) * self.hicut_alpha;
+            self.predelay.push(l + self.hicut_l * self.feedback);
+            self.predelay_r.push(r + self.hicut_r * self.feedback);
+            return (l + self.hicut_l * self.wet, r + self.hicut_r * self.wet);
+        }
         let mono_in = (l + r) * 0.35;
         let pre = self.predelay.read_int(self.predelay_samp);
-        if self.is_long_delay {
-            self.predelay.push(mono_in + pre * 0.45);
-            self.hicut_l += (pre - self.hicut_l) * self.hicut_alpha;
-            return (l + self.hicut_l * self.wet, r + self.hicut_l * self.wet);
-        }
         self.predelay.push(mono_in);
 
         let (mut out_l, mut out_r) = if self.is_reverse {
@@ -782,28 +825,71 @@ impl K5000EffectsRack {
                 self.slots[3].process(l, r)
             }
             // Alg 1 (Routing 2): (EFX1 -> EFX2) || (EFX3 -> EFX4)
+            // Only mix active parallel branches so bypassed branches do not dilute active effects with dry!
             1 => {
-                let (l1, r1) = self.slots[0].process(l, r);
-                let (l1, r1) = self.slots[1].process(l1, r1);
-                let (l2, r2) = self.slots[2].process(l, r);
-                let (l2, r2) = self.slots[3].process(l2, r2);
-                ((l1 + l2) * 0.5, (r1 + r2) * 0.5)
+                let a_active = self.slots[0].is_active() || self.slots[1].is_active();
+                let b_active = self.slots[2].is_active() || self.slots[3].is_active();
+                match (a_active, b_active) {
+                    (true, true) => {
+                        let (l1, r1) = self.slots[0].process(l, r);
+                        let (l1, r1) = self.slots[1].process(l1, r1);
+                        let (l2, r2) = self.slots[2].process(l, r);
+                        let (l2, r2) = self.slots[3].process(l2, r2);
+                        ((l1 + l2) * 0.5, (r1 + r2) * 0.5)
+                    }
+                    (true, false) => {
+                        let (l1, r1) = self.slots[0].process(l, r);
+                        self.slots[1].process(l1, r1)
+                    }
+                    (false, true) => {
+                        let (l2, r2) = self.slots[2].process(l, r);
+                        self.slots[3].process(l2, r2)
+                    }
+                    (false, false) => (l, r),
+                }
             }
             // Alg 2 (Routing 3): (EFX1 -> EFX2 -> EFX3) || EFX4
             2 => {
-                let (l1, r1) = self.slots[0].process(l, r);
-                let (l1, r1) = self.slots[1].process(l1, r1);
-                let (l1, r1) = self.slots[2].process(l1, r1);
-                let (l2, r2) = self.slots[3].process(l, r);
-                ((l1 + l2) * 0.5, (r1 + r2) * 0.5)
+                let a_active = self.slots[0].is_active()
+                    || self.slots[1].is_active()
+                    || self.slots[2].is_active();
+                let b_active = self.slots[3].is_active();
+                match (a_active, b_active) {
+                    (true, true) => {
+                        let (l1, r1) = self.slots[0].process(l, r);
+                        let (l1, r1) = self.slots[1].process(l1, r1);
+                        let (l1, r1) = self.slots[2].process(l1, r1);
+                        let (l2, r2) = self.slots[3].process(l, r);
+                        ((l1 + l2) * 0.5, (r1 + r2) * 0.5)
+                    }
+                    (true, false) => {
+                        let (l1, r1) = self.slots[0].process(l, r);
+                        let (l1, r1) = self.slots[1].process(l1, r1);
+                        self.slots[2].process(l1, r1)
+                    }
+                    (false, true) => self.slots[3].process(l, r),
+                    (false, false) => (l, r),
+                }
             }
             // Alg 3 (Routing 4): EFX1 || EFX2 || EFX3 || EFX4
             _ => {
-                let (l1, r1) = self.slots[0].process(l, r);
-                let (l2, r2) = self.slots[1].process(l, r);
-                let (l3, r3) = self.slots[2].process(l, r);
-                let (l4, r4) = self.slots[3].process(l, r);
-                ((l1 + l2 + l3 + l4) * 0.25, (r1 + r2 + r3 + r4) * 0.25)
+                let mut sum_l = 0.0f32;
+                let mut sum_r = 0.0f32;
+                let mut active_cnt = 0u32;
+                for s in &mut self.slots {
+                    if s.is_active() {
+                        let (ol, or) = s.process(l, r);
+                        sum_l += ol;
+                        sum_r += or;
+                        active_cnt += 1;
+                    }
+                }
+                if active_cnt == 0 {
+                    (l, r)
+                } else {
+                    let inv = 1.0 / (active_cnt as f32);
+                    (sum_l * inv, sum_r * inv)
+                }
             }
         };
 
@@ -819,5 +905,121 @@ impl K5000EffectsRack {
         }
 
         (sl, sr_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delay_line_read_int_zero_clamps_to_most_recent() {
+        let mut dl = DelayLine::new(16);
+        dl.push(0.25);
+        dl.push(0.75);
+        assert!((dl.read_int(0) - 0.75).abs() < 1e-6);
+        assert!((dl.read_int(1) - 0.75).abs() < 1e-6);
+        assert!((dl.read_int(2) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn efx_slot_depth_100_has_zero_dry_bleed() {
+        // Auto Pan / Tremolo / Bandpass / Delay at depth=100 must output 100% wet (0% dry bleed).
+        let mut slot = EfxSlot::new(44_100.0);
+        // Single Delay (type 14) with 100% wet outputs pure silence on sample 0 before delay returns.
+        slot.set_cfg(EfxSlotConfig {
+            fx_type: 14,
+            depth: 100,
+            p1: 20,
+            p2: 0,
+            p3: 20,
+            p4: 30,
+        });
+        let (ol, or) = slot.process(1.0, -1.0);
+        assert!(
+            ol.abs() < 1e-6 && or.abs() < 1e-6,
+            "depth=100 delay leaked dry signal: ({ol}, {or})"
+        );
+    }
+
+    #[test]
+    fn parallel_algorithms_do_not_dilute_single_active_slot() {
+        let make_rack = |alg: u8| {
+            let mut r = K5000EffectsRack::new(44_100.0);
+            let mut cfg = K5000FxConfig::default();
+            cfg.algorithm = alg;
+            cfg.geq_raw = [64; 7];
+            cfg.efx[0] = EfxSlotConfig {
+                fx_type: 44, // Overdrive
+                depth: 100,
+                p1: 50,
+                p2: 50,
+                p3: 50,
+                p4: 40,
+            };
+            for i in 0..4 {
+                r.slots[i].set_cfg(cfg.efx[i]);
+            }
+            r.reverb.configure(&cfg);
+            r.cfg = cfg;
+            r
+        };
+
+        let mut serial = make_rack(0);
+        let mut par2 = make_rack(1);
+        let mut par3 = make_rack(2);
+        let mut par4 = make_rack(3);
+
+        for n in 0..128 {
+            let x = (n as f32 * 0.17).sin() * 0.6;
+            let (s_l, s_r) = serial.process(x, -x);
+            for (name, rack) in [("alg1", &mut par2), ("alg2", &mut par3), ("alg3", &mut par4)] {
+                let (p_l, p_r) = rack.process(x, -x);
+                assert!(
+                    (s_l - p_l).abs() < 1e-5 && (s_r - p_r).abs() < 1e-5,
+                    "{name} diluted active EFX1 when other slots are bypassed: serial=({s_l},{s_r}) vs par=({p_l},{p_r})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reverb_long_delay_preserves_stereo_and_hicut_rolls_off_monotonically() {
+        let mut rev = K5000Reverb::new(44_100.0);
+        let mut cfg = K5000FxConfig::default();
+        cfg.reverb_type = 10; // Long Delay
+        cfg.reverb_wet = 100;
+        cfg.reverb_time = 10; // ~84 ms
+        cfg.reverb_damp = 60;
+        cfg.reverb_hicut = 0;
+        rev.configure(&cfg);
+
+        // Feed left-only impulse; wet delay return must stay on Left channel (stereo preserved!)
+        let _ = rev.process(1.0, 0.0);
+        let mut max_l = 0.0f32;
+        let mut max_r = 0.0f32;
+        for _ in 0..6000 {
+            let (ol, or) = rev.process(0.0, 0.0);
+            max_l = max_l.max(ol.abs());
+            max_r = max_r.max(or.abs());
+        }
+        assert!(max_l > 0.2, "Long Delay produced no left echo: {max_l}");
+        assert!(
+            max_r < 1e-6,
+            "Long Delay collapsed stereo into mono: max_r={max_r}"
+        );
+
+        // Verify exact 1-pole hicut_alpha decreases strictly as reverb_hicut rises across 0..100
+        let mut prev_alpha = 2.0f32;
+        for hc in [0u8, 10, 25, 50, 75, 100] {
+            cfg.reverb_hicut = hc;
+            rev.configure(&cfg);
+            assert!(
+                rev.hicut_alpha < prev_alpha,
+                "hicut_alpha not monotonic at hc={hc}: {} vs prev {prev_alpha}",
+                rev.hicut_alpha
+            );
+            prev_alpha = rev.hicut_alpha;
+        }
     }
 }

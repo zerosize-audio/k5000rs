@@ -730,8 +730,15 @@ impl SinglePatch {
     }
 
     /// Parse a Kawai K5000 Single Tone `.syx` dump into a `SinglePatch`.
+    /// Validates the 9-byte K5000 Single Tone dump header (`F0 40 ch 20 00 0A ...`).
     pub fn from_sysex_dump(data: &[u8]) -> Option<Self> {
-        if data.len() < 100 || data[0] != 0xF0 || data[1] != 0x40 {
+        if data.len() < 100
+            || data[0] != 0xF0
+            || data[1] != 0x40
+            || data[3] != 0x20
+            || data[4] != 0x00
+            || data[5] != 0x0A
+        {
             return None;
         }
         // Standard K5000 single dump header is 9 bytes (`F0 40 ch 20 00 0A 00 bank prog`)
@@ -1147,6 +1154,67 @@ pub struct ImportedBank {
 }
 
 /// Result of importing a K5000 patch or bank file (`.kaa`, `.ka1`, `.syx`, or `.zip`).
+/// Unique 21-item label formatter for K5000 Effect Control 1/2 target (`0..=20`).
+pub fn fx_ctrl_target_name(v: i32) -> String {
+    match v {
+        0..=19 => format!("EFX{} P{}", (v / 5) + 1, (v % 5) + 1),
+        _ => "REV P1".to_string(),
+    }
+}
+
+/// Choose a keyzone-aware MIDI note for the header `AUDITION` button:
+/// uses middle C (`60`) if any active enabled source covers it, otherwise the midpoint
+/// of the first active enabled source's keyzone (clamped to `24..=96`).
+pub fn audition_note_for_patch(patch: &SinglePatch) -> u8 {
+    let n_src = (patch.common.num_sources() as usize).clamp(1, 6);
+    let mut first_mid: Option<u8> = None;
+    for s in 0..n_src {
+        if !patch.common.is_src_enabled(s) {
+            continue;
+        }
+        let lo = patch.sources[s].get(src_idx::ZONE_LO).min(127);
+        let hi = patch.sources[s].get(src_idx::ZONE_HI).min(127);
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        if (lo..=hi).contains(&60) {
+            return 60;
+        }
+        if first_mid.is_none() {
+            first_mid = Some(((u16::from(lo) + u16::from(hi)) / 2).clamp(24, 96) as u8);
+        }
+    }
+    first_mid.unwrap_or(60)
+}
+
+/// Sanitize a patch name for safe cross-platform `.syx` export filenames.
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            ' ' => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '_' || c == '.');
+    if trimmed.is_empty() {
+        "k5000_patch".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_macos_zip_junk(entry_name: &str) -> bool {
+    let norm = entry_name.replace('\\', "/");
+    if norm.split('/').any(|seg| seg.eq_ignore_ascii_case("__MACOSX")) {
+        return true;
+    }
+    norm.rsplit('/')
+        .next()
+        .is_some_and(|fname| fname.starts_with("._"))
+}
+
 #[derive(Debug, Clone)]
 pub enum ImportedPatches {
     Single(SinglePatch),
@@ -1174,10 +1242,10 @@ pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<Impo
         let mut all_patches: Vec<SinglePatch> = Vec::new();
         let mut kaa_title: Option<String> = None;
 
-        // First pass: prefer any `.kaa` bank inside the zip
+        // First pass: prefer any `.kaa` bank inside the zip (ignoring macOS `__MACOSX/` and `._*` junk)
         for i in 0..archive.len() {
             let Ok(mut entry) = archive.by_index(i) else { continue };
-            if entry.is_dir() {
+            if entry.is_dir() || is_macos_zip_junk(entry.name()) {
                 continue;
             }
             let name_lower = entry.name().to_ascii_lowercase();
@@ -1200,7 +1268,7 @@ pub fn import_patch_or_bank(path: &std::path::Path, bytes: &[u8]) -> Result<Impo
             let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
             for i in 0..archive.len() {
                 let Ok(mut entry) = archive.by_index(i) else { continue };
-                if entry.is_dir() {
+                if entry.is_dir() || is_macos_zip_junk(entry.name()) {
                     continue;
                 }
                 let name = entry.name().to_string();
@@ -1411,5 +1479,44 @@ mod tests {
             }
             _ => panic!("expected Bank for .kaa"),
         }
+    }
+
+    #[test]
+    fn fx_ctrl_target_names_are_all_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for v in 0..=20 {
+            let lbl = fx_ctrl_target_name(v);
+            assert!(seen.insert(lbl.clone()), "Duplicate FX target label: {lbl}");
+        }
+        assert_eq!(seen.len(), 21);
+        assert_eq!(fx_ctrl_target_name(0), "EFX1 P1");
+        assert_eq!(fx_ctrl_target_name(19), "EFX4 P5");
+        assert_eq!(fx_ctrl_target_name(20), "REV P1");
+    }
+
+    #[test]
+    fn sysex_dump_validates_k5000_single_header_and_helpers() {
+        let p = SinglePatch::default();
+        let mut syx = p.to_sysex_dump();
+        assert!(SinglePatch::from_sysex_dump(&syx).is_some());
+        // Wrong function byte (0x10 param change instead of 0x20 single dump) must be rejected
+        syx[3] = 0x10;
+        assert!(SinglePatch::from_sysex_dump(&syx).is_none());
+
+        // Keyzone-aware audition note
+        let mut split = SinglePatch::default();
+        split.common.raw[11] = 1;
+        split.common.raw[12] = 0x01;
+        split.sources[0].set(src_idx::ZONE_LO, 72);
+        split.sources[0].set(src_idx::ZONE_HI, 96);
+        assert_eq!(audition_note_for_patch(&split), 84);
+        split.sources[0].set(src_idx::ZONE_LO, 36);
+        assert_eq!(audition_note_for_patch(&split), 60);
+
+        // Filename sanitization
+        assert_eq!(sanitize_filename("Lead/Pad: *1*"), "Lead_Pad___1");
+        assert_eq!(sanitize_filename("   "), "k5000_patch");
+        assert!(is_macos_zip_junk("__MACOSX/bank/._patch.kaa"));
+        assert!(!is_macos_zip_junk("bank/patch.kaa"));
     }
 }

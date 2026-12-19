@@ -11,7 +11,8 @@
 
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
-project(k5000rs-auv2 VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+set(K5000RS_VERSION "0.1.0" CACHE STRING "Plugin bundle version (matches Cargo.toml)")
+project(k5000rs-auv2 VERSION ${K5000RS_VERSION} LANGUAGES C CXX OBJC OBJCXX)
 
 set(K5000RS_CLAP "${CMAKE_CURRENT_SOURCE_DIR}/../../target/bundled/k5000rs.clap"
     CACHE PATH "The k5000rs.clap bundle to wrap")
@@ -45,4 +46,13 @@ target_add_auv2_wrapper(
     SUBTYPE_CODE "K5kr"
     INSTRUMENT_TYPE "aumu"
     MACOS_EMBEDDED_CLAP_LOCATION "${K5000RS_CLAP}"
+)
+
+# On non-Xcode generators (Unix Makefiles / Ninja), CMake's MACOSX_BUNDLE step writes a generic
+# APPL Info.plist AFTER clap-wrapper's PRE_BUILD copy, stripping AudioComponents. Re-copy the
+# generated auv2_Info.plist in POST_BUILD so Logic/GarageBand/auval always see the component.
+add_custom_command(TARGET k5000rs_auv2 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_BINARY_DIR}/k5000rs_auv2-build-helper-output/auv2_Info.plist"
+        "$<TARGET_FILE_DIR:k5000rs_auv2>/../Info.plist"
 )

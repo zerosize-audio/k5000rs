@@ -72,13 +72,34 @@ impl Gui {
                 false,
                 "harm-copy-sl",
             ) {
+                self.undo_stack.push(self.patch.clone());
+                let dst_loud = !self.harm_loud;
                 let src_vals = if self.harm_loud {
                     self.patch.add_kits[s].loud_harm.clone()
                 } else {
                     self.patch.add_kits[s].soft_harm.clone()
                 };
+                let mut syx = Vec::with_capacity(64 * 14);
                 for h in 0..64usize {
-                    self.set_harm_level(s, !self.harm_loud, h, src_vals[h]);
+                    let v = src_vals[h] & 0x7F;
+                    let slot = if dst_loud {
+                        &mut self.patch.add_kits[s].loud_harm[h]
+                    } else {
+                        &mut self.patch.add_kits[s].soft_harm[h]
+                    };
+                    if *slot != v {
+                        *slot = v;
+                        let msg = if dst_loud {
+                            crate::patch::sysex_loud_harm(s as u8, h as u8, v)
+                        } else {
+                            crate::patch::sysex_soft_harm(s as u8, h as u8, v)
+                        };
+                        syx.extend_from_slice(&msg);
+                    }
+                }
+                if !syx.is_empty() {
+                    self.shared.push_control(crate::engine::Control::SendSysex(syx));
+                    self.persist_patch();
                 }
             }
             if cx.button(
@@ -251,13 +272,42 @@ impl Gui {
             false,
             "he-apply-all",
         ) {
+            self.undo_stack.push(self.patch.clone());
             let cur = self.patch.add_kits[s].harm_env[self.sel_harm];
+            let mut syx = Vec::with_capacity(64 * 9 * 14);
             for hi in 0..64 {
+                let dst = &mut self.patch.add_kits[s].harm_env[hi];
                 for stg in 0..4 {
-                    self.set_harm_env_rate(s, hi, stg, cur.rate[stg]);
-                    self.set_harm_env_level(s, hi, stg, cur.level[stg]);
+                    let r = cur.rate[stg] & 0x7F;
+                    if dst.rate[stg] != r {
+                        dst.rate[stg] = r;
+                        syx.extend_from_slice(&crate::patch::sysex_harm_env(
+                            s as u8,
+                            hi as u8,
+                            (stg * 2) as u8,
+                            r,
+                        ));
+                    }
+                    let l = cur.level[stg] & 0x7F;
+                    if dst.level[stg] != l {
+                        dst.level[stg] = l;
+                        syx.extend_from_slice(&crate::patch::sysex_harm_env(
+                            s as u8,
+                            hi as u8,
+                            (stg * 2 + 1) as u8,
+                            l,
+                        ));
+                    }
                 }
-                self.set_harm_env_loop(s, hi, cur.loop_mode);
+                let lm = cur.loop_mode.min(2);
+                if dst.loop_mode != lm {
+                    dst.loop_mode = lm;
+                    syx.extend_from_slice(&crate::patch::sysex_harm_env(s as u8, hi as u8, 8, lm));
+                }
+            }
+            if !syx.is_empty() {
+                self.shared.push_control(crate::engine::Control::SendSysex(syx));
+                self.persist_patch();
             }
         }
 
@@ -403,8 +453,28 @@ impl Gui {
                 }
             }
         }
+        self.undo_stack.push(self.patch.clone());
+        let mut syx = Vec::with_capacity(64 * 14);
         for h in 0..64 {
-            self.set_harm_level(s, loud, h, vals[h]);
+            let v = vals[h] & 0x7F;
+            let slot = if loud {
+                &mut self.patch.add_kits[s].loud_harm[h]
+            } else {
+                &mut self.patch.add_kits[s].soft_harm[h]
+            };
+            if *slot != v {
+                *slot = v;
+                let msg = if loud {
+                    crate::patch::sysex_loud_harm(s as u8, h as u8, v)
+                } else {
+                    crate::patch::sysex_soft_harm(s as u8, h as u8, v)
+                };
+                syx.extend_from_slice(&msg);
+            }
+        }
+        if !syx.is_empty() {
+            self.shared.push_control(crate::engine::Control::SendSysex(syx));
+            self.persist_patch();
         }
     }
 
@@ -424,21 +494,43 @@ impl Gui {
         }
 
         let ff_sel = self.patch.add_kits[s].params[add_idx::FF_ENV_LFO_SEL].min(1) as usize;
-        cx.text(pos2(360.0, 94.0), Align2::LEFT_CENTER, "MOD MODE", 11.5, MUTED, true, 2.0);
-        if let Some(m) = cx.selector(pos2(474.0, 94.0), &FF_SEL_NAMES, ff_sel, 12.0, "ff-mode-sel") {
-            self.set_add_common(s, add_idx::FF_ENV_LFO_SEL, m as u8);
-        }
+        let is_add = self.patch.sources[s].is_additive();
+        if !is_add {
+            cx.text(
+                pos2(710.0, 94.0),
+                Align2::LEFT_CENTER,
+                "PCM SOURCE SELECTED",
+                11.5,
+                ACCENT,
+                true,
+                1.8,
+            );
+            if cx.button(
+                Rect::from_min_size(pos2(948.0, 77.0), vec2(284.0, BUTTON_H)),
+                "SWITCH SOURCE TO K018 ADDITIVE",
+                true,
+                "ff-to-add",
+            ) {
+                self.set_source_wave(s, 512);
+            }
+        } else {
+            cx.text(pos2(360.0, 94.0), Align2::LEFT_CENTER, "MOD MODE", 11.5, MUTED, true, 2.0);
+            if let Some(m) = cx.selector(pos2(474.0, 94.0), &FF_SEL_NAMES, ff_sel, 12.0, "ff-mode-sel") {
+                self.set_add_common(s, add_idx::FF_ENV_LFO_SEL, m as u8);
+            }
 
+            let ff_bias = self.patch.add_kits[s].params[add_idx::FF_BIAS] as i32;
+            cx.text(
+                pos2(W - 48.0, 94.0),
+                Align2::RIGHT_CENTER,
+                &format!("128-BAND FORMANT FILTER  ·  BIAS {:+}", ff_bias - 64),
+                12.0,
+                INK2,
+                true,
+                1.8,
+            );
+        }
         let ff_bias = self.patch.add_kits[s].params[add_idx::FF_BIAS] as i32;
-        cx.text(
-            pos2(W - 48.0, 94.0),
-            Align2::RIGHT_CENTER,
-            &format!("128-BAND FORMANT FILTER  ·  BIAS {:+}", ff_bias - 64),
-            12.0,
-            INK2,
-            true,
-            1.8,
-        );
 
         // 128-Band Interactive Spectral Curve Drawpad
         cx.caption(
@@ -636,8 +728,18 @@ impl Gui {
             };
             vals[b] = v.round().clamp(0.0, 127.0) as u8;
         }
+        self.undo_stack.push(self.patch.clone());
+        let mut syx = Vec::with_capacity(128 * 14);
         for b in 0..128usize {
-            self.set_formant_band(s, b, vals[b]);
+            let v = vals[b] & 0x7F;
+            if self.patch.add_kits[s].formant[b] != v {
+                self.patch.add_kits[s].formant[b] = v;
+                syx.extend_from_slice(&crate::patch::sysex_formant(s as u8, b as u8, v));
+            }
+        }
+        if !syx.is_empty() {
+            self.shared.push_control(crate::engine::Control::SendSysex(syx));
+            self.persist_patch();
         }
     }
 }

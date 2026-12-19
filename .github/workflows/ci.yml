@@ -37,7 +37,7 @@ env:
   LINUX_DEPS: >-
     libasound2-dev libgl-dev libegl-dev libjack-dev libx11-xcb-dev libxcb1-dev
     libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev
-    libxcb-xfixes0-dev libwayland-dev libgtk-3-dev
+    libxcb-xfixes0-dev libwayland-dev
 
 jobs:
   test:
@@ -73,7 +73,10 @@ jobs:
       - name: Check all targets
         run: cargo check --workspace --all-targets --locked
 
-      - name: Test
+      - name: Debug unit tests (assert_process_allocs active)
+        run: cargo test --workspace --locked --lib --no-fail-fast
+
+      - name: Release integration & silicon tests
         run: cargo test --workspace --release --locked --no-fail-fast
 
   package:
@@ -117,13 +120,21 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/k5000rs-plugin/Cargo.toml | head -1)
           cmake -S packaging/auv2 -B target/auv2 -DCMAKE_BUILD_TYPE=Release \
+            -DK5000RS_VERSION="$version" \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
           cmake --build target/auv2
           cp -R target/auv2/k5000rs.component target/bundled/
           codesign --force --deep --sign - target/bundled/k5000rs.clap
           codesign --force --deep --sign - target/bundled/k5000rs.vst3
           codesign --force --deep --sign - target/bundled/k5000rs.component
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/k5000rs.component"
+          cp -R target/bundled/k5000rs.component "$HOME/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 1
+          auval -v aumu K5kr K500
 
       - uses: actions/upload-artifact@v4
         with:

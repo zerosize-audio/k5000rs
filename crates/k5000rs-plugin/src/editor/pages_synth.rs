@@ -468,7 +468,8 @@ impl Gui {
         let rwet = self.patch.fx.reverb_wet;
         cx.flow_node(pos2(870.0, y_chain), 26.0, rwet > 0, "REVERB", &format!("{} · {rwet}", reverb_name(rev).to_uppercase()), true, "fx-n-rev");
         cx.flow_node(pos2(1024.0, y_chain), 26.0, true, "7-BAND EQ", "63HZ–16KHZ", true, "fx-n-eq");
-        cx.flow_node(pos2(1162.0, y_chain), 26.0, self.settings_clone().enable_fx, "OUT", &format!("ALG {}", alg + 1), true, "fx-n-out");
+        let fx_en = self.params.fx_enable.value();
+        cx.flow_node(pos2(1162.0, y_chain), 26.0, fx_en, "OUT", &format!("ALG {}", alg + 1), true, "fx-n-out");
 
         cx.hline(204.0);
 
@@ -478,7 +479,6 @@ impl Gui {
             self.set_fx_alg(a as u8);
         }
 
-        let fx_en = self.params.fx_enable.value();
         if cx.capsule(Rect::from_min_size(pos2(1062.0, 214.0), vec2(170.0, BUTTON_H)), if fx_en { "FX RACK ON" } else { "BYPASSED (DRY)" }, fx_en, "fx-en-cap") {
             let next = !fx_en;
             self.update_settings(|st| st.enable_fx = next);
@@ -556,8 +556,16 @@ impl Gui {
         // Bottom Band: Interactive 7-Band Graphic EQ (-6..+6 dB) + Real-time FX Control 1/2
         cx.caption(pos2(48.0, 566.0), "7-BAND GRAPHIC EQ  ·  DRAG · DOUBLE-CLICK TO TYPE · ALT-CLICK RESET", INK);
         if cx.button(Rect::from_min_size(pos2(598.0, 558.0), vec2(118.0, BUTTON_H)), "FLAT EQ", false, "eq-flat") {
+            let mut syx = Vec::with_capacity(7 * 14);
             for b in 0..7 {
-                self.set_geq(b, 64);
+                if self.patch.fx.geq[b] != 64 {
+                    self.patch.fx.geq[b] = 64;
+                    syx.extend_from_slice(&crate::patch::sysex_geq(b as u8, 64));
+                }
+            }
+            if !syx.is_empty() {
+                self.shared.push_control(crate::engine::Control::SendSysex(syx));
+                self.persist_patch();
             }
         }
 
@@ -649,7 +657,7 @@ impl Gui {
             if let Some(v) = cx.stepper(pos2(786.0, cy), 156.0, "SOURCE", src_v, 0, s_hi, ref_src, |v| ASSIGN_SRC_NAMES[v as usize].to_string(), &format!("ec-s-{c}")) {
                 self.set_common(base, v as u8);
             }
-            if let Some(v) = cx.stepper(pos2(954.0, cy), 132.0, "TARGET", dst_v, 0, 20, ref_dst, |v| format!("EFX P{}", (v % 5) + 1), &format!("ec-t-{c}")) {
+            if let Some(v) = cx.stepper(pos2(954.0, cy), 132.0, "TARGET", dst_v, 0, 20, ref_dst, crate::patch::fx_ctrl_target_name, &format!("ec-t-{c}")) {
                 self.set_common(base + 1, v as u8);
             }
             if let Some(v) = cx.stepper(pos2(1098.0, cy), 134.0, "DEPTH", dep_v, 1, 127, ref_dep, |v| format!("{:+}", v - 64), &format!("ec-d-{c}")) {

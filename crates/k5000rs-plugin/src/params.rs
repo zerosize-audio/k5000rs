@@ -16,12 +16,19 @@ pub const DESIGN_SIZE: (u32, u32) = (1280, 960);
 /// Default logical window size when opened in a DAW (800 × 600, matching Bluebox so it fits comfortably in REAPER/Logic/Ableton without clipping; resizable via grip or SETUP).
 pub const EDITOR_SIZE: (u32, u32) = (800, 600);
 
-/// DAW project-persisted patch state: remembers both the Bank A program slot and every
-/// manual edit or randomization so saving & reopening a project restores the exact sound.
+/// DAW project-persisted patch state: remembers the Bank A program slot, every
+/// manual edit or randomization, and any imported User Bank (`.KAA`/`.SYX`/`.ZIP`)
+/// so saving & reopening a project restores the exact sound and bank view.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SavedProjectState {
     pub bank_a_idx: u8,
     pub patch: Option<SinglePatch>,
+    #[serde(default)]
+    pub imported_bank_name: Option<String>,
+    #[serde(default)]
+    pub imported_bank: Vec<SinglePatch>,
+    #[serde(default)]
+    pub imported_idx: Option<usize>,
 }
 
 /// Custom `PersistentField` wrapper that immediately notifies the running FR30 emulator
@@ -55,6 +62,25 @@ impl SavedProjectField {
             g.patch = Some(patch);
         }
     }
+
+    pub fn write_imported_bank(
+        &self,
+        name: Option<String>,
+        patches: Vec<SinglePatch>,
+        idx: Option<usize>,
+    ) {
+        if let Ok(mut g) = self.inner.write() {
+            g.imported_bank_name = name;
+            g.imported_bank = patches;
+            g.imported_idx = idx;
+        }
+    }
+
+    pub fn write_imported_idx(&self, idx: Option<usize>) {
+        if let Ok(mut g) = self.inner.write() {
+            g.imported_idx = idx;
+        }
+    }
 }
 
 impl<'a> PersistentField<'a, SavedProjectState> for SavedProjectField {
@@ -63,13 +89,26 @@ impl<'a> PersistentField<'a, SavedProjectState> for SavedProjectField {
         if let Ok(mut g) = self.inner.write() {
             *g = new_value;
         }
-        if let Some((bank_a_idx, patch)) = to_restore {
-            if let Ok(sg) = self.shared.read() {
-                if let Some(ref shared) = *sg {
-                    shared.push_control(Control::RestoreProject {
-                        bank_a_idx,
-                        patch: Box::new(patch),
-                    });
+        if let Ok(sg) = self.shared.read() {
+            if let Some(ref shared) = *sg {
+                // Prevent the next process() call from interpreting restored DAW macro params
+                // as live user tweaks and overwriting per-source patch parameters.
+                shared
+                    .macros_resync_needed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                // Only push Control::RestoreProject here if the worker thread is ALREADY running
+                // (DAW called set_state() after initialize()). When set_state() runs before
+                // initialize(), initialize() passes saved_project directly to spawn_with_state().
+                if shared
+                    .engine_spawned
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    if let Some((bank_a_idx, patch)) = to_restore {
+                        shared.push_control(Control::RestoreProject {
+                            bank_a_idx,
+                            patch: Box::new(patch),
+                        });
+                    }
                 }
             }
         }
@@ -162,5 +201,37 @@ impl K5000Params {
 impl Default for K5000Params {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_project_state_roundtrips_with_user_bank_and_legacy_json() {
+        // Legacy JSON without imported_bank* fields must still deserialize cleanly
+        let legacy = r#"{"bank_a_idx":7,"patch":null}"#;
+        let dec: SavedProjectState = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(dec.bank_a_idx, 7);
+        assert!(dec.imported_bank.is_empty());
+        assert_eq!(dec.imported_idx, None);
+
+        // Full state with User Bank persists and restores cleanly
+        let mut p = SinglePatch::default();
+        p.set_name("USERPAD1");
+        let full = SavedProjectState {
+            bank_a_idx: 3,
+            patch: Some(p.clone()),
+            imported_bank_name: Some("PADS".into()),
+            imported_bank: vec![p],
+            imported_idx: Some(0),
+        };
+        let json = serde_json::to_string(&full).expect("serialize");
+        let back: SavedProjectState = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.imported_bank_name.as_deref(), Some("PADS"));
+        assert_eq!(back.imported_bank.len(), 1);
+        assert_eq!(back.imported_bank[0].name(), "USERPAD1");
+        assert_eq!(back.imported_idx, Some(0));
     }
 }

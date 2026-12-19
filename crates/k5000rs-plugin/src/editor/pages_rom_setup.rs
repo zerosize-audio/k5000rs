@@ -236,9 +236,8 @@ impl Gui {
                 self.rom_selected_slot = w;
                 if let Some(p) = custom_path {
                     if self.rom_preview_cache.as_ref().map(|c| &c.0) != Some(p) {
-                        if let Some(peaks) = wav_preview_peaks(p, 160) {
-                            self.rom_preview_cache = Some((p.clone(), peaks));
-                        }
+                        let peaks = wav_preview_peaks(p, 160);
+                        self.rom_preview_cache = Some((p.clone(), peaks));
                     }
                 }
             }
@@ -268,11 +267,10 @@ impl Gui {
 
         if let Some(custom_p) = settings.custom_wav_slots.get(&w) {
             if self.rom_preview_cache.as_ref().map(|c| &c.0) != Some(custom_p) {
-                if let Some(peaks) = wav_preview_peaks(custom_p, 160) {
-                    self.rom_preview_cache = Some((custom_p.clone(), peaks));
-                }
+                let peaks = wav_preview_peaks(custom_p, 160);
+                self.rom_preview_cache = Some((custom_p.clone(), peaks));
             }
-            if let Some((ref cp, ref peaks)) = self.rom_preview_cache {
+            if let Some((ref cp, Some(ref peaks))) = self.rom_preview_cache {
                 if cp == custom_p && !peaks.is_empty() {
                     let bw = (wf_r.width() - 16.0) / peaks.len() as f32;
                     for (i, &(lo, hi)) in peaks.iter().enumerate() {
@@ -282,6 +280,8 @@ impl Gui {
                         cx.painter().line_segment([pos2(x, y0), pos2(x, y1)], st(bw.max(1.2), INK));
                     }
                 }
+            } else {
+                cx.text(wf_r.center(), Align2::CENTER_CENTER, "PREVIEW UNAVAILABLE", 11.0, MUTED, true, 1.4);
             }
             cx.text(pos2(wf_r.min.x + 10.0, wf_r.max.y - 12.0), Align2::LEFT_CENTER, &shown_path(custom_p), 10.0, ACCENT, true, 0.6);
         } else {

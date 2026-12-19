@@ -301,9 +301,6 @@ pub fn resolve_roms(firmware: &[u8], settings: &PluginSettings) -> LoadedRomPair
                 &settings.custom_wav_slots,
                 &settings.custom_wav_loops,
             );
-            let _ = fs::create_dir_all(data_dir());
-            let _ = fs::write(built_boot_rom_path(), &built.boot_rom);
-            let _ = fs::write(built_pcm_rom_path(), &built.pcm_rom);
             let warning = if built.warnings.is_empty() {
                 None
             } else {
