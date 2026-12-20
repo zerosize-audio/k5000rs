@@ -1073,12 +1073,12 @@ impl Gui {
             "fx-n-out",
         );
 
-        cx.hline(204.0);
+        cx.hline(214.0);
 
         // Algorithm Selector & Active EFX Slot Editor (left half) + Reverb Editor (right half)
-        cx.caption(pos2(48.0, 224.0), "ROUTING ALGORITHM", MUTED);
+        cx.caption(pos2(48.0, 232.0), "ROUTING ALGORITHM", MUTED);
         if let Some(a) = cx.selector(
-            pos2(240.0, 232.0),
+            pos2(240.0, 238.0),
             &[
                 "ALG 1 (SER)",
                 "ALG 2 (PAR 1)",
@@ -1233,7 +1233,7 @@ impl Gui {
         // Bottom Band: Interactive 7-Band Graphic EQ (-6..+6 dB) + Real-time FX Control 1/2
         cx.caption(
             pos2(48.0, 566.0),
-            "7-BAND GRAPHIC EQ  ·  DRAG · DOUBLE-CLICK TO TYPE · ALT-CLICK RESET",
+            "7-BAND GRAPHIC EQ  ·  DRAG / DBL-CLICK / ALT-RESET",
             INK,
         );
         if cx.button(

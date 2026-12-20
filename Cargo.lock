@@ -1406,6 +1406,7 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "zerosize-ui",
  "zip",
 ]
 
@@ -3578,6 +3579,14 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zerosize-ui"
+version = "0.1.0"
+source = "git+https://github.com/zerosize-audio/ui.git#2acda295c514d8bae4637e4d0398c48b74dd38e2"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

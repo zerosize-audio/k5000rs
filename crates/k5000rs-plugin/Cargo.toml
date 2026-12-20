@@ -13,6 +13,7 @@ crate-type = ["cdylib", "lib"]
 k5000-rs = { path = "../.." }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+zerosize-ui = { git = "https://github.com/zerosize-audio/ui.git" }
 rtrb = "0.3"
 crossbeam-queue = "0.3"
 serde = { version = "1", features = ["derive"] }

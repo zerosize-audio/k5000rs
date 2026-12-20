@@ -7,7 +7,7 @@ use nih_plug_egui::egui::{self, pos2, vec2, Align2, CornerRadius, Rect, Sense, S
 
 use super::{
     black_alpha, line_ink, open_dialog, shown_path, st, Cx, Gui, Page, PickKind, ACCENT, BG,
-    BG_PANEL, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
+    BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
 };
 use crate::engine::{Control, EngineStatus};
 use crate::os_files::{data_dir, wav_preview_peaks, RomMode};
@@ -561,7 +561,7 @@ impl Gui {
         }
         if cx.button(
             Rect::from_min_size(pos2(rx, 502.0), vec2(202.0, BUTTON_H)),
-            "BUILD & HOT-LOAD ROM",
+            "BUILD & LOAD ROM",
             true,
             "rom-build-now",
         ) {
@@ -575,7 +575,7 @@ impl Gui {
         }
         if cx.button(
             Rect::from_min_size(pos2(rx + 214.0, 502.0), vec2(202.0, BUTTON_H)),
-            "EXPORT .BIN ROMS...",
+            "EXPORT .BIN...",
             false,
             "rom-export",
         ) {
@@ -631,7 +631,7 @@ impl Gui {
 
         if cx.button(
             Rect::from_min_size(pos2(rx, 654.0), vec2(202.0, BUTTON_H)),
-            "CHOOSE BOOT ROM...",
+            "LOAD BOOT ROM...",
             false,
             "rom-ext-boot",
         ) {
@@ -646,7 +646,7 @@ impl Gui {
         }
         if cx.button(
             Rect::from_min_size(pos2(rx + 214.0, 654.0), vec2(202.0, BUTTON_H)),
-            "CHOOSE PCM ROM...",
+            "LOAD PCM ROM...",
             false,
             "rom-ext-pcm",
         ) {
@@ -709,15 +709,6 @@ impl Gui {
             0.2,
         );
 
-        let fw_box = Rect::from_min_size(pos2(48.0, 184.0), vec2(780.0, BUTTON_H));
-        cx.painter()
-            .rect_filled(fw_box, CornerRadius::same(3), BG_PANEL);
-        cx.painter().rect_stroke(
-            fw_box,
-            CornerRadius::same(3),
-            st(1.0, line_ink(0.40)),
-            StrokeKind::Inside,
-        );
         let fw_path_disp = settings
             .firmware_path
             .as_ref()
@@ -725,14 +716,14 @@ impl Gui {
             .unwrap_or_else(|| {
                 format!("AUTO-SEARCH: {} / roms/STMATE.SYS", shown_path(&data_dir()))
             });
-        cx.text(
-            pos2(fw_box.min.x + 12.0, fw_box.center().y),
-            Align2::LEFT_CENTER,
-            &fw_path_disp,
-            12.5,
-            INK,
-            true,
-            0.8,
+        cx.ui.scope_builder(
+            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                pos2(48.0, 182.0),
+                vec2(780.0, zerosize_ui::metrics::FIELD_H),
+            )),
+            |ui| {
+                ui.add(zerosize_ui::Field::new(&fw_path_disp).width(780.0));
+            },
         );
 
         if cx.button(
@@ -870,7 +861,7 @@ impl Gui {
             1.8,
         );
         let scales = [
-            ("50%", 0.50f32),
+            ("60%", 0.60f32),
             ("75%", 0.75),
             ("100%", 1.0),
             ("125%", 1.25),

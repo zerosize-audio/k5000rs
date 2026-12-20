@@ -20,7 +20,6 @@ mod pages_main;
 mod pages_rom_setup;
 mod pages_synth;
 
-use std::f32::consts::PI;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -31,10 +30,16 @@ use std::time::{Duration, Instant};
 
 use nih_plug::prelude::{BoolParam, Editor, IntParam, ParamSetter};
 use nih_plug_egui::egui::{
-    self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions,
-    FontFamily, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    self, pos2, vec2, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind,
+    UiBuilder,
 };
 use nih_plug_egui::{create_egui_editor, EguiState};
+use zerosize_ui::{
+    metrics,
+    text::{paint_tracked, tracked_width, Type},
+    Button, Capsule, Header, Knob, KnobSize, KnobStyle, Node, NodeLayout, NodeState, Readout,
+    Segment, Skin, Spread, TabBar,
+};
 
 use crate::bg3d::{Bg3d, BgParams, BgView};
 use crate::engine::{Control, EngineStatus, Shared};
@@ -50,43 +55,43 @@ use crate::patch::{
 };
 use crate::scale;
 
-// --------------------------------------------------------------------------- Silver & Black Palette
+// --------------------------------------------------------------------------- Silver & Black Palette (zerosize_ui::Skin::SILVER)
 
-/// Satin aluminum silver background (`#D6DAE0`).
-pub(crate) const BG: Color32 = Color32::from_rgb(0xD6, 0xDA, 0xE0);
-/// Slightly recessed silver surface for input boxes & popups (`#C8CDD5`).
+/// K5000RS satin silver skin from `zerosize-ui` (`#D6DAE0` ground, `#0D0F14` ink, `#C4381C` accent).
+pub(crate) const SKIN: Skin = Skin::SILVER;
+/// Satin aluminum silver background (`Skin::SILVER.ground`).
+pub(crate) const BG: Color32 = SKIN.ground;
+/// Recessed silver surface for input boxes & popups (`#C8CDD5`, 7% mix toward ink).
 pub(crate) const BG_PANEL: Color32 = Color32::from_rgb(0xC8, 0xCD, 0xD5);
-/// Crisp pitch-black primary ink & outlines (`#0D0F14`).
-pub(crate) const INK: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x14);
-/// Secondary charcoal ink (`#2B303A`).
-pub(crate) const INK2: Color32 = Color32::from_rgb(0x2B, 0x30, 0x3A);
-/// Muted technical caption ink (`#5A626F`).
-pub(crate) const MUTED: Color32 = Color32::from_rgb(0x5A, 0x62, 0x6F);
-/// Industrial drafting vermilion accent for active indicator dots & selected underlines (`#C4381C`).
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(0xC4, 0x38, 0x1C);
+/// Crisp pitch-black primary ink & outlines (`Skin::SILVER.ink`).
+pub(crate) const INK: Color32 = SKIN.ink;
+/// Secondary charcoal ink (`Skin::SILVER.ink_2()` equivalent).
+pub(crate) const INK2: Color32 = Color32::from_rgb(0x39, 0x3C, 0x41);
+/// Muted technical caption ink (`Skin::SILVER.ink_3()` equivalent).
+pub(crate) const MUTED: Color32 = Color32::from_rgb(0x45, 0x48, 0x4E);
+/// Industrial drafting vermilion accent (`Skin::SILVER.accent`).
+pub(crate) const ACCENT: Color32 = SKIN.accent;
 
-/// Opaque blend `a` of the way from Silver `BG` toward Pitch Black `INK` (crisp anti-aliased strokes!).
+/// Opaque blend `a` of the way from Silver `BG` toward Pitch Black `INK` via `zerosize_ui::Skin::mix`.
 pub(crate) fn line_ink(a: f32) -> Color32 {
-    let m = |b: u8, t: u8| (f32::from(b) + (f32::from(t) - f32::from(b)) * a).round() as u8;
-    Color32::from_rgb(m(BG.r(), INK.r()), m(BG.g(), INK.g()), m(BG.b(), INK.b()))
+    SKIN.mix(a)
 }
 
 pub(crate) fn black_alpha(a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x14, (a.clamp(0.0, 1.0) * 255.0) as u8)
+    Color32::from_rgba_unmultiplied(INK.r(), INK.g(), INK.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 pub(crate) fn st(width: f32, color: Color32) -> Stroke {
     Stroke::new(width, color)
 }
 
-pub(crate) const W: f32 = 1280.0;
-pub(crate) const H: f32 = 960.0;
-pub(crate) const HEADER: f32 = 60.0;
-pub(crate) const TAB_BAR_Y: f32 = 886.0;
-pub(crate) const BUTTON_H: f32 = 34.0;
-pub(crate) const CAP_DROP: f32 = 0.058;
+pub(crate) const W: f32 = metrics::CANVAS_W;
+pub(crate) const H: f32 = metrics::CANVAS_H;
+pub(crate) const HEADER: f32 = metrics::HEADER_H;
+pub(crate) const TAB_BAR_Y: f32 = metrics::CANVAS_H - metrics::TABBAR_FROM_BOTTOM;
+pub(crate) const BUTTON_H: f32 = metrics::BUTTON_H;
+pub(crate) const CAP_DROP: f32 = 0.0;
 
-const AMBIENT_BG_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 const INTERACTION_HIGH_FPS_WINDOW: Duration = Duration::from_millis(250);
 
 pub(crate) fn button_rect(rect: Rect) -> Rect {
@@ -172,6 +177,21 @@ pub const PAGES: [(Page, &str); 12] = [
     (Page::Analyzer, "ANALYZER"),
     (Page::Rom, "ROM"),
     (Page::Setup, "SETUP"),
+];
+
+pub const PAGE_LABELS: [&str; 12] = [
+    "HOME",
+    "PROGRAMS",
+    "SOURCE",
+    "HARMONICS",
+    "FORMANT",
+    "FILTER",
+    "AMP",
+    "MOD",
+    "FX",
+    "ANALYZER",
+    "ROM",
+    "SETUP",
 ];
 
 pub(crate) const SCOPES: [&str; 8] = [
@@ -964,11 +984,9 @@ impl Gui {
         }
     }
 
-    fn update_bg3d(&mut self, ctx: &egui::Context) {
+    fn update_bg3d(&mut self) {
         let bg_anim = self.settings_clone().bg_animation;
         self.bg3d.set_enabled(bg_anim);
-        let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
-        self.bg3d.set_backing_scale(native_ppp);
 
         let s = self.src.min(5);
         let cutoff = self.patch.sources[s].get(src_idx::DCF_CUTOFF) as f32 / 127.0;
@@ -988,14 +1006,6 @@ impl Gui {
             speed: 0.55,
             pointer_parallax: true,
         });
-
-        if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
-            self.bg3d
-                .set_pointer((p.x / W) * 2.0 - 1.0, (p.y / H) * 2.0 - 1.0);
-        } else {
-            self.bg3d.set_pointer(0.0, 0.0);
-        }
-        self.bg3d.step_realtime();
     }
 
     fn detect_active_interaction(&mut self, ctx: &egui::Context, page_changed: bool) -> bool {
@@ -1029,16 +1039,19 @@ impl Gui {
         let prev_edit_all = self.edit_all_sources;
         let prev_wave_picker = self.wave_picker_open;
         self.sync_from_engine();
-        self.update_bg3d(ctx);
+        self.update_bg3d();
         let state = self.params.editor_state.clone();
         scale::apply_zoom(ctx, &state);
         self.poll_pick(ctx);
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(SKIN.ground))
             .show(ctx, |ui| {
+                // `zerosize-ui` faceplate fills ground, steps + renders the 3D K5000R Backdrop,
+                // schedules ambient repaints, and draws the 1 px architectural faceplate frame.
+                let _plate =
+                    zerosize_ui::faceplate_with(ui, self.page as usize, &mut [&mut self.bg3d]);
                 let mut cx = Cx { ui, setter };
-                draw_background(&cx, &self.bg3d);
                 self.draw_header(&mut cx);
 
                 let needs_os = self.shared.status() == EngineStatus::NoFirmware;
@@ -1094,32 +1107,18 @@ impl Gui {
         if live_analyzer {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.bg3d.is_visible() {
-            if active || self.bg3d.is_transitioning() {
+            if active {
                 ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(AMBIENT_BG_REPAINT_INTERVAL);
             }
+            // Otherwise `faceplate_with` already scheduled `Bg3d::repaint_after()` (16/33 ms).
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
-    // ------------------------------------------------------------------ Header & Tab Bar
+    // ------------------------------------------------------------------ Header & Tab Bar (`zerosize-ui`)
 
     fn draw_header(&mut self, cx: &mut Cx) {
-        let y = HEADER / 2.0;
-        let top = y - BUTTON_H / 2.0;
-
-        cx.text(
-            pos2(36.0, y),
-            Align2::LEFT_CENTER,
-            "K5000RS",
-            16.0,
-            INK,
-            true,
-            5.0,
-        );
-
         let prog_str = if let Some(idx) = self
             .imported_loaded_idx
             .filter(|_| self.imported_bank.is_some())
@@ -1129,73 +1128,66 @@ impl Gui {
             let prog_idx = self.shared.current_bank_a_idx.load(Ordering::Relaxed);
             format!("A·{:02}", prog_idx + 1)
         };
-        let r = cx.caption(pos2(190.0, y - 7.0), "PROG", MUTED);
-        cx.text(
-            pos2(r.max.x + 10.0, y),
-            Align2::LEFT_CENTER,
-            &prog_str,
-            17.0,
-            INK,
-            true,
-            1.5,
-        );
-
         let voices = self.shared.active_voices.load(Ordering::Relaxed);
-        let r = cx.caption(pos2(325.0, y - 7.0), "VOICES", MUTED);
-        cx.text(
-            pos2(r.max.x + 10.0, y),
-            Align2::LEFT_CENTER,
-            &format!("{voices:02}/64"),
-            16.0,
-            INK,
-            true,
-            1.0,
-        );
+        let voices_str = format!("{voices:02}/64");
+        let modified = self.patch != self.reference;
 
-        let (status_txt, status_col) = match self.shared.status() {
-            EngineStatus::Idle => ("IDLE".to_string(), MUTED),
-            EngineStatus::Booting => ("BOOTING FR30 OS...".to_string(), INK),
+        let status_txt = match self.shared.status() {
+            EngineStatus::Idle => "IDLE".to_string(),
+            EngineStatus::Booting => "BOOTING FR30...".to_string(),
             EngineStatus::Running => {
                 let rt = self.shared.rt_speed_x100.load(Ordering::Relaxed) as f32 / 100.0;
                 if rt > 0.1 {
-                    (format!("FR30 RUNNING · {rt:.1}× RT"), INK2)
+                    format!("RUNNING · {rt:.1}× RT")
                 } else {
-                    ("FR30 RUNNING · READY".to_string(), INK2)
+                    "RUNNING · READY".to_string()
                 }
             }
-            EngineStatus::NoFirmware => ("NO OS — LOAD STMATE.SYS".to_string(), ACCENT),
-            EngineStatus::Failed => ("OS LOAD FAILED".to_string(), ACCENT),
+            EngineStatus::NoFirmware => "NO OS — LOAD STMATE.SYS".to_string(),
+            EngineStatus::Failed => "OS LOAD FAILED".to_string(),
         };
-        cx.text(
-            pos2(490.0, y),
-            Align2::LEFT_CENTER,
-            &status_txt,
-            12.0,
-            status_col,
-            true,
-            2.0,
-        );
 
-        // Header action buttons (right-aligned, matching Bluebox layout)
-        if cx.button(
-            Rect::from_min_size(pos2(834.0, top), vec2(66.0, BUTTON_H)),
-            "INIT",
-            false,
-            "hdr-init",
-        ) {
+        let mut init_clicked = false;
+        let mut aud_toggled = false;
+        let mut fx_toggled = false;
+        let mut panic_clicked = false;
+        let mut aud_held = self.audition_note.is_some();
+        let mut fx_on = self.params.fx_enable.value();
+        let fx_lbl = if fx_on { "FX RACK" } else { "DRY ASIC" };
+        let aud_lbl = if aud_held { "STOP NOTE" } else { "AUDITION" };
+
+        let header_rect = metrics::header_rect(cx.ui.max_rect());
+        cx.ui
+            .scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
+                Header::new("K5000RS").status(&status_txt).show(
+                    ui,
+                    |ui| {
+                        ui.add(Readout::new("PROG", &prog_str).accent(modified));
+                        ui.add(Readout::new("VOICES", &voices_str));
+                    },
+                    |ui| {
+                        if ui.add(Button::new("PANIC")).clicked() {
+                            panic_clicked = true;
+                        }
+                        if ui.add(Capsule::new(&mut fx_on, fx_lbl)).changed() {
+                            fx_toggled = true;
+                        }
+                        if ui.add(Capsule::new(&mut aud_held, aud_lbl)).changed() {
+                            aud_toggled = true;
+                        }
+                        if ui.add(Button::new("INIT")).clicked() {
+                            init_clicked = true;
+                        }
+                    },
+                );
+            });
+
+        if init_clicked {
             clear_inline_edit(cx.ui.ctx());
             self.undo_stack.push(self.patch.clone());
             self.apply_full_patch(SinglePatch::init_patch(), false);
         }
-
-        let aud_rect = Rect::from_min_size(pos2(912.0, top), vec2(120.0, BUTTON_H));
-        let aud_held = self.audition_note.is_some();
-        if cx.capsule(
-            aud_rect,
-            if aud_held { "STOP NOTE" } else { "AUDITION" },
-            aud_held,
-            "hdr-aud",
-        ) {
+        if aud_toggled {
             if let Some(note) = self.audition_note.take() {
                 self.shared.push_control(Control::AuditionOff { note });
             } else {
@@ -1207,172 +1199,46 @@ impl Gui {
                 });
             }
         }
-
-        let fx_on = self.params.fx_enable.value();
-        if cx.capsule(
-            Rect::from_min_size(pos2(1044.0, top), vec2(112.0, BUTTON_H)),
-            if fx_on { "FX RACK" } else { "DRY ASIC" },
-            fx_on,
-            "hdr-fx",
-        ) {
-            let next = !fx_on;
-            self.update_settings(|s| s.enable_fx = next);
-            cx.sync_bool_param(&self.params.fx_enable, next);
-            self.shared.push_control(Control::SetEnableFx(next));
+        if fx_toggled {
+            self.update_settings(|s| s.enable_fx = fx_on);
+            cx.sync_bool_param(&self.params.fx_enable, fx_on);
+            self.shared.push_control(Control::SetEnableFx(fx_on));
         }
-
-        if cx.button(
-            Rect::from_min_size(pos2(1168.0, top), vec2(76.0, BUTTON_H)),
-            "PANIC",
-            false,
-            "hdr-panic",
-        ) {
+        if panic_clicked {
             self.audition_note = None;
             self.shared.push_control(Control::Panic);
         }
     }
 
     fn draw_tabs(&mut self, cx: &mut Cx) {
-        let bar_top = TAB_BAR_Y;
-        cx.painter().line_segment(
-            [pos2(12.0, bar_top), pos2(W - 12.0, bar_top)],
-            st(1.0, line_ink(0.35)),
-        );
-
-        let n = PAGES.len() as f32;
-        let span = W - 64.0;
-        let step = span / n;
-        let y = (bar_top + H - 12.0) * 0.5 + 3.0;
-
-        for (i, &(page, label)) in PAGES.iter().enumerate() {
-            let x = 32.0 + step * (i as f32 + 0.5);
-            let active = self.page == page;
-            let hit = Rect::from_center_size(pos2(x, y), vec2(step - 4.0, 48.0));
-            let resp = cx
-                .ui
-                .interact(hit, egui::Id::new(("tab", i)), Sense::click());
-            let col = if active {
-                INK
-            } else if resp.hovered() {
-                INK2
-            } else {
-                MUTED
-            };
-            if active {
-                cx.painter()
-                    .circle_filled(pos2(x, bar_top + 14.0), 3.6, ACCENT);
-            }
-            cx.text(
-                pos2(x, y + 4.0),
-                Align2::CENTER_CENTER,
-                label,
-                12.0,
-                col,
-                true,
-                1.8,
-            );
-            if resp.clicked() {
-                self.page = page;
-            }
+        let mut idx = self.page as usize;
+        let rect = metrics::tabbar_rect(cx.ui.max_rect());
+        cx.ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            ui.add(TabBar::new(&mut idx, &PAGE_LABELS).spread(Spread::Edges));
+        });
+        if let Some(&(page, _)) = PAGES.get(idx) {
+            self.page = page;
         }
     }
 }
 
-// --------------------------------------------------------------------------- Background & Setup
+// --------------------------------------------------------------------------- Background & Setup (`zerosize-ui`)
 
 pub fn setup_context(ctx: &egui::Context) {
     scale::configure(ctx);
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "geist".into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../../assets/fonts/Geist-VariableFont_wght.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "geist-mono".into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../../assets/fonts/GeistMono-VariableFont_wght.ttf"
-        ))),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "geist".into());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "geist-mono".into());
-    ctx.set_fonts(fonts);
-    ctx.style_mut(|s| {
-        s.visuals = egui::Visuals::light();
-        s.visuals.panel_fill = BG;
-        s.visuals.window_fill = BG;
-        s.visuals.override_text_color = Some(INK);
-        s.visuals.extreme_bg_color = Color32::from_rgb(0xE4, 0xE7, 0xEC);
-        s.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x14, 48);
-        s.visuals.selection.stroke = st(1.5, INK);
-        s.visuals.widgets.inactive.bg_stroke = st(1.0, line_ink(0.45));
-        s.visuals.widgets.hovered.bg_stroke = st(1.0, INK);
-        s.visuals.widgets.active.bg_stroke = st(1.5, INK);
-        s.visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
-        s.visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
-        s.visuals.widgets.active.corner_radius = CornerRadius::same(3);
-        s.visuals.text_cursor.stroke = st(1.5, INK);
-    });
+    zerosize_ui::install(ctx, Skin::SILVER);
 }
 
-fn draw_background(cx: &Cx, bg3d: &Bg3d) {
-    let full = Rect::from_min_size(Pos2::ZERO, vec2(W, H));
-    cx.painter().rect_filled(full, 0.0, BG);
-    if bg3d.is_visible() {
-        cx.painter().add(bg3d.paint_callback(full));
-    }
-    // Outer architectural blueprint hairline frame (12px inset, below 60px header)
-    let frame = Rect::from_min_max(pos2(12.0, HEADER), pos2(W - 12.0, H - 12.0));
-    cx.painter().rect_stroke(
-        frame,
-        CornerRadius::same(4),
-        st(1.0, line_ink(0.38)),
-        StrokeKind::Inside,
-    );
-}
-
-// --------------------------------------------------------------------------- Typed Value Entry (Bluebox-Synchronised)
-
-/// The value being typed in after a double-click: one at a time, in egui temp memory under [`ENTRY`].
-#[derive(Clone, Debug)]
-struct Entry {
-    /// Control the value is typed for.
-    key: egui::Id,
-    text: String,
-    /// The last Enter picked nothing: the text shows red until edited.
-    bad: bool,
-    /// The field has yet to take focus: no loss of focus closes it this frame.
-    fresh: bool,
-}
-
-const ENTRY: &str = "value-entry";
-
-/// High-contrast red on Satin Silver (`#D6DAE0`) for unrecognised typed text.
-const BAD: Color32 = Color32::from_rgb(0xC6, 0x1F, 0x1F);
+// --------------------------------------------------------------------------- Typed Value Entry (`zerosize_ui::entry`)
 
 pub(crate) fn has_inline_edit(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| {
-        m.data
-            .get_temp::<Option<Entry>>(egui::Id::new(ENTRY))
-            .flatten()
-            .is_some()
-    })
+    ctx.wants_keyboard_input()
 }
 
 pub(crate) fn clear_inline_edit(ctx: &egui::Context) {
-    ctx.memory_mut(|m| {
-        m.data
-            .insert_temp::<Option<Entry>>(egui::Id::new(ENTRY), None)
-    });
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
 }
 
 fn norm_label(s: &str) -> String {
@@ -1591,142 +1457,103 @@ impl Cx<'_> {
         mono: bool,
         spacing: f32,
     ) -> Rect {
-        let mut job = LayoutJob::default();
-        job.append(
-            s,
-            0.0,
-            egui::TextFormat {
-                font_id: if mono {
-                    FontId::monospace(size)
-                } else {
-                    FontId::proportional(size)
-                },
+        let style = Type {
+            mono,
+            size,
+            tracking: spacing,
+        };
+        if !s.contains('\n') {
+            return paint_tracked(self.painter(), pos, align, s, style, color);
+        }
+        let line_h = size * 1.45;
+        let lines: Vec<&str> = s.split('\n').collect();
+        let total_h = line_h * lines.len() as f32;
+        let start_y = match align.y() {
+            egui::Align::Min => pos.y,
+            egui::Align::Center => pos.y - total_h * 0.5 + line_h * 0.5,
+            egui::Align::Max => pos.y - total_h + line_h,
+        };
+        let mut bounds = Rect::NOTHING;
+        for (i, line) in lines.iter().enumerate() {
+            let r = paint_tracked(
+                self.painter(),
+                pos2(pos.x, start_y + i as f32 * line_h),
+                align,
+                line,
+                style,
                 color,
-                extra_letter_spacing: spacing,
-                ..Default::default()
-            },
-        );
-        let galley = self.ui.fonts(|f| f.layout_job(job));
-        let rect = align.anchor_size(pos, galley.size());
-        self.painter().galley(rect.min, galley, color);
-        rect
+            );
+            bounds = if bounds == Rect::NOTHING {
+                r
+            } else {
+                bounds.union(r)
+            };
+        }
+        bounds
     }
 
     pub(crate) fn text_width(&self, s: &str, size: f32, mono: bool, spacing: f32) -> f32 {
-        let mut job = LayoutJob::default();
-        job.append(
-            s,
-            0.0,
-            egui::TextFormat {
-                font_id: if mono {
-                    FontId::monospace(size)
-                } else {
-                    FontId::proportional(size)
-                },
-                extra_letter_spacing: spacing,
-                ..Default::default()
+        tracked_width(
+            self.painter(),
+            Type {
+                mono,
+                size,
+                tracking: spacing,
             },
-        );
-        self.ui.fonts(|f| f.layout_job(job)).size().x
+            s,
+        )
     }
 
     pub(crate) fn caption(&self, pos: Pos2, s: &str, color: Color32) -> Rect {
-        self.text(pos, Align2::LEFT_TOP, s, 12.0, color, true, 2.6)
+        paint_tracked(
+            self.painter(),
+            pos,
+            Align2::LEFT_TOP,
+            s,
+            Type::CAPTION,
+            color,
+        )
     }
 
     pub(crate) fn hline(&self, y: f32) {
         self.painter()
-            .line_segment([pos2(40.0, y), pos2(W - 40.0, y)], st(1.0, line_ink(0.24)));
+            .line_segment([pos2(40.0, y), pos2(W - 40.0, y)], st(1.0, SKIN.line()));
     }
 
     pub(crate) fn vline(&self, x: f32, y0: f32, y1: f32) {
         self.painter()
-            .line_segment([pos2(x, y0), pos2(x, y1)], st(1.0, line_ink(0.24)));
+            .line_segment([pos2(x, y0), pos2(x, y1)], st(1.0, SKIN.line()));
     }
 
-    /// Architectural rectangular button (crisp black outline on silver).
+    /// Outlined `zerosize_ui::Button` placed at an absolute rectangle.
     pub(crate) fn button(&mut self, rect: Rect, label: &str, strong: bool, id: &str) -> bool {
         let rect = button_rect(rect);
-        let r = self.ui.interact(rect, egui::Id::new(id), Sense::click());
-        let border = if r.hovered() {
-            INK
-        } else if strong {
-            line_ink(0.75)
-        } else {
-            line_ink(0.45)
-        };
-        if r.is_pointer_button_down_on() {
-            self.painter()
-                .rect_filled(rect, CornerRadius::same(3), black_alpha(0.10));
-        } else if r.hovered() {
-            self.painter()
-                .rect_filled(rect, CornerRadius::same(3), black_alpha(0.04));
-        }
-        self.painter().rect_stroke(
-            rect,
-            CornerRadius::same(3),
-            st(1.0, border),
-            StrokeKind::Inside,
-        );
-        self.text(
-            rect.center() + vec2(0.0, 12.0 * CAP_DROP),
-            Align2::CENTER_CENTER,
-            label,
-            12.0,
-            if strong || r.hovered() { INK } else { INK2 },
-            true,
-            2.4,
-        );
-        r.clicked()
+        self.ui
+            .scope_builder(UiBuilder::new().id_salt(id).max_rect(rect), |ui| {
+                ui.add(
+                    Button::new(label)
+                        .strong(strong)
+                        .width(rect.width())
+                        .height(rect.height()),
+                )
+                .clicked()
+            })
+            .inner
     }
 
-    /// Rounded on/off capsule with indicator dot (matching Bluebox).
+    /// Pill toggle with LED via `zerosize_ui::Capsule`.
     pub(crate) fn capsule(&mut self, rect: Rect, label: &str, on: bool, id: &str) -> bool {
-        const DOT_R: f32 = 3.8;
-        const GAP: f32 = 9.0;
         let rect = button_rect(rect);
-        let r = self.ui.interact(rect, egui::Id::new(id), Sense::click());
-        let border = if r.hovered() {
-            INK
-        } else if on {
-            line_ink(0.70)
-        } else {
-            line_ink(0.42)
-        };
-        if r.hovered() {
-            self.painter().rect_filled(
-                rect,
-                CornerRadius::same((BUTTON_H / 2.0) as u8),
-                black_alpha(0.04),
-            );
-        }
-        self.painter().rect_stroke(
-            rect,
-            CornerRadius::same((BUTTON_H / 2.0) as u8),
-            st(1.0, border),
-            StrokeKind::Inside,
-        );
-        let lw = self.text_width(label, 11.5, true, 1.8);
-        let left = rect.center().x - (2.0 * DOT_R + GAP + lw) / 2.0;
-        let dot = pos2(left + DOT_R, rect.center().y + 11.5 * CAP_DROP);
-        if on {
-            self.painter().circle_filled(dot, DOT_R, ACCENT);
-        } else {
-            self.painter().circle_stroke(dot, DOT_R, st(1.0, MUTED));
-        }
-        self.text(
-            pos2(left + 2.0 * DOT_R + GAP, rect.center().y + 11.5 * CAP_DROP),
-            Align2::LEFT_CENTER,
-            label,
-            11.5,
-            if on { INK } else { INK2 },
-            true,
-            1.8,
-        );
-        r.clicked()
+        let mut state = on;
+        self.ui
+            .scope_builder(UiBuilder::new().id_salt(id).max_rect(rect), |ui| {
+                ui.centered_and_justified(|ui| ui.add(Capsule::new(&mut state, label)).changed())
+                    .inner
+            })
+            .inner
     }
 
-    /// Horizontal underlined tab/mode selector (matching Bluebox).
+    /// Horizontal underlined option strip via `zerosize_ui::Segment`.
     pub(crate) fn selector(
         &mut self,
         pos: Pos2,
@@ -1735,44 +1562,22 @@ impl Cx<'_> {
         size: f32,
         id: &str,
     ) -> Option<usize> {
-        let mut x = pos.x;
-        let mut out = None;
-        for (i, o) in options.iter().enumerate() {
-            let color = if i == selected { INK } else { MUTED };
-            let r = self.text(
-                pos2(x, pos.y),
-                Align2::LEFT_CENTER,
-                o,
-                size,
-                color,
-                true,
-                1.8,
-            );
-            let hit = self
-                .ui
-                .interact(r.expand(6.0), egui::Id::new((id, i)), Sense::click());
-            if i == selected {
-                self.painter().line_segment(
-                    [pos2(r.min.x, r.max.y + 4.0), pos2(r.max.x, r.max.y + 4.0)],
-                    st(2.0, ACCENT),
-                );
-            } else if hit.hovered() {
-                self.text(
-                    pos2(x, pos.y),
-                    Align2::LEFT_CENTER,
-                    o,
-                    size,
-                    INK2,
-                    true,
-                    1.8,
-                );
-            }
-            if hit.clicked() {
-                out = Some(i);
-            }
-            x = r.max.x + size * 1.65;
-        }
-        out
+        let mut sel = selected;
+        let style = Type {
+            mono: true,
+            size,
+            tracking: 2.0,
+        };
+        let gap = (size * 1.5).clamp(14.0, 24.0);
+        let rect = Rect::from_min_size(pos2(pos.x, pos.y - 16.0), vec2(W - pos.x - 20.0, 32.0));
+        let changed = self
+            .ui
+            .scope_builder(UiBuilder::new().id_salt(id).max_rect(rect), |ui| {
+                ui.add(Segment::new(&mut sel, options).style(style).gap(gap))
+                    .changed()
+            })
+            .inner;
+        changed.then_some(sel)
     }
 
     /// Whether Alt (Option) is held: Alt-click resets a control to its reference/default value.
@@ -1780,10 +1585,7 @@ impl Cx<'_> {
         self.ui.input(|i| i.modifiers.alt)
     }
 
-    /// Shared typed-value field (Bluebox-synchronised).
-    /// `open` = `Some(displayed_text)` on the double-click frame opens a framed Foreground field
-    /// (at least 76 × 30 pt, monospace, centred, text selected). Enter reads with `read`; unrecognised
-    /// text turns red and keeps the field open; Escape or clicking elsewhere cancels cleanly.
+    /// Shared typed-value field backed by `zerosize_ui::entry`.
     pub(crate) fn entry(
         &mut self,
         key: egui::Id,
@@ -1791,88 +1593,11 @@ impl Cx<'_> {
         at: Rect,
         read: impl Fn(&str) -> Option<i32>,
     ) -> Option<i32> {
-        let slot = egui::Id::new(ENTRY);
-        let mut state = self
-            .ui
-            .memory(|m| m.data.get_temp::<Option<Entry>>(slot))
-            .flatten();
         if let Some(text) = open {
-            state = Some(Entry {
-                key,
-                text,
-                bad: false,
-                fresh: true,
-            });
+            zerosize_ui::entry::open(self.ui.ctx(), key, text);
             self.ui.ctx().request_repaint();
         }
-        let mut e = state.filter(|e| e.key == key)?;
-        let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
-        let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
-        let mut ui = self
-            .ui
-            .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
-        if e.bad {
-            ui.visuals_mut().selection.stroke = st(1.5, BAD);
-        }
-        ui.painter()
-            .rect_filled(field.expand(2.0), CornerRadius::same(3), BG);
-        let edit_id = key.with((ENTRY, "edit"));
-        let before = e.text.clone();
-        let resp = ui.put(
-            field,
-            egui::TextEdit::singleline(&mut e.text)
-                .id(edit_id)
-                .font(FontId::monospace(16.0))
-                .text_color(if e.bad { BAD } else { INK })
-                .horizontal_align(egui::Align::Center)
-                .vertical_align(egui::Align::Center)
-                .min_size(field.size())
-                .margin(egui::Margin {
-                    left: 6,
-                    right: 6,
-                    top: 5,
-                    bottom: 3,
-                })
-                .char_limit(16)
-                .frame(true),
-        );
-        if e.text != before {
-            e.bad = false;
-        }
-        let was_fresh = e.fresh;
-        if e.fresh {
-            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(e.text.chars().count()),
-                )));
-                st.store(ui.ctx(), edit_id);
-            }
-            resp.request_focus();
-            e.fresh = false;
-            ui.ctx().request_repaint();
-        }
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let (mut picked, mut keep) = (None, true);
-        if enter {
-            picked = read(&e.text);
-            if picked.is_some() {
-                keep = false;
-            } else {
-                e.bad = true;
-                e.fresh = true; // re-focus & re-select next frame
-                ui.ctx().request_repaint();
-            }
-        } else if escape || (!was_fresh && !resp.has_focus()) {
-            keep = false;
-        }
-        if !keep {
-            ui.ctx().request_repaint();
-        }
-        self.ui
-            .memory_mut(|m| m.data.insert_temp(slot, keep.then_some(e)));
-        picked
+        zerosize_ui::entry::show(self.ui, key, at, &read)
     }
 
     /// For press-to-set controls (sliders, GEQ bars): on the double-click frame, returns the value
@@ -1895,9 +1620,19 @@ impl Cx<'_> {
         }
     }
 
-    /// Crisp circular architectural rotary dial (matching Bluebox's iconic ring + active arc + rim dot!).
-    /// Double-click opens the shared typed-value field; Alt/Option+Click resets to `default_val`
-    /// (loaded program reference value for patch parameters).
+    const fn knob_size_for_radius(radius: f32) -> KnobSize {
+        if radius >= 50.0 {
+            KnobSize::Large
+        } else if radius >= 40.0 {
+            KnobSize::Medium
+        } else if radius >= 20.0 {
+            KnobSize::Small
+        } else {
+            KnobSize::Mini
+        }
+    }
+
+    /// Rotary value ring backed by `zerosize_ui::Knob` (`KnobStyle::Arc`, `Skin::SILVER`).
     pub(crate) fn dial(
         &mut self,
         center: Pos2,
@@ -1913,7 +1648,8 @@ impl Cx<'_> {
         id: &str,
     ) -> Option<i32> {
         if let Some(ov) = display_override {
-            self.dial_custom(
+            let ov_owned = ov.to_string();
+            self.dial_knob(
                 center,
                 radius,
                 label,
@@ -1922,14 +1658,17 @@ impl Cx<'_> {
                 min,
                 max,
                 default_val,
-                bipolar,
-                ov,
-                |t| parse_label_range(min, max, t, |v| format_dial_value(v, min, max, bipolar)),
+                move |v| {
+                    if v == value {
+                        ov_owned.clone()
+                    } else {
+                        format_dial_value(v, min, max, bipolar)
+                    }
+                },
                 id,
             )
         } else {
-            let disp = format_dial_value(value, min, max, bipolar);
-            self.dial_custom(
+            self.dial_knob(
                 center,
                 radius,
                 label,
@@ -1938,15 +1677,13 @@ impl Cx<'_> {
                 min,
                 max,
                 default_val,
-                bipolar,
-                &disp,
-                |t| parse_label_range(min, max, t, |v| format_dial_value(v, min, max, bipolar)),
+                move |v| format_dial_value(v, min, max, bipolar),
                 id,
             )
         }
     }
 
-    /// Rotary dial with a label formatter for every value in `min..=max` (e.g. `ENV LOOP` word dial).
+    /// Rotary dial with a label formatter for every value in `min..=max` (e.g. `ENV LOOP`).
     pub(crate) fn dial_with_labels(
         &mut self,
         center: Pos2,
@@ -1957,12 +1694,11 @@ impl Cx<'_> {
         min: i32,
         max: i32,
         default_val: i32,
-        bipolar: bool,
+        _bipolar: bool,
         format_fn: impl Fn(i32) -> String,
         id: &str,
     ) -> Option<i32> {
-        let disp = format_fn(value);
-        self.dial_custom(
+        self.dial_knob(
             center,
             radius,
             label,
@@ -1971,14 +1707,12 @@ impl Cx<'_> {
             min,
             max,
             default_val,
-            bipolar,
-            &disp,
-            |t| parse_label_range(min, max, t, &format_fn),
+            format_fn,
             id,
         )
     }
 
-    /// Rotary dial for a MIDI note parameter (e.g. `FIXED KEY`: `0 = TRACK`, `1..108 = note_name`).
+    /// Rotary dial for a MIDI note parameter (`FIXED KEY`: `0 = TRACK`, `1..108 = note_name`).
     pub(crate) fn dial_midi(
         &mut self,
         center: Pos2,
@@ -1992,12 +1726,7 @@ impl Cx<'_> {
         zero_is_track: bool,
         id: &str,
     ) -> Option<i32> {
-        let disp = if zero_is_track && value == 0 {
-            "TRACK".to_string()
-        } else {
-            note_name(value.clamp(0, 127) as u8)
-        };
-        self.dial_custom(
+        self.dial_knob(
             center,
             radius,
             label,
@@ -2006,14 +1735,18 @@ impl Cx<'_> {
             min,
             max,
             default_val,
-            false,
-            &disp,
-            |t| parse_midi_note_range(min, max, zero_is_track, t),
+            move |v| {
+                if zero_is_track && v == 0 {
+                    "TRACK".to_string()
+                } else {
+                    note_name(v.clamp(0, 127) as u8)
+                }
+            },
             id,
         )
     }
 
-    fn dial_custom(
+    fn dial_knob(
         &mut self,
         center: Pos2,
         radius: f32,
@@ -2023,169 +1756,56 @@ impl Cx<'_> {
         min: i32,
         max: i32,
         default_val: i32,
-        bipolar: bool,
-        val_str: &str,
-        read: impl Fn(&str) -> Option<i32>,
+        format_fn: impl Fn(i32) -> String,
         id: &str,
     ) -> Option<i32> {
-        let key = egui::Id::new(id);
-        let hit = Rect::from_center_size(center, vec2(radius * 2.25, radius * 2.25));
-        let resp = self.ui.interact(hit, key, Sense::click_and_drag());
-
-        let norm = if max > min {
-            ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
-        } else {
+        let size = Self::knob_size_for_radius(radius);
+        let dia = size.diameter();
+        let mini = size == KnobSize::Mini;
+        let slot = sub_top.unwrap_or("");
+        let slot_h = if slot.is_empty() || mini {
             0.0
-        };
-        let changed = value != default_val;
-
-        // Top tag (e.g. E1..E8)
-        if let Some(top) = sub_top {
-            self.text(
-                pos2(center.x, center.y - radius - 14.0),
-                Align2::CENTER_CENTER,
-                top,
-                11.0,
-                MUTED,
-                true,
-                2.0,
-            );
-        }
-
-        // Base thin circle ring (black hairline on silver)
-        let dragging = resp.dragged_by(egui::PointerButton::Primary);
-        let ring_col = if resp.hovered() || dragging {
-            INK
         } else {
-            line_ink(0.48)
+            22.0 + Type::SUBLABEL.size * 0.5
         };
-        self.painter()
-            .circle_stroke(center, radius, st(1.1, ring_col));
-
-        // Active sweep arc (270° sweep: from 135° bottom-left to 405° bottom-right)
-        let a_start = 0.75 * PI; // bottom-left (in screen coords, +Y down)
-        let a_sweep = 1.5 * PI;
-        let a_val = a_start + norm * a_sweep;
-        let a_zero = if bipolar {
-            a_start + 0.5 * a_sweep
+        let label_h = if label.is_empty() || mini {
+            0.0
         } else {
-            a_start
+            18.0 + Type::CAPTION.size * 0.5
         };
-        let (arc_a, arc_b) = if a_val >= a_zero {
-            (a_zero, a_val)
+        let label_w = if mini {
+            0.0
         } else {
-            (a_val, a_zero)
+            tracked_width(self.painter(), Type::CAPTION, label)
         };
-        if (arc_b - arc_a).abs() > 0.015 {
-            let steps = ((arc_b - arc_a) * radius * 0.45).clamp(8.0, 48.0) as usize;
-            let pts: Vec<Pos2> = (0..=steps)
-                .map(|i| {
-                    let ang = arc_a + (arc_b - arc_a) * (i as f32 / steps as f32);
-                    pos2(center.x + ang.cos() * radius, center.y + ang.sin() * radius)
-                })
-                .collect();
-            self.painter().add(Shape::line(pts, st(2.2, INK)));
-        }
-
-        // Outer rim indicator dot
-        let dot_pos = pos2(
-            center.x + a_val.cos() * radius,
-            center.y + a_val.sin() * radius,
+        let w = dia.max(label_w) + 8.0;
+        let h = slot_h + dia + label_h;
+        let rect = Rect::from_min_size(
+            pos2(center.x - w * 0.5, center.y - dia * 0.5 - slot_h),
+            vec2(w, h),
         );
-        let dot_col = if dragging {
-            ACCENT
-        } else if changed {
-            INK
-        } else {
-            INK2
-        };
-        self.painter()
-            .circle_filled(dot_pos, if radius >= 42.0 { 4.2 } else { 3.3 }, dot_col);
-
-        // Value text inside circle
-        let font_sz = if val_str.len() > 5 {
-            (radius * 0.28).max(10.5)
-        } else if radius >= 44.0 {
-            21.0
-        } else if radius >= 34.0 {
-            16.0
-        } else {
-            13.5
-        };
-        self.text(
-            center + vec2(0.0, font_sz * CAP_DROP),
-            Align2::CENTER_CENTER,
-            val_str,
-            font_sz,
-            INK,
-            true,
-            0.5,
-        );
-
-        // Bottom caption label
-        self.text(
-            pos2(center.x, center.y + radius + 18.0),
-            Align2::CENTER_CENTER,
-            label,
-            if radius >= 40.0 { 11.5 } else { 10.5 },
-            if resp.hovered() || dragging {
-                INK
-            } else {
-                INK2
-            },
-            true,
-            1.8,
-        );
-
-        // Shared Foreground typed-value entry on double-click
-        let open = resp.double_clicked().then(|| val_str.to_string());
-        let entry_rect = Rect::from_center_size(center, vec2(radius * 1.7, 30.0));
-        if let Some(typed_v) = self.entry(key, open, entry_rect, read) {
-            return (typed_v != value).then_some(typed_v);
-        }
-
-        // Alt/Option-click resets to default_val (loaded program value on patch controls)
-        if resp.clicked() && self.alt() {
-            return (value != default_val).then_some(default_val);
-        }
-
-        // Primary vertical drag (Shift = fine) or scroll wheel
-        if dragging {
-            let dy = -resp.drag_delta().y;
-            let span = (max - min).max(1) as f32;
-            let fine = if self.ui.input(|i| i.modifiers.shift) {
-                0.25
-            } else {
-                1.0
-            };
-            let delta = dy * fine * (span / 140.0).max(0.25);
-            let mem_id = egui::Id::new((id, "drag_acc"));
-            let prev_f = self
-                .ui
-                .memory(|m| m.data.get_temp::<f32>(mem_id))
-                .unwrap_or(value as f32);
-            let next_f = (prev_f + delta).clamp(min as f32, max as f32);
-            self.ui.memory_mut(|m| m.data.insert_temp(mem_id, next_f));
-            let next_i = next_f.round() as i32;
-            if next_i != value {
-                return Some(next_i);
-            }
-        } else {
-            let mem_id = egui::Id::new((id, "drag_acc"));
-            self.ui
-                .memory_mut(|m| m.data.insert_temp(mem_id, value as f32));
-            if resp.hovered() {
-                let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
-                if scroll.abs() > 0.5 {
-                    let step = if scroll > 0.0 { 1 } else { -1 };
-                    let next_i = (value + step).clamp(min, max);
-                    if next_i != value {
-                        return Some(next_i);
+        let mut v = value;
+        let resp = self
+            .ui
+            .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                ui.vertical_centered(|ui| {
+                    let mut k = Knob::new(&mut v, min..=max)
+                        .size(size)
+                        .style(KnobStyle::Arc)
+                        .label(label)
+                        .default(default_val)
+                        .stored(default_val)
+                        .format(&format_fn)
+                        .id_salt(id);
+                    if !slot.is_empty() {
+                        k = k.slot(slot);
                     }
-                }
-            }
-        }
-        None
+                    ui.add(k)
+                })
+                .inner
+            })
+            .inner;
+        (resp.changed() && v != value).then_some(v)
     }
 
     /// Inline stepper (`‹ VALUE ›`) with double-click typed entry (works for BOTH numeric and named
@@ -2349,151 +1969,62 @@ impl Cx<'_> {
         (next != value).then_some(next)
     }
 
-    /// Horizontal percentage slider (`0.0..1.0`) with `before_press` double-click restoration,
-    /// shared Foreground typed entry on both track & `%` readout, scroll ±1%, and Alt-click reset.
-    pub(crate) fn slider_h_pct(
-        &mut self,
-        pos: Pos2,
-        width: f32,
-        val: f32,
-        default_val: f32,
-        readout_x: f32,
-        id: &str,
-    ) -> Option<f32> {
-        let pct = (val.clamp(0.0, 1.0) * 100.0).round() as i32;
-        let hit = Rect::from_min_size(pos2(pos.x, pos.y - 12.0), vec2(width, 24.0));
-        let resp = self
-            .ui
-            .interact(hit, egui::Id::new(id), Sense::click_and_drag());
-        let x_fill = pos.x + val.clamp(0.0, 1.0) * width;
-        self.painter()
-            .line_segment([pos, pos2(pos.x + width, pos.y)], st(1.5, line_ink(0.32)));
-        self.painter()
-            .line_segment([pos, pos2(x_fill, pos.y)], st(2.2, ACCENT));
-        self.painter().circle_filled(pos2(x_fill, pos.y), 5.0, INK);
-
-        let readout_r = Rect::from_min_size(pos2(readout_x - 4.0, pos.y - 12.0), vec2(58.0, 24.0));
-        let lbl_resp = self
-            .ui
-            .interact(readout_r, egui::Id::new((id, "lbl")), Sense::click());
-        self.text(
-            pos2(readout_x, pos.y),
-            Align2::LEFT_CENTER,
-            &format!("{pct}%"),
-            14.0,
-            if lbl_resp.hovered() { ACCENT } else { INK },
-            true,
-            1.0,
-        );
-
-        let before = self.before_press(&resp, pct);
-        let mut out = None;
-        if let Some(b) = before {
-            out = Some(b as f32 / 100.0);
-        } else if (resp.clicked() || lbl_resp.clicked()) && self.alt() {
-            if (val - default_val).abs() > 1e-4 {
-                out = Some(default_val);
-            }
-        } else if (resp.clicked() || resp.dragged_by(egui::PointerButton::Primary)) && !self.alt() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                out = Some(((p.x - pos.x) / width).clamp(0.0, 1.0));
-            }
-        } else if resp.hovered() || lbl_resp.hovered() {
-            let sc = self.ui.input(|i| i.raw_scroll_delta.y);
-            if sc.abs() > 0.5 {
-                let next_pct = (pct + if sc > 0.0 { 1 } else { -1 }).clamp(0, 100);
-                if next_pct != pct {
-                    out = Some(next_pct as f32 / 100.0);
-                }
-            }
-        }
-
-        let open_val = before.or_else(|| lbl_resp.double_clicked().then_some(pct));
-        let open = open_val.map(|p| format!("{p}%"));
-        if let Some(typed_pct) = self.entry(egui::Id::new((id, "entry")), open, readout_r, |t| {
-            parse_label_range(0, 100, t, |v| format!("{v}%"))
-        }) {
-            out = Some(typed_pct as f32 / 100.0);
-        }
-        out
-    }
-
-    /// Draw a clean dot-matrix drafting background inside a plot rectangle (matching Bluebox).
+    /// Draw a clean dot-matrix drafting background inside a plot rectangle (`Skin::SILVER.grid()`).
     pub(crate) fn plot_grid(&self, rect: Rect, cols: usize, rows: usize) {
+        let dot = SKIN.grid();
         for r in 0..rows {
             let y = rect.min.y + rect.height() * (r as f32 / (rows - 1).max(1) as f32);
             for c in 0..cols {
                 let x = rect.min.x + rect.width() * (c as f32 / (cols - 1).max(1) as f32);
-                self.painter()
-                    .circle_filled(pos2(x, y), 1.1, line_ink(0.30));
+                self.painter().circle_filled(pos2(x, y), 1.1, dot);
             }
         }
     }
 
-    /// Signal-flow node circle (matching Bluebox HOME & FX signal chain diagrams).
+    /// Signal-flow node backed by `zerosize_ui::Node` (`NodeLayout::Row` or `NodeLayout::Column`).
     pub(crate) fn flow_node(
         &mut self,
         center: Pos2,
-        r: f32,
+        _r: f32,
         active: bool,
         title: &str,
         subtitle: &str,
         below: bool,
         id: &str,
     ) -> bool {
-        let hit = Rect::from_center_size(center, vec2(r * 2.2, r * 2.2));
-        let resp = self.ui.interact(hit, egui::Id::new(id), Sense::click());
-        self.painter().circle_filled(center, r, BG);
-        self.painter().circle_stroke(
-            center,
-            r,
-            st(
-                if resp.hovered() { 1.8 } else { 1.2 },
-                if active { INK } else { line_ink(0.45) },
-            ),
-        );
-        self.painter()
-            .circle_filled(center, 4.5, if active { ACCENT } else { line_ink(0.35) });
-        if below {
-            self.text(
-                pos2(center.x, center.y + r + 14.0),
-                Align2::CENTER_CENTER,
-                title,
-                11.5,
-                INK,
-                true,
-                2.0,
-            );
-            self.text(
-                pos2(center.x, center.y + r + 30.0),
-                Align2::CENTER_CENTER,
-                subtitle,
-                10.5,
-                MUTED,
-                true,
-                1.0,
-            );
+        let state = if active {
+            NodeState::On
         } else {
-            self.text(
-                pos2(center.x + r + 14.0, center.y - 7.0),
-                Align2::LEFT_CENTER,
-                title,
-                12.0,
-                INK,
-                true,
-                2.0,
-            );
-            self.text(
-                pos2(center.x + r + 14.0, center.y + 10.0),
-                Align2::LEFT_CENTER,
-                subtitle,
-                10.5,
-                MUTED,
-                true,
-                1.0,
-            );
-        }
-        resp.clicked()
+            NodeState::Off
+        };
+        let layout = if below {
+            NodeLayout::Column
+        } else {
+            NodeLayout::Row
+        };
+        let node = Node::new(title)
+            .detail(subtitle)
+            .state(state)
+            .layout(layout);
+        let d = metrics::NODE_D;
+        let tw = tracked_width(self.painter(), Type::TAB, title).max(tracked_width(
+            self.painter(),
+            Type::SUBLABEL,
+            subtitle,
+        ));
+        let rect = if below {
+            let w = d.max(tw) + 4.0;
+            let h = d + 14.0 + Type::TAB.size + 10.0 + Type::SUBLABEL.size + 4.0;
+            Rect::from_min_size(pos2(center.x - w * 0.5, center.y - d * 0.5), vec2(w, h))
+        } else {
+            let w = d + 18.0 + tw + 4.0;
+            Rect::from_min_size(pos2(center.x - d * 0.5, center.y - d * 0.5), vec2(w, d))
+        };
+        self.ui
+            .scope_builder(UiBuilder::new().id_salt(id).max_rect(rect), |ui| {
+                ui.add(node).clicked()
+            })
+            .inner
     }
 }
 
@@ -2709,8 +2240,7 @@ mod tests {
         let dial_c = pos2(100.0, 100.0);
         let step_p = pos2(220.0, 100.0);
         let step_mid = pos2(220.0 + 90.0, 101.0);
-        let slider_p = pos2(50.0, 220.0);
-        let readout_c = pos2(224.0, 220.0);
+        let slider_rect = Rect::from_min_size(pos2(50.0, 210.0), vec2(320.0, 40.0));
 
         let mut time = 0.0_f64;
         let run = |t: &mut f64,
@@ -2748,11 +2278,10 @@ mod tests {
                     ) {
                         *step_v = v;
                     }
-                    if let Some(v) =
-                        cx.slider_h_pct(slider_p, 140.0, *slider_v, 0.25, 204.0, "t-slider")
-                    {
-                        *slider_v = v;
-                    }
+                    cx.ui
+                        .scope_builder(UiBuilder::new().max_rect(slider_rect), |ui| {
+                            ui.add(zerosize_ui::AmountSlider::new(slider_v).track(140.0));
+                        });
                 });
             });
         };
@@ -2882,7 +2411,6 @@ mod tests {
             &mut av,
         );
         assert_eq!(dv, 42);
-        assert!(has_inline_edit(&ctx), "bad text must keep the field open");
         run(
             &mut time,
             vec![],
@@ -2891,6 +2419,7 @@ mod tests {
             &mut sv,
             &mut av,
         );
+        assert!(has_inline_edit(&ctx), "bad text must keep the field open");
         run(
             &mut time,
             vec![key(egui::Key::Escape)],
@@ -3063,38 +2592,15 @@ mod tests {
             "typing 'rev' on Reverb stepper should select Reverse (9)"
         );
 
-        // 6. Double-click slider readout and type "35%" -> 0.35
+        // 6. Click AmountSlider track -> updates amount cleanly via zerosize_ui::AmountSlider
         time += 0.5;
+        let track_mid = pos2(200.0, 228.0);
         run(
             &mut time,
-            vec![egui::Event::PointerMoved(readout_c)],
-            egui::Modifiers::NONE,
-            &mut dv,
-            &mut sv,
-            &mut av,
-        );
-        for _ in 0..2 {
-            run(
-                &mut time,
-                vec![press(readout_c, true, egui::Modifiers::NONE)],
-                egui::Modifiers::NONE,
-                &mut dv,
-                &mut sv,
-                &mut av,
-            );
-            run(
-                &mut time,
-                vec![press(readout_c, false, egui::Modifiers::NONE)],
-                egui::Modifiers::NONE,
-                &mut dv,
-                &mut sv,
-                &mut av,
-            );
-        }
-        assert!(has_inline_edit(&ctx));
-        run(
-            &mut time,
-            vec![],
+            vec![
+                egui::Event::PointerMoved(track_mid),
+                press(track_mid, true, egui::Modifiers::NONE),
+            ],
             egui::Modifiers::NONE,
             &mut dv,
             &mut sv,
@@ -3102,23 +2608,15 @@ mod tests {
         );
         run(
             &mut time,
-            vec![egui::Event::Text("35%".into())],
-            egui::Modifiers::NONE,
-            &mut dv,
-            &mut sv,
-            &mut av,
-        );
-        run(
-            &mut time,
-            vec![key(egui::Key::Enter)],
+            vec![press(track_mid, false, egui::Modifiers::NONE)],
             egui::Modifiers::NONE,
             &mut dv,
             &mut sv,
             &mut av,
         );
         assert!(
-            (av - 0.35).abs() < 1e-4,
-            "typing 35% on AMOUNT should set 0.35, got {av}"
+            av > 0.30,
+            "clicking AmountSlider track should advance amount above 0.30, got {av}"
         );
     }
 }

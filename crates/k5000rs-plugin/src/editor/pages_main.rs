@@ -47,206 +47,120 @@ impl Gui {
                 format!("A{:02}", idx + 1),
             )
         };
-        cx.caption(pos2(146.0, 92.0), &bank_caption, MUTED);
+        cx.caption(pos2(146.0, 96.0), &bank_caption, MUTED);
 
-        // Prev / Program Number / Next
-        let prev_r = cx.text(
-            pos2(68.0, 154.0),
-            Align2::CENTER_CENTER,
-            "‹",
-            32.0,
-            INK2,
-            false,
-            0.0,
-        );
-        let next_r = cx.text(
-            pos2(368.0, 154.0),
-            Align2::CENTER_CENTER,
-            "›",
-            32.0,
-            INK2,
-            false,
-            0.0,
-        );
-        if cx
+        // Prev / Program Number / Next (`zerosize_ui::patch_stepper`)
+        let step = cx
             .ui
-            .interact(
-                prev_r.expand(12.0),
-                egui::Id::new("home-prev"),
-                Sense::click(),
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(pos2(36.0, 126.0), vec2(420.0, 108.0))),
+                |ui| {
+                    ui.vertical_centered(|ui| zerosize_ui::patch_stepper(ui, &prog_code, 96.0))
+                        .inner
+                },
             )
-            .clicked()
-            && bank_len > 0
-        {
-            let nxt = (prog_idx + bank_len - 1) % bank_len;
-            if using_imported {
-                if let Some(p) = self
-                    .imported_bank
-                    .as_ref()
-                    .and_then(|b| b.patches.get(nxt))
-                    .cloned()
-                {
-                    self.imported_loaded_idx = Some(nxt);
-                    self.params.saved_project.write_imported_idx(Some(nxt));
-                    self.prog_sel = nxt;
-                    self.prog_page = nxt / 28;
-                    self.apply_full_patch(p, true);
+            .inner;
+        if let Some(dir) = step {
+            if bank_len > 0 {
+                let nxt = match dir {
+                    zerosize_ui::Step::Prev => (prog_idx + bank_len - 1) % bank_len,
+                    zerosize_ui::Step::Next => (prog_idx + 1) % bank_len,
+                };
+                if using_imported {
+                    if let Some(p) = self
+                        .imported_bank
+                        .as_ref()
+                        .and_then(|b| b.patches.get(nxt))
+                        .cloned()
+                    {
+                        self.imported_loaded_idx = Some(nxt);
+                        self.params.saved_project.write_imported_idx(Some(nxt));
+                        self.prog_sel = nxt;
+                        self.prog_page = nxt / 28;
+                        self.apply_full_patch(p, true);
+                    }
+                } else {
+                    self.release_audition();
+                    self.imported_loaded_idx = None;
+                    self.params.saved_project.write_imported_idx(None);
+                    self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
                 }
-            } else {
-                self.release_audition();
-                self.imported_loaded_idx = None;
-                self.params.saved_project.write_imported_idx(None);
-                self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
             }
         }
-        if cx
-            .ui
-            .interact(
-                next_r.expand(12.0),
-                egui::Id::new("home-next"),
-                Sense::click(),
-            )
-            .clicked()
-            && bank_len > 0
-        {
-            let nxt = (prog_idx + 1) % bank_len;
-            if using_imported {
-                if let Some(p) = self
-                    .imported_bank
-                    .as_ref()
-                    .and_then(|b| b.patches.get(nxt))
-                    .cloned()
-                {
-                    self.imported_loaded_idx = Some(nxt);
-                    self.params.saved_project.write_imported_idx(Some(nxt));
-                    self.prog_sel = nxt;
-                    self.prog_page = nxt / 28;
-                    self.apply_full_patch(p, true);
-                }
-            } else {
-                self.release_audition();
-                self.imported_loaded_idx = None;
-                self.params.saved_project.write_imported_idx(None);
-                self.shared.push_control(Control::LoadBankAPatch(nxt as u8));
-            }
-        }
-        cx.text(
-            pos2(218.0, 154.0),
-            Align2::CENTER_CENTER,
-            &prog_code,
-            56.0,
-            INK,
-            true,
-            4.0,
-        );
 
-        // Right side hero: Patch Name + Source Summary + Randomizer with Scope + Undo
+        // Right side hero: Patch Name + Source Summary + Randomizer with Scope + Undo (`zerosize-ui`)
         let pname = self.patch.name();
-        cx.text(
-            pos2(490.0, 108.0),
-            Align2::LEFT_TOP,
-            &pname.to_uppercase(),
-            42.0,
-            INK,
-            false,
-            1.5,
-        );
+        let pname_upper = pname.to_uppercase();
         let modified = if self.patch == self.reference {
             "UNCHANGED"
         } else {
             "MODIFIED"
         };
         let summary = format!("{}  ·  {}", self.patch.source_summary(), modified);
-        cx.text(
-            pos2(492.0, 162.0),
-            Align2::LEFT_TOP,
-            &summary,
-            12.0,
-            if self.patch == self.reference {
-                MUTED
-            } else {
-                ACCENT
+        let mut do_randomize = false;
+        let mut do_undo = false;
+        let can_undo = !self.undo_stack.is_empty();
+        cx.ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(pos2(490.0, 96.0), vec2(750.0, 196.0))),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 14.0;
+                ui.add(zerosize_ui::Label::title(&pname_upper));
+                let sub = zerosize_ui::Label::sub(&summary);
+                ui.add(if self.patch == self.reference {
+                    sub
+                } else {
+                    sub.accent()
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.add(zerosize_ui::AmountSlider::new(&mut self.rand_amt).track(150.0));
+                    if ui
+                        .add(
+                            zerosize_ui::Button::new("RANDOMIZE")
+                                .strong(true)
+                                .icon(zerosize_ui::Icon::Dice)
+                                .width(164.0),
+                        )
+                        .clicked()
+                    {
+                        do_randomize = true;
+                    }
+                    if ui
+                        .add_enabled(can_undo, zerosize_ui::Button::new("UNDO").width(96.0))
+                        .clicked()
+                    {
+                        do_undo = true;
+                    }
+                });
+                ui.add(
+                    zerosize_ui::Segment::new(&mut self.rand_scope, &SCOPES)
+                        .caption("SCOPE")
+                        .gap(16.0),
+                );
             },
-            true,
-            2.2,
         );
-
-        // Randomizer row
-        cx.text(
-            pos2(492.0, 206.0),
-            Align2::LEFT_CENTER,
-            "AMOUNT",
-            11.5,
-            MUTED,
-            true,
-            2.0,
-        );
-        if let Some(a) = cx.slider_h_pct(
-            pos2(572.0, 206.0),
-            140.0,
-            self.rand_amt,
-            0.25,
-            726.0,
-            "home-rand-amt",
-        ) {
-            self.rand_amt = a;
-        }
-        if cx.button(
-            Rect::from_min_size(pos2(796.0, 189.0), vec2(150.0, BUTTON_H)),
-            "RANDOMIZE",
-            true,
-            "home-rand-btn",
-        ) {
+        if do_randomize {
             self.randomize_patch();
         }
-        if cx.button(
-            Rect::from_min_size(pos2(958.0, 189.0), vec2(96.0, BUTTON_H)),
-            "UNDO",
-            !self.undo_stack.is_empty(),
-            "home-undo",
-        ) {
+        if do_undo {
             if let Some(prev) = self.undo_stack.pop() {
                 self.apply_full_patch(prev, false);
             }
         }
 
-        // Scope selector
-        cx.text(
-            pos2(492.0, 248.0),
-            Align2::LEFT_CENTER,
-            "SCOPE",
-            11.5,
-            MUTED,
-            true,
-            2.0,
-        );
-        if let Some(sc) = cx.selector(
-            pos2(572.0, 248.0),
-            &SCOPES,
-            self.rand_scope,
-            11.5,
-            "home-scope",
-        ) {
-            self.rand_scope = sc;
-        }
-
-        // Signal Flow Diagram (matching Bluebox's iconic connected circles!)
+        // Signal Flow Diagram (`zerosize_ui::Node` + `zerosize_ui::signal_chain`)
         let flow_y_top = 342.0;
         let flow_y_bot = 434.0;
         let flow_y_mid = (flow_y_top + flow_y_bot) * 0.5;
         let n_src = self.patch.common.num_sources() as usize;
 
-        // Horizontal bus line across sources -> FF -> DCF -> DCA -> FX -> OUT
-        cx.painter().line_segment(
-            [pos2(96.0, flow_y_mid), pos2(1182.0, flow_y_mid)],
-            st(1.0, line_ink(0.36)),
-        );
-
-        // Up to 6 sources arranged in 2 rows of 3 on the left (x = 84, 256, 428)
+        // Up to 6 sources arranged in 2 rows of 3 on the left (x = 76, 256, 436)
         for s in 0..6 {
             let col = s % 3;
             let row = s / 3;
-            let x = 84.0 + (col as f32) * 172.0;
+            let x = 76.0 + (col as f32) * 180.0;
             let y = if row == 0 { flow_y_top } else { flow_y_bot };
             let exists = s < n_src;
             let enabled = exists && self.patch.common.is_src_enabled(s);
@@ -267,7 +181,7 @@ impl Gui {
             };
             if cx.flow_node(
                 pos2(x, y),
-                22.0,
+                28.0,
                 enabled,
                 &format!("SRC {}", s + 1),
                 &sub.to_uppercase(),
@@ -283,7 +197,7 @@ impl Gui {
             }
         }
 
-        // Right-side processing chain: FORMANT -> DCF -> DCA -> EFX/REV -> OUT
+        // Right-side processing chain: FORMANT -> DCF -> DCA -> FX + EQ -> OUT
         let s = self.src.min(5);
         let first_add = (0..n_src)
             .find(|&i| self.patch.sources[i].is_additive())
@@ -305,61 +219,63 @@ impl Gui {
         let has_add = (0..n_src).any(|i| self.patch.sources[i].is_additive());
         let any_dcf_on = (0..n_src).any(|i| self.patch.sources[i].get(src_idx::DCF_ENABLE) == 0);
 
-        if cx.flow_node(
-            pos2(664.0, flow_y_mid),
-            26.0,
-            has_add,
-            "FORMANT",
-            &format!("128-BAND · B{ff_bias}"),
-            true,
-            "flow-ff",
-        ) {
-            self.src = first_add;
-            self.page = Page::Formant;
-        }
-        if cx.flow_node(
-            pos2(796.0, flow_y_mid),
-            26.0,
-            any_dcf_on,
-            "DCF",
-            &format!("CUT {cut} · Q {reso}"),
-            true,
-            "flow-dcf",
-        ) {
-            self.page = Page::Filter;
-        }
-        if cx.flow_node(
-            pos2(928.0, flow_y_mid),
-            26.0,
-            true,
-            "DCA",
-            &format!("REL {dca_rel}"),
-            true,
-            "flow-dca",
-        ) {
-            self.page = Page::Amp;
-        }
-        if cx.flow_node(
-            pos2(1056.0, flow_y_mid),
-            26.0,
-            fx_en,
-            "FX + EQ",
-            &format!("ALG {} · REV {rev_wet}", self.patch.fx.algorithm + 1),
-            true,
-            "flow-fx",
-        ) {
-            self.page = Page::Fx;
-        }
-        if cx.flow_node(
-            pos2(1182.0, flow_y_mid),
-            26.0,
-            true,
-            "OUT",
-            &format!("VOL {}", self.patch.common.volume()),
-            true,
-            "flow-out",
-        ) {
-            self.page = Page::Setup;
+        let ff_sub = format!("128-BAND · B{ff_bias}");
+        let dcf_sub = format!("CUT {cut} · Q {reso}");
+        let dca_sub = format!("REL {dca_rel}");
+        let fx_sub = format!("ALG {} · REV {rev_wet}", self.patch.fx.algorithm + 1);
+        let out_sub = format!("VOL {}", self.patch.common.volume());
+
+        let chain_clicked = cx
+            .ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(Rect::from_min_max(
+                    pos2(624.0, flow_y_mid - zerosize_ui::metrics::NODE_D * 0.5),
+                    pos2(W - 44.0, flow_y_mid + 96.0),
+                )),
+                |ui| {
+                    let st = |on: bool| {
+                        if on {
+                            zerosize_ui::NodeState::On
+                        } else {
+                            zerosize_ui::NodeState::Off
+                        }
+                    };
+                    let nodes = [
+                        zerosize_ui::Node::new("FORMANT")
+                            .detail(&ff_sub)
+                            .state(st(has_add))
+                            .layout(zerosize_ui::NodeLayout::Column),
+                        zerosize_ui::Node::new("DCF")
+                            .detail(&dcf_sub)
+                            .state(st(any_dcf_on))
+                            .layout(zerosize_ui::NodeLayout::Column),
+                        zerosize_ui::Node::new("DCA")
+                            .detail(&dca_sub)
+                            .state(zerosize_ui::NodeState::On)
+                            .layout(zerosize_ui::NodeLayout::Column),
+                        zerosize_ui::Node::new("FX + EQ")
+                            .detail(&fx_sub)
+                            .state(st(fx_en))
+                            .layout(zerosize_ui::NodeLayout::Column),
+                        zerosize_ui::Node::new("OUT")
+                            .detail(&out_sub)
+                            .state(zerosize_ui::NodeState::On)
+                            .layout(zerosize_ui::NodeLayout::Column),
+                    ];
+                    zerosize_ui::signal_chain(ui, &nodes)
+                },
+            )
+            .inner;
+        match chain_clicked {
+            Some(0) => {
+                self.src = first_add;
+                self.page = Page::Formant;
+            }
+            Some(1) => self.page = Page::Filter,
+            Some(2) => self.page = Page::Amp,
+            Some(3) => self.page = Page::Fx,
+            Some(4) => self.page = Page::Setup,
+            _ => {}
         }
 
         cx.hline(536.0);

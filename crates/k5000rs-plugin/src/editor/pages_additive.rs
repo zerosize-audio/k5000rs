@@ -389,7 +389,7 @@ impl Gui {
 
         // Right column: Global Additive Gain / Velocity / KS / Group / Morph Timing & Loop
         cx.vline(786.0, 502.0, TAB_BAR_Y - 24.0);
-        cx.caption(pos2(814.0, 504.0), "ADDITIVE COMMON & MORPH", MUTED);
+        cx.caption(pos2(814.0, 504.0), "ADDITIVE COMMON", MUTED);
 
         let rp = self.reference.add_kits[s].params.clone();
         let hgrp = self.patch.add_kits[s].params[add_idx::HARM_GROUP].min(1) as i32;

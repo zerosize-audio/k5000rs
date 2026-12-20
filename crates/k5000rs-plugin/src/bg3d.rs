@@ -21,42 +21,27 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, PaintCallback, Rect};
+use nih_plug_egui::egui::{self, Color32, PaintCallback, Rect};
 use nih_plug_egui::egui_glow::{self, glow};
+use zerosize_ui::{Backdrop, Skin};
 
 // --------------------------------------------------------------------------- Silver & Black palette
 
 const HARDWARE_GLB: &[u8] = include_bytes!("../assets/k5000r_cad.glb");
 
-/// Satin silver background & hidden-line occluder (`#D6DAE0`).
-pub const SILVER_BG: [f32; 3] = [
-    0xD6 as f32 / 255.0,
-    0xDA as f32 / 255.0,
-    0xE0 as f32 / 255.0,
-];
-const LINE_MID: [f32; 3] = [
-    0x5A as f32 / 255.0,
-    0x61 as f32 / 255.0,
-    0x6D as f32 / 255.0,
-];
-const LINE_DARK: [f32; 3] = [
-    0x24 as f32 / 255.0,
-    0x28 as f32 / 255.0,
-    0x30 as f32 / 255.0,
-];
-const LINE_INK: [f32; 3] = [
-    0x0D as f32 / 255.0,
-    0x0F as f32 / 255.0,
-    0x14 as f32 / 255.0,
-];
-/// Subtle industrial red-vermilion drafting callout accent for focus bracket & active LEDs.
-const CALLOUT: [f32; 3] = [
-    0xC4 as f32 / 255.0,
-    0x38 as f32 / 255.0,
-    0x1C as f32 / 255.0,
-];
+#[inline]
+const fn srgb_f32(c: Color32) -> [f32; 3] {
+    [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+    ]
+}
+
+/// Satin silver background & hidden-line occluder (`Skin::SILVER.ground`, `#D6DAE0`).
+pub const SILVER_BG: [f32; 3] = srgb_f32(Skin::SILVER.ground);
 /// Subtle graphite-slate tint for recessed LCD screen plate.
 const LCD_TINT: [f32; 3] = [
     0x2A as f32 / 255.0,
@@ -88,6 +73,26 @@ pub enum BgView {
     Analyzer,
     Rom,
     Setup,
+}
+
+impl BgView {
+    #[must_use]
+    pub const fn from_page(page: usize) -> Self {
+        match page {
+            0 => Self::Home,
+            1 => Self::Programs,
+            2 => Self::Source,
+            3 => Self::Harmonics,
+            4 => Self::Formant,
+            5 => Self::Filter,
+            6 => Self::Amp,
+            7 => Self::Mod,
+            8 => Self::Fx,
+            9 => Self::Analyzer,
+            10 => Self::Rom,
+            _ => Self::Setup,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1131,6 +1136,11 @@ struct FrameSnapshot {
     cutoff_slice_alpha: f32,
     focus_bracket_alpha: f32,
     backing_scale: f32,
+    bg_color: [f32; 3],
+    line_mid: [f32; 3],
+    line_dark: [f32; 3],
+    line_ink: [f32; 3],
+    callout: [f32; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1429,7 +1439,7 @@ impl Bg3d {
         self.pointer[1] = lerp(self.pointer[1], self.pointer_target[1], ptr_smooth);
     }
 
-    fn snapshot(&self) -> FrameSnapshot {
+    fn snapshot(&self, skin: &Skin) -> FrameSnapshot {
         let has_focus = self.target_view.focus_box.is_some();
         let parallax_scale = if has_focus { 0.45 } else { 1.0 };
         let px = if self.params.pointer_parallax {
@@ -1480,12 +1490,22 @@ impl Bg3d {
             cutoff_slice_alpha: self.intensity.callout_alpha * self.cutoff_alpha * 0.75,
             focus_bracket_alpha: self.intensity.callout_alpha * self.focus_alpha * 0.75,
             backing_scale: self.backing_scale,
+            bg_color: srgb_f32(skin.ground),
+            line_mid: srgb_f32(skin.mix(0.60)),
+            line_dark: srgb_f32(skin.mix(0.88)),
+            line_ink: srgb_f32(skin.ink),
+            callout: srgb_f32(skin.accent),
         }
     }
 
     #[must_use]
     pub fn paint_callback(&self, rect: Rect) -> PaintCallback {
-        let snap = self.snapshot();
+        self.paint_callback_with_skin(rect, &Skin::SILVER)
+    }
+
+    #[must_use]
+    pub fn paint_callback_with_skin(&self, rect: Rect, skin: &Skin) -> PaintCallback {
+        let snap = self.snapshot(skin);
         let gl_state = Arc::clone(&self.gl_state);
         let gl_failed = Arc::clone(&self.gl_failed);
         PaintCallback {
@@ -2127,7 +2147,7 @@ impl GlScene {
             gl.depth_func(glow::LESS);
 
             if use_msaa {
-                gl.clear_color(SILVER_BG[0], SILVER_BG[1], SILVER_BG[2], 1.0);
+                gl.clear_color(snap.bg_color[0], snap.bg_color[1], snap.bg_color[2], 1.0);
                 gl.clear_depth_f64(1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             } else {
@@ -2140,7 +2160,16 @@ impl GlScene {
                 gl.disable(glow::BLEND);
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(2.0, 2.5);
-                self.bind_solid(gl, &mv_model, &proj, 0.0, SILVER_BG, 1.0, 0.0);
+                self.bind_solid(
+                    gl,
+                    &mv_model,
+                    &proj,
+                    0.0,
+                    snap.bg_color,
+                    snap.bg_color,
+                    1.0,
+                    0.0,
+                );
                 gl.bind_vertex_array(Some(self.occluder.vao));
                 gl.draw_elements(
                     glow::TRIANGLES,
@@ -2172,7 +2201,7 @@ impl GlScene {
                 gl.uniform_matrix_4_f32_slice(self.dot_u.proj.as_ref(), false, &proj);
                 gl.uniform_1_f32(self.dot_u.size.as_ref(), 2.2);
                 gl.uniform_1_f32(self.dot_u.pixel_ratio.as_ref(), dpr);
-                gl.uniform_3_f32_slice(self.dot_u.color.as_ref(), &LINE_DARK);
+                gl.uniform_3_f32_slice(self.dot_u.color.as_ref(), &snap.line_dark);
                 gl.uniform_1_f32(self.dot_u.opacity.as_ref(), snap.floor_alpha * 1.4);
                 gl.bind_vertex_array(Some(self.floor_dots.vao));
                 gl.draw_arrays(glow::POINTS, 0, self.floor_dots.vert_count);
@@ -2183,7 +2212,8 @@ impl GlScene {
                     &mv_root,
                     &proj,
                     0.0,
-                    LINE_MID,
+                    snap.line_mid,
+                    snap.bg_color,
                     snap.floor_alpha,
                     FOG_DENSITY,
                 );
@@ -2195,7 +2225,8 @@ impl GlScene {
                     &mv_turntable,
                     &proj,
                     0.0,
-                    LINE_MID,
+                    snap.line_mid,
+                    snap.bg_color,
                     snap.floor_alpha * 1.15,
                     FOG_DENSITY,
                 );
@@ -2211,7 +2242,8 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0,
-                    LINE_MID,
+                    snap.line_mid,
+                    snap.bg_color,
                     snap.xray_alpha,
                     FOG_DENSITY,
                 );
@@ -2227,7 +2259,8 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0012,
-                    LINE_DARK,
+                    snap.line_dark,
+                    snap.bg_color,
                     snap.primary_alpha,
                     FOG_DENSITY,
                 );
@@ -2240,7 +2273,8 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0014,
-                    LINE_INK,
+                    snap.line_ink,
+                    snap.bg_color,
                     snap.control_alpha,
                     FOG_DENSITY,
                 );
@@ -2253,7 +2287,8 @@ impl GlScene {
                     &mv_model,
                     &proj,
                     0.0011,
-                    LINE_MID,
+                    snap.line_mid,
+                    snap.bg_color,
                     snap.detail_alpha,
                     FOG_DENSITY,
                 );
@@ -2269,7 +2304,8 @@ impl GlScene {
                     &proj,
                     snap.cam_pos,
                     0.0018,
-                    LINE_DARK,
+                    snap.line_dark,
+                    snap.bg_color,
                     snap.primary_alpha,
                 );
                 gl.bind_vertex_array(Some(self.primary_sils.vao));
@@ -2283,7 +2319,8 @@ impl GlScene {
                     &proj,
                     snap.cam_pos,
                     0.0020,
-                    LINE_INK,
+                    snap.line_ink,
+                    snap.bg_color,
                     snap.control_alpha,
                 );
                 gl.bind_vertex_array(Some(self.control_sils.vao));
@@ -2297,7 +2334,8 @@ impl GlScene {
                     &proj,
                     snap.cam_pos,
                     0.0015,
-                    LINE_MID,
+                    snap.line_mid,
+                    snap.bg_color,
                     snap.detail_alpha,
                 );
                 gl.bind_vertex_array(Some(self.detail_sils.vao));
@@ -2312,7 +2350,8 @@ impl GlScene {
                     &slice_mv,
                     &proj,
                     0.0,
-                    CALLOUT,
+                    snap.callout,
+                    snap.bg_color,
                     snap.cutoff_slice_alpha,
                     FOG_DENSITY,
                 );
@@ -2331,7 +2370,8 @@ impl GlScene {
                         &mv_model,
                         &proj,
                         0.0,
-                        CALLOUT,
+                        snap.callout,
+                        snap.bg_color,
                         snap.lit_accent_alpha,
                         FOG_DENSITY,
                     );
@@ -2350,6 +2390,7 @@ impl GlScene {
                         &proj,
                         0.0,
                         LCD_TINT,
+                        snap.bg_color,
                         snap.lit_lcd_alpha,
                         FOG_DENSITY,
                     );
@@ -2387,7 +2428,8 @@ impl GlScene {
                     &focus_mv,
                     &proj,
                     0.0,
-                    CALLOUT,
+                    snap.callout,
+                    snap.bg_color,
                     snap.focus_bracket_alpha,
                     FOG_DENSITY,
                 );
@@ -2488,6 +2530,7 @@ impl GlScene {
         proj: &Mat4,
         depth_bias: f32,
         color: [f32; 3],
+        fog_color: [f32; 3],
         opacity: f32,
         fog_density: f32,
     ) {
@@ -2498,7 +2541,7 @@ impl GlScene {
         gl.uniform_1_f32(self.solid_u.depth_bias.as_ref(), depth_bias);
         gl.uniform_3_f32_slice(self.solid_u.color.as_ref(), &color);
         gl.uniform_1_f32(self.solid_u.opacity.as_ref(), opacity);
-        gl.uniform_3_f32_slice(self.solid_u.fog_color.as_ref(), &SILVER_BG);
+        gl.uniform_3_f32_slice(self.solid_u.fog_color.as_ref(), &fog_color);
         gl.uniform_1_f32(self.solid_u.fog_density.as_ref(), fog_density);
     }
 
@@ -2512,6 +2555,7 @@ impl GlScene {
         cam_pos: [f32; 3],
         depth_bias: f32,
         color: [f32; 3],
+        fog_color: [f32; 3],
         opacity: f32,
     ) {
         use glow::HasContext as _;
@@ -2523,7 +2567,44 @@ impl GlScene {
         gl.uniform_1_f32(self.sil_u.depth_bias.as_ref(), depth_bias);
         gl.uniform_3_f32_slice(self.sil_u.color.as_ref(), &color);
         gl.uniform_1_f32(self.sil_u.opacity.as_ref(), opacity);
-        gl.uniform_3_f32_slice(self.sil_u.fog_color.as_ref(), &SILVER_BG);
+        gl.uniform_3_f32_slice(self.sil_u.fog_color.as_ref(), &fog_color);
         gl.uniform_1_f32(self.sil_u.fog_density.as_ref(), FOG_DENSITY);
+    }
+}
+
+impl Backdrop for Bg3d {
+    fn prepare(&mut self, ctx: &egui::Context) {
+        let native_ppp = ctx
+            .native_pixels_per_point()
+            .unwrap_or_else(|| ctx.pixels_per_point());
+        self.set_backing_scale(native_ppp);
+    }
+
+    fn step(&mut self, dt: f32) {
+        Bg3d::step(self, dt);
+    }
+
+    fn set_page(&mut self, page: usize) {
+        self.set_view(BgView::from_page(page));
+    }
+
+    fn set_pointer(&mut self, x: f32, y: f32) {
+        Bg3d::set_pointer(self, x, y);
+    }
+
+    fn repaint_after(&self) -> Option<Duration> {
+        if !self.is_visible() {
+            return None;
+        }
+        Some(if self.is_transitioning() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(33)
+        })
+    }
+
+    fn shape(&mut self, rect: Rect, skin: &Skin) -> Option<egui::Shape> {
+        self.is_visible()
+            .then(|| egui::Shape::Callback(self.paint_callback_with_skin(rect, skin)))
     }
 }

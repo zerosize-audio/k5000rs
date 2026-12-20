@@ -124,4 +124,4 @@ HOME=$(mktemp -d) K5000_FW_PATH=/path/to/STMATE.SYS \
 
 k5000rs is an independent open-source project and is not affiliated with or endorsed by Kawai Musical Instruments Mfg. Co., Ltd. No Kawai firmware, factory ROMs, or schematics are included in this repository or in the plugin binaries — you supply your own `STMATE.SYS`.
 
-Our procedural PCM waveforms and generated CC0 ROMs ([`src/rom_builder.rs`](src/rom_builder.rs)) are dedicated to the public domain under **CC0 1.0 Universal**. The Geist fonts in `crates/k5000rs-plugin/assets/fonts` are licensed under the SIL Open Font License 1.1.
+Our procedural PCM waveforms and generated CC0 ROMs ([`src/rom_builder.rs`](src/rom_builder.rs)) are dedicated to the public domain under **CC0 1.0 Universal**. UI controls and embedded Geist / Geist Mono fonts (SIL Open Font License 1.1) are provided by [`zerosize-ui`](https://github.com/zerosize-audio/ui).
