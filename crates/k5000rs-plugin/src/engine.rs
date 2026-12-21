@@ -621,6 +621,7 @@ fn worker_main(
                 Control::RebuildRom(settings) => {
                     if let Some((ref mut _cpu, ref mut bus, ref fw_bytes)) = machine {
                         let roms = resolve_roms(fw_bytes, &settings);
+                        bus.synth.reset_voices();
                         bus.load_boot_rom(&roms.boot_rom);
                         bus.load_pcm_rom(&roms.pcm_rom);
                         if let Ok(mut s) = shared.rom_label.lock() {

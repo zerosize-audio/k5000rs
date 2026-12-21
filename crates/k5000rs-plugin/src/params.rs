@@ -190,7 +190,9 @@ pub struct K5000Params {
     #[persist = "editor-state"]
     pub editor_state: Arc<EguiState>,
 
-    #[persist = "settings"]
+    /// Machine-local OS/ROM/UI preferences backed by `settings.json` (intentionally NOT
+    /// persisted inside DAW project chunks so reopening an older project never overwrites
+    /// local `STMATE.SYS` or external `boot_rom.bin` / `pcm_rom.bin` paths with `"NOT SET"`).
     pub settings: RwLock<PluginSettings>,
 
     #[persist = "saved-project"]

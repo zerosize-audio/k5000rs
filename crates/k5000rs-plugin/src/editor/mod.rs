@@ -336,11 +336,13 @@ impl Drop for Gui {
 
 impl Gui {
     pub(crate) fn new(params: Arc<K5000Params>, shared: Arc<Shared>) -> Self {
-        let bg_anim = params
-            .settings
-            .read()
-            .map(|s| s.bg_animation)
-            .unwrap_or(true);
+        // Refresh machine-local settings from disk when opening the editor so changes made in
+        // another plugin instance (OS/ROM paths, preferences) are always reflected immediately.
+        let disk_settings = crate::os_files::load_settings();
+        let bg_anim = disk_settings.bg_animation;
+        if let Ok(mut g) = params.settings.write() {
+            *g = disk_settings;
+        }
         let patch = shared
             .active_patch
             .read()
