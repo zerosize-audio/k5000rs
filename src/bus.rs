@@ -171,6 +171,11 @@ pub struct K5000Bus {
     /// Full (addr, value) log of unmapped writes when `unmapped_log_on` is set.
     pub unmapped_log: Vec<(u32, u8)>,
     pub unmapped_log_on: bool,
+    /// Debug tally of sound-chip writes: key -> (count, distinct values) (enabled by `chip_tally_on`).
+    pub chip_tally: std::collections::BTreeMap<u32, (u64, std::collections::BTreeSet<u16>)>,
+    pub chip_tally_on: bool,
+    pub chip_log: Vec<(u32, u16, u32)>,
+    pub last_fetch_pc: u32,
     pub k018_writes: u64,
     pub k015_writes: u64,
     pub lcd_writes: u64,
@@ -237,6 +242,10 @@ impl K5000Bus {
             unmapped_writes: Default::default(),
             unmapped_log: Vec::new(),
             unmapped_log_on: false,
+            chip_tally: std::collections::BTreeMap::new(),
+            chip_tally_on: false,
+            chip_log: Vec::new(),
+            last_fetch_pc: 0,
             k018_writes: 0,
             k015_writes: 0,
             lcd_writes: 0,
@@ -549,6 +558,30 @@ impl K5000Bus {
         (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
     }
 
+    #[cold]
+    fn tally_chip(&mut self, addr: u32, val: u16, wide: bool) {
+        // K018 control regs keep full address; K018 table area grouped per 0x100; K015 full address.
+        // 16-bit writes are keyed with bit 30 set.
+        let key = if (addr >> 20) == 8 && (addr & 0xF_FFFF) >= 0x300 {
+            addr & !0xFF
+        } else {
+            addr
+        };
+        let key = if wide { key | 0x4000_0000 } else { key };
+        if self.chip_log.len() < 4_000_000 && !(0x9_0000..0x9_00E0).contains(&addr) {
+            self.chip_log.push((
+                if wide { addr | 0x4000_0000 } else { addr },
+                val,
+                self.last_fetch_pc,
+            ));
+        }
+        let e = self.chip_tally.entry(key).or_default();
+        e.0 += 1;
+        if e.1.len() < 4096 {
+            e.1.insert(val);
+        }
+    }
+
     fn note_unmapped(&mut self, addr: u32, val: u8) {
         *self.unmapped_writes.entry(addr & !0xFF).or_insert(0) += 1;
         if self.unmapped_log_on {
@@ -559,6 +592,9 @@ impl K5000Bus {
     #[cold]
     #[inline(never)]
     fn write_u8_slow(&mut self, addr: u32, val: u8) {
+        if self.chip_tally_on && ((addr >> 20) == 8 || (0x8_0000..0xC_0000).contains(&addr)) {
+            self.tally_chip(addr, val as u16, false);
+        }
         match addr >> 20 {
             8 => {
                 let off = (addr - 0x0080_0000) as usize;
@@ -661,6 +697,9 @@ impl K5000Bus {
     #[cold]
     #[inline(never)]
     fn write_u16_slow(&mut self, addr: u32, val: u16) {
+        if self.chip_tally_on && (addr >> 20) == 8 {
+            self.tally_chip(addr, val, true);
+        }
         if (addr >> 20) == 8 {
             let o = (addr - 0x0080_0000) as usize;
             if o < 0x1_FFFF {
@@ -692,6 +731,9 @@ impl K5000Bus {
 impl MemoryBus for K5000Bus {
     #[inline(always)]
     fn fetch_u16(&mut self, addr: u32) -> u16 {
+        if self.chip_tally_on {
+            self.last_fetch_pc = addr;
+        }
         let off = addr.wrapping_sub(0x0010_0000);
         if off < 0x0010_0000 {
             self.flash_u16[((off >> 1) & 0x7_FFFF) as usize]

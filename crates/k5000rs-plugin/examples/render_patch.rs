@@ -193,6 +193,9 @@ fn main() {
         bus.sync_fx();
     }
 
+    if env::var_os("K5000_TALLY").is_some() {
+        bus.chip_tally_on = true;
+    }
     if let Some(path) = env::var_os("K5000_DSPDUMP") {
         let mut txt = String::new();
         for (i, d) in bus.mn19412.iter().enumerate() {
@@ -289,6 +292,19 @@ fn main() {
         done += n;
     }
     write_wav(&args[6], &out).expect("write wav");
+    if env::var_os("K5000_TALLY").is_some() {
+        let mut t = String::new();
+        for (k, (n, vals)) in &bus.chip_tally {
+            let v: Vec<String> = vals.iter().take(24).map(|x| format!("{x:x}")).collect();
+            t += &format!("{k:08x} n={n} distinct={} [{}]\n", vals.len(), v.join(" "));
+        }
+        fs::write(format!("{}.tally.txt", args[6]), t).unwrap();
+        let mut lg = String::new();
+        for (a, v, pc) in &bus.chip_log {
+            lg += &format!("{a:08x} {v:04x} {pc:06x}\n");
+        }
+        fs::write(format!("{}.chiplog.txt", args[6]), lg).unwrap();
+    }
     if env::var_os("K5000_UNMAPPED").is_some() {
         for (page, n) in &bus.unmapped_writes {
             eprintln!("unmapped write page {page:08x}: {n}");
