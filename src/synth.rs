@@ -20,10 +20,17 @@ pub const IFFT_HOP: usize = 64;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
 const K018_SUM_SCALE: f32 = 0.30;
 
-/// K015-FP DCF cutoff byte range (exponential byte -> Hz map) and filter order.
-const DCF_LO_HZ: f32 = 50.0;
-const DCF_HI_HZ: f32 = 18000.0;
+/// K015-FP DCF cutoff byte -> Hz map (exponential) and filter order.
+/// Slope: with DCF key scaling at +63 the OS adds exactly 36 cutoff steps per keyboard octave,
+/// i.e. 36 steps = 1 octave for 1:1 tracking. Anchor (byte 0) fitted against hardware recordings.
+const DCF_STEPS_PER_OCTAVE: f32 = 36.0;
+const DCF_LO_HZ: f32 = 150.0;
 const DCF_POLES: u8 = 2;
+
+/// K018 formant filter band mapping (see `IfftTables::ff_band_per_st`).
+const FF_BANDS_PER_SEMITONE: f32 = 1.0;
+/// Fitted against hardware recordings (Squared notch, Vector/Melmaker passbands).
+const FF_BAND_OFFSET: f32 = -22.0;
 
 /// Exact 64-entry piecewise-exponential amplitude LUT from STMATE.SYS @ 0x001999FC!
 const K018_EXP_LUT: [u16; 64] = [
@@ -50,6 +57,11 @@ struct IfftTables {
     dca_gain_lut: [f32; 128],
     /// DCF order: 2 (one SVF) or 4 (two cascaded SVFs; resonance on the second)
     dcf_poles: u8,
+    /// Formant band position = (K018 key/bias index + 12*log2(h)) * ff_band_per_st + ff_band_offset
+    ff_band_per_st: f32,
+    ff_band_offset: f32,
+    /// Calibration aid: ignore the formant table (all bands at 0 dB)
+    ff_flat: bool,
 }
 
 impl IfftTables {
@@ -90,15 +102,16 @@ impl IfftTables {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(d)
         };
-        let (lo, hi) = (
-            env_f("K5000_DCF_LO", DCF_LO_HZ),
-            env_f("K5000_DCF_HI", DCF_HI_HZ),
-        );
+        let lo = env_f("K5000_DCF_LO", DCF_LO_HZ);
+        let hi = env_f("K5000_DCF_HI", lo * (255.0 / DCF_STEPS_PER_OCTAVE).exp2());
         for (i, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
             let cut_norm = (i as f32) / 255.0;
             *slot = lo * (hi / lo).powf(cut_norm);
         }
         let dcf_poles = env_f("K5000_DCF_POLES", DCF_POLES as f32) as u8;
+        let ff_band_per_st = env_f("K5000_FF_BPS", FF_BANDS_PER_SEMITONE);
+        let ff_band_offset = env_f("K5000_FF_OFFSET", FF_BAND_OFFSET);
+        let ff_flat = std::env::var_os("K5000_FF_FLAT").is_some();
         let mut dca_gain_lut = [0.0f32; 128];
         dca_gain_lut[0] = 0.0;
         for (i, slot) in dca_gain_lut.iter_mut().enumerate().skip(1) {
@@ -115,6 +128,9 @@ impl IfftTables {
             dcf_cutoff_lut,
             dca_gain_lut,
             dcf_poles,
+            ff_band_per_st,
+            ff_band_offset,
+            ff_flat,
         }
     }
 
@@ -638,7 +654,12 @@ impl AdditiveVoice {
 
         // Load 128-band Formant Filter table (0x00 = cut, 0xFE = 0 dB pass)
         for (b, slot) in self.ff_table.iter_mut().enumerate() {
-            let raw = k018_ram.get(off_ff + b).copied().unwrap_or(0xFE);
+            // STMATE.SYS stores band `b` at byte `b ^ 1` (16-bit word, low band in the low byte)
+            let raw = if ifft.ff_flat {
+                0xFE
+            } else {
+                k018_ram.get(off_ff + (b ^ 1)).copied().unwrap_or(0xFE)
+            };
             let g = (raw as f32) * (1.0 / 254.0);
             // ~36 dB formant filter dynamic range
             *slot = g * g * g;
@@ -921,7 +942,7 @@ impl AdditiveVoice {
             self.harm_raw[h] = next;
 
             // Apply K018-FP 128-Band Formant Filter (1 band per semitone, precomputed log2 table!)
-            let band_f = ff_bias + HARM_SEMITONES[h];
+            let band_f = (ff_bias + HARM_SEMITONES[h]) * ifft.ff_band_per_st + ifft.ff_band_offset;
             let ff_gain = if band_f <= 0.0 {
                 self.ff_table[0]
             } else if band_f >= 127.0 {

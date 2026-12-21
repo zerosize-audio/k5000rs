@@ -151,6 +151,7 @@ fn main() {
     bus.load_boot_rom(&boot_rom);
     bus.load_pcm_rom(&pcm_rom);
     bus.synth.enable_fx = env::var_os("K5000_DRY").is_none();
+    bus.unmapped_log_on = env::var_os("K5000_UNMAPPED").is_some();
     cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
     step(&mut cpu, &mut bus, 25_000_000);
     bus.sync_fx();
@@ -192,6 +193,31 @@ fn main() {
         bus.sync_fx();
     }
 
+    if let Some(path) = env::var_os("K5000_DSPDUMP") {
+        let mut txt = String::new();
+        for (i, d) in bus.mn19412.iter().enumerate() {
+            txt += &format!(
+                "dsp {i} ctrl {:04x} running {} pram_writes {} cram_writes {}\n",
+                d.ctrl, d.running, d.pram_writes, d.cram_writes
+            );
+            txt += "pram";
+            for w in d.pram.iter() {
+                txt += &format!(" {w:08x}");
+            }
+            txt += "\ncram";
+            for w in d.cram.iter() {
+                txt += &format!(" {w:04x}");
+            }
+            txt += "\n";
+        }
+        fs::write(path, txt).unwrap();
+    }
+    if env::var_os("K5000_SHOW_FX").is_some() {
+        eprintln!(
+            "{:?}",
+            k5000_rs::fx::K5000FxConfig::from_work_ram(&*bus.work_ram)
+        );
+    }
     let end = events.last().map(|e| e.0).unwrap_or(0.0) + tail;
     let total = (end * SR as f64).round() as usize;
     let mut out = vec![(0.0f32, 0.0f32); total];
@@ -231,6 +257,8 @@ fn main() {
                             .collect::<Vec<_>>()
                             .join("")
                     };
+                    let ff = (r[2] & 0xFF) as usize * 0x80;
+                    eprintln!("     ffpage {:02x?}", &ram[ff..ff + 0x100]);
                     eprintln!(
                         "     regs {:04x?}\n     softpg {}\n     loudpg {}",
                         r,
@@ -261,5 +289,14 @@ fn main() {
         done += n;
     }
     write_wav(&args[6], &out).expect("write wav");
+    if env::var_os("K5000_UNMAPPED").is_some() {
+        for (page, n) in &bus.unmapped_writes {
+            eprintln!("unmapped write page {page:08x}: {n}");
+        }
+        let mut f = fs::File::create(format!("{}.unmapped.txt", args[6])).unwrap();
+        for (a, v) in &bus.unmapped_log {
+            writeln!(f, "{a:08x} {v:02x}").unwrap();
+        }
+    }
     println!("{} -> {} ({:.1}s)", name, args[6], end);
 }

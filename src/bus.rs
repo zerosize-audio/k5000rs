@@ -166,6 +166,11 @@ pub struct K5000Bus {
 
     // Debug/instrumentation
     pub trace_io: bool,
+    /// Writes to addresses no emulated device decodes (grouped by 256-byte page), for audits.
+    pub unmapped_writes: std::collections::BTreeMap<u32, u64>,
+    /// Full (addr, value) log of unmapped writes when `unmapped_log_on` is set.
+    pub unmapped_log: Vec<(u32, u8)>,
+    pub unmapped_log_on: bool,
     pub k018_writes: u64,
     pub k015_writes: u64,
     pub lcd_writes: u64,
@@ -229,6 +234,9 @@ impl K5000Bus {
             fx_dirty: true,
             synth: K5000Synth::new(sample_rate),
             trace_io: false,
+            unmapped_writes: Default::default(),
+            unmapped_log: Vec::new(),
+            unmapped_log_on: false,
             k018_writes: 0,
             k015_writes: 0,
             lcd_writes: 0,
@@ -541,6 +549,13 @@ impl K5000Bus {
         (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
     }
 
+    fn note_unmapped(&mut self, addr: u32, val: u8) {
+        *self.unmapped_writes.entry(addr & !0xFF).or_insert(0) += 1;
+        if self.unmapped_log_on {
+            self.unmapped_log.push((addr, val));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn write_u8_slow(&mut self, addr: u32, val: u8) {
@@ -637,9 +652,9 @@ impl K5000Bus {
                     self.k015_writes += 1;
                     self.synth.on_k015_voice_write(1, off, val);
                 }
-                _ => {}
+                _ => self.note_unmapped(addr, val),
             },
-            _ => {}
+            _ => self.note_unmapped(addr, val),
         }
     }
 

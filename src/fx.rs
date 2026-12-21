@@ -25,6 +25,20 @@ fn fast_lfo_sin(phase: f32) -> f32 {
     t * (1.5 - 0.5 * t * t)
 }
 
+/// Debug calibration knobs (rate scale, depth scale) for modulation effects: K5000_MOD_RATE / K5000_MOD_DEPTH.
+fn mod_tune() -> (f32, f32) {
+    static T: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let g = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0)
+        };
+        (g("K5000_MOD_RATE"), g("K5000_MOD_DEPTH"))
+    })
+}
+
 /// Flush subnormal / denormal floats to zero to prevent x86_64 IIR/reverb CPU spikes on silent tails.
 #[inline(always)]
 fn flush_denormal(x: f32) -> f32 {
@@ -404,8 +418,8 @@ impl EfxSlot {
             }
             // 29, 30: Ensemble (3-phase lush stereo BBD chorus)
             29 | 30 => {
-                let rate = 0.45 + p1 * 0.02;
-                let depth_ms = 1.5 + p2 * 0.03;
+                let rate = (0.45 + p1 * 0.02) * mod_tune().0;
+                let depth_ms = (1.5 + p2 * 0.03) * mod_tune().1;
                 self.lfo_phase = (self.lfo_phase + rate / sr).fract();
                 let s1 = fast_lfo_sin(self.lfo_phase);
                 let s2 = fast_lfo_sin(self.lfo_phase + 0.3333);
