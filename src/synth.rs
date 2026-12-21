@@ -411,6 +411,19 @@ pub struct AdditiveVoice {
     pub tail_r: f32,
     pub last_l: f32,
     pub last_r: f32,
+
+    // K015-FP per-voice hardware LFO (decoded from STMATE.SYS register writes):
+    //   voice byte 2 = pitch depth, byte 4 = speed, byte 6 = DCA depth (sign-magnitude, 0..32)
+    //   key-on 0xF0 = DCF depth (0..63), 0xF5 = wave, 0xF6 = delay, 0xF7 = fade-in (bit 7 set)
+    pub lfo_phase: f32,
+    pub lfo_time: f32,
+    pub lfo_rand: f32,
+    /// Current LFO pitch multiplier (applied to the oscillator increment).
+    pub lfo_pitch_mul: f64,
+    /// Current LFO cutoff multiplier and DCA multiplier.
+    pub lfo_cut_mul: f32,
+    pub lfo_dca_mul: f32,
+    lfo_cut_applied: bool,
 }
 
 impl Default for AdditiveVoice {
@@ -438,6 +451,13 @@ impl Default for AdditiveVoice {
             svf_a3: 0.0,
             svf_k: 1.414,
             svf_flat_coeffs: (1.0, 0.0, 0.0, 1.414),
+            lfo_phase: 0.0,
+            lfo_time: 0.0,
+            lfo_rand: 0.0,
+            lfo_pitch_mul: 1.0,
+            lfo_cut_mul: 1.0,
+            lfo_dca_mul: 1.0,
+            lfo_cut_applied: false,
             svf_ic1: 0.0,
             svf_ic2: 0.0,
             svf_ic3: 0.0,
@@ -493,6 +513,29 @@ impl Default for AdditiveVoice {
 }
 
 /// One TPT state-variable filter stage (lowpass, or highpass when `hp`).
+/// Inverse of the OS's resonance split across the two K015-FP DCF stages (see `sync_res_from_k015`).
+fn dcf_res_index(a: u8, b: u8) -> u8 {
+    match (a, b) {
+        (0, 0) => 0,
+        (0, _) => 1,
+        (1, _) => 2,
+        (2, 1) | (2, 0) => 3,
+        (2, _) => 4,
+        (3, 0) | (3, 1) => 5,
+        (3, 2) => 6,
+        _ => 7,
+    }
+}
+
+/// K015-FP LFO speed byte (0..127) -> Hz. Exponential fit to vibrato measured on hardware
+/// recordings (speed 82..85 -> 3.05 Hz, 89 -> 4.2 Hz, 93 -> 5.0 Hz); about 0.04..30 Hz overall.
+pub fn k015_lfo_hz(speed: u8) -> f32 {
+    3.05 * ((speed as f32 - 83.5) / 13.3).exp2()
+}
+
+/// Cents of vibrato per unit of the K015-FP LFO pitch-depth byte (measured: byte 11..13 -> ~±10 c triangle).
+const LFO_CENTS_PER_UNIT: f32 = 0.85;
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn svf_stage(
@@ -536,6 +579,64 @@ impl AdditiveVoice {
         self.svf_flat_coeffs = (b1, g * b1, g * g * b1, kb);
     }
 
+    /// Advance the K015-FP hardware LFO by `dt` seconds and refresh its pitch/cutoff/DCA multipliers.
+    fn tick_lfo(&mut self, dt: f32) {
+        let wave = self.k015_keyon[0x15];
+        let speed = self.k015_voice[4] & 0x7F;
+        let pitch_dep = self.k015_voice[2] as f32;
+        let dca_raw = self.k015_voice[6];
+        let dcf_dep = (self.k015_keyon[0x10] & 0x7F) as f32;
+        self.lfo_time += dt;
+        if pitch_dep == 0.0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0 {
+            self.lfo_pitch_mul = 1.0;
+            self.lfo_cut_mul = 1.0;
+            self.lfo_dca_mul = 1.0;
+            return;
+        }
+        let prev = self.lfo_phase;
+        self.lfo_phase = (self.lfo_phase + k015_lfo_hz(speed) * dt).fract();
+        let ph = self.lfo_phase;
+        let l = match wave {
+            1 => 1.0 - 4.0 * (ph - 0.5).abs(), // triangle
+            3 => {
+                if ph < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            } // square
+            4 => 1.0 - 2.0 * ph,               // sawtooth
+            5 => (ph * std::f32::consts::TAU).sin(), // sine
+            _ => {
+                // random: new value each cycle
+                if ph < prev {
+                    let x = (self.lfo_time * 12_345.679).sin() * 43_758.547;
+                    self.lfo_rand = 2.0 * (x - x.floor()) - 1.0;
+                }
+                self.lfo_rand
+            }
+        };
+        // Delay onset and fade-in (key-on 0xF6/0xF7, bit 7 = enable flag). Units are not yet
+        // measured on hardware: 20 ms per step for delay, 30 ms per step for fade-in.
+        let delay = (self.k015_keyon[0x16] & 0x7F) as f32 * 0.02;
+        let fade = (self.k015_keyon[0x17] & 0x7F) as f32 * 0.03;
+        let t = self.lfo_time - delay;
+        let g = if t <= 0.0 {
+            0.0
+        } else if fade > 0.0 {
+            (t / fade).min(1.0)
+        } else {
+            1.0
+        };
+        let lg = l * g;
+        self.lfo_pitch_mul = ((pitch_dep * LFO_CENTS_PER_UNIT * lg / 1200.0) as f64).exp2();
+        // DCF depth in cutoff-byte steps (36 steps per octave).
+        self.lfo_cut_mul = (dcf_dep * lg / DCF_STEPS_PER_OCTAVE).exp2();
+        let dca_dep = (dca_raw & 0x3F) as f32 / 32.0;
+        let dca_l = if (dca_raw & 0x80) != 0 { -lg } else { lg };
+        self.lfo_dca_mul = 1.0 - dca_dep.min(1.0) * 0.5 * (1.0 - dca_l);
+    }
+
     #[inline]
     fn sync_pitch_from_k015(&mut self, sr: f64) {
         // K015-FP pitch: vbytes[1] = semitones, vbytes[0] = 1/256 semitone.
@@ -552,16 +653,12 @@ impl AdditiveVoice {
     }
 
     #[inline]
-    fn sync_res_from_k015(&mut self, live_write: bool) {
+    fn sync_res_from_k015(&mut self) {
         self.dcf_highpass = (self.k015_keyon[9] & 0x80) != 0;
-        let keyon_res =
-            ((self.k015_keyon[9] & 0x03) + (self.k015_keyon[10] & 0x03)) as f32 * (1.0 / 6.0);
-        let voice_res = ((self.k015_voice[2] & 0x1F) as f32) * (1.0 / 31.0);
-        let res_norm = if live_write {
-            voice_res
-        } else {
-            keyon_res.max(voice_res)
-        };
+        // Key-on bytes 9/10 are the two cascaded DCF stages; bits 0..1 of each carry a 2-bit Q.
+        // The OS splits patch resonance 0..7 as (0,0)(0,1)(1,1)(2,1)(2,2)(3,1)(3,2)(3,3).
+        let res = dcf_res_index(self.k015_keyon[9] & 3, self.k015_keyon[10] & 3);
+        let res_norm = res as f32 * (1.0 / 7.0);
         let new_q = 0.707 + res_norm * res_norm * 4.8;
         if (new_q - self.dcf_q).abs() > 0.005 {
             self.dcf_q = new_q;
@@ -573,7 +670,7 @@ impl AdditiveVoice {
     fn sync_from_k015(&mut self, sr: f64, tables: &IfftTables) {
         self.sync_pitch_from_k015(sr);
         self.dcf_target_hz = tables.dcf_cutoff_lut[self.k015_voice[3] as usize];
-        self.sync_res_from_k015(false);
+        self.sync_res_from_k015();
         self.dca_target = tables.dca_gain_lut[(self.k015_voice[5] & 0x7F) as usize];
     }
 
@@ -1140,6 +1237,8 @@ impl K5000Synth {
                 voice.gate = voice.active;
                 voice.age_samples = 0;
                 voice.silent_samples = 0;
+                voice.lfo_phase = 0.0;
+                voice.lfo_time = 0.0;
                 voice.svf_ic1 = 0.0;
                 voice.svf_ic2 = 0.0;
                 voice.svf_ic3 = 0.0;
@@ -1185,6 +1284,8 @@ impl K5000Synth {
         voice.gate = true;
         voice.age_samples = 0;
         voice.silent_samples = 0;
+        voice.lfo_phase = 0.0;
+        voice.lfo_time = 0.0;
         voice.phase = 0.0;
         voice.svf_ic1 = 0.0;
         voice.svf_ic2 = 0.0;
@@ -1248,7 +1349,6 @@ impl K5000Synth {
         }
         match reg {
             0 | 1 => voice.sync_pitch_from_k015(self.sample_rate as f64),
-            2 => voice.sync_res_from_k015(true),
             3 => voice.dcf_target_hz = self.ifft.dcf_cutoff_lut[val as usize],
             5 => voice.dca_target = self.ifft.dca_gain_lut[(val & 0x7F) as usize],
             _ => {}
@@ -1378,13 +1478,24 @@ impl K5000Synth {
                 let has_am_mod = is_am_car_role && am_mod_voice == v.wrapping_sub(1);
 
                 let voice = &mut self.voices[v];
+                voice.tick_lfo(n as f32 / sr);
+                let lfo_cut_active = voice.lfo_cut_mul != 1.0;
 
-                // Update SVF coefficients when cutoff OR live resonance moved
+                // Update SVF coefficients when cutoff OR live resonance moved (or the LFO sweeps it)
                 let cut_diff = voice.dcf_target_hz - voice.dcf_cutoff_hz;
-                if cut_diff.abs() > 0.25 || voice.dcf_res_dirty || voice.age_samples == 0 {
+                if cut_diff.abs() > 0.25
+                    || voice.dcf_res_dirty
+                    || voice.age_samples == 0
+                    || lfo_cut_active
+                    || voice.lfo_cut_applied
+                {
                     voice.dcf_cutoff_hz += cut_diff * cut_alpha;
                     voice.dcf_res_dirty = false;
+                    let base = voice.dcf_cutoff_hz;
+                    voice.dcf_cutoff_hz = base * voice.lfo_cut_mul;
                     voice.update_svf_coeffs(sr);
+                    voice.dcf_cutoff_hz = base;
+                    voice.lfo_cut_applied = lfo_cut_active;
                 }
 
                 let a1 = voice.svf_a1;
@@ -1402,7 +1513,7 @@ impl K5000Synth {
                 let mut ic4 = voice.svf_ic4;
                 let four_pole = self.ifft.dcf_poles >= 4;
                 let mut dca = voice.dca_gain;
-                let dca_tgt = voice.dca_target;
+                let dca_tgt = voice.dca_target * voice.lfo_dca_mul;
                 let pan_l = voice.pan_l;
                 let pan_r = voice.pan_r;
                 let mut last_l = voice.last_l;
@@ -1410,7 +1521,7 @@ impl K5000Synth {
 
                 if voice.is_additive {
                     let mut phase = voice.phase;
-                    let phase_inc = voice.phase_inc;
+                    let phase_inc = voice.phase_inc * voice.lfo_pitch_mul;
 
                     for i in 0..n {
                         if voice.hop_pos >= IFFT_HOP {
@@ -1469,7 +1580,8 @@ impl K5000Synth {
                     voice.phase = phase;
                 } else if let Some(ref rom) = self.pcm_rom {
                     // K015-FP hardware linearly-interpolated 16-bit PCM ROM playback with seamless loop wrap
-                    let rate = (voice.freq_hz / 261.62558) * (44100.0 / (sr as f64));
+                    let rate =
+                        (voice.freq_hz / 261.62558) * (44100.0 / (sr as f64)) * voice.lfo_pitch_mul;
                     let base = voice.pcm_addr as usize;
                     let len = voice.pcm_len as usize;
                     let len_f = len as f64;
@@ -1729,15 +1841,25 @@ mod tests {
     }
 
     #[test]
-    fn live_k015_resonance_write_marks_svf_dirty_and_am_mod_never_leaks() {
+    fn live_k015_lfo_depth_write_drives_vibrato_not_resonance_and_am_mod_never_leaks() {
         let mut synth = K5000Synth::new(44_100.0);
-        // Active voice 0 with stationary cutoff: live reg==2 resonance write must update dcf_q & dirty flag
+        // Voice byte 2 is the hardware LFO pitch depth (decoded from STMATE.SYS), not resonance.
         synth.voices[0].active = true;
-        synth.voices[0].dcf_res_dirty = false;
+        synth.voices[0].k015_keyon[0x15] = 1; // triangle
+        synth.voices[0].k015_voice[4] = 90; // speed
         let q_before = synth.voices[0].dcf_q;
-        synth.on_k015_voice_write(0, 2, 0x7F);
-        assert!(synth.voices[0].dcf_res_dirty);
-        assert!(synth.voices[0].dcf_q > q_before);
+        synth.on_k015_voice_write(0, 2, 40);
+        assert_eq!(synth.voices[0].dcf_q, q_before);
+        let mut peak = 1.0f64;
+        for _ in 0..200 {
+            synth.voices[0].tick_lfo(0.005);
+            peak = peak.max(synth.voices[0].lfo_pitch_mul);
+        }
+        let cents = 1200.0 * peak.log2();
+        assert!(
+            (cents - 40.0 * LFO_CENTS_PER_UNIT as f64).abs() < 2.0,
+            "peak {cents} c"
+        );
 
         // AM modulator voice (v=0) with inactive carrier (v=1) must NEVER leak directly into output!
         let mut synth2 = K5000Synth::new(44_100.0);

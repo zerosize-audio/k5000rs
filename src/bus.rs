@@ -568,7 +568,7 @@ impl K5000Bus {
             addr
         };
         let key = if wide { key | 0x4000_0000 } else { key };
-        if self.chip_log.len() < 4_000_000 && !(0x9_0000..0x9_00E0).contains(&addr) {
+        if self.chip_log.len() < 4_000_000 {
             self.chip_log.push((
                 if wide { addr | 0x4000_0000 } else { addr },
                 val,

@@ -167,6 +167,32 @@ fn main() {
     bus.synth.reset_voices();
     bus.sync_fx();
 
+    // K5000_POKE="src,idx,val;..." edits source parameters (src 0..5, raw index per patch::src_idx).
+    let imported = match env::var("K5000_POKE") {
+        Ok(spec) if !spec.is_empty() => {
+            let mut p = imported.unwrap_or_else(|| {
+                catalog
+                    .get(base_slot as usize)
+                    .map(|e| e.patch.clone())
+                    .unwrap_or_default()
+            });
+            // Items: "src,idx,val" (source raw), "k,kit,idx,val" (additive kit params),
+            // "s,kit,h,val" / "l,kit,h,val" (soft / loud harmonic level).
+            for item in spec.split(';').filter(|s| !s.is_empty()) {
+                let mut it = item.split(',');
+                let head = it.next().unwrap().trim();
+                let f: Vec<usize> = it.map(|x| x.trim().parse().unwrap()).collect();
+                match head {
+                    "k" => p.add_kits[f[0]].params[f[1]] = f[2] as u8,
+                    "s" => p.add_kits[f[0]].soft_harm[f[1]] = f[2] as u8,
+                    "l" => p.add_kits[f[0]].loud_harm[f[1]] = f[2] as u8,
+                    src => p.sources[src.parse::<usize>().unwrap()].raw[f[0]] = f[1] as u8,
+                }
+            }
+            Some(p)
+        }
+        _ => imported,
+    };
     let mut name = catalog
         .get(base_slot as usize)
         .map(|e| e.name.clone())
