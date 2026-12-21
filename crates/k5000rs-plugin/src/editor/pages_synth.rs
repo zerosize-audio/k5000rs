@@ -1230,7 +1230,7 @@ impl Gui {
 
         cx.hline(546.0);
 
-        // Bottom Band: Interactive 7-Band Graphic EQ (-6..+6 dB) + Real-time FX Control 1/2
+        // Bottom Band: Interactive 7-Band Graphic EQ (-12..+12 dB) + Real-time FX Control 1/2
         cx.caption(
             pos2(48.0, 566.0),
             "7-BAND GRAPHIC EQ  ·  DRAG / DBL-CLICK / ALT-RESET",
@@ -1287,8 +1287,8 @@ impl Gui {
                 .interact(lbl_hit, egui::Id::new(("geq-lbl", b)), Sense::click());
             let raw = self.patch.fx.geq[b] as i32;
             let ref_raw = self.reference.fx.geq[b];
-            let db = raw - 64; // -6..+6
-            let norm = db as f32 / 6.0;
+            let db = 2 * (raw - 64); // -12..+12, as on the K5000's display
+            let norm = db as f32 / 12.0;
             let y_val = mid_y - norm * (bar_hit.height() * 0.45);
             let fill_r = Rect::from_min_max(
                 pos2(cx_b - 14.0, y_val.min(mid_y)),
@@ -1349,9 +1349,9 @@ impl Gui {
             }
 
             let open_raw = before.or_else(|| lbl_resp.double_clicked().then_some(raw));
-            let open = open_raw.map(|v| format!("{:+}dB", v - 64));
+            let open = open_raw.map(|v| format!("{:+}dB", 2 * (v - 64)));
             if let Some(next_v) = cx.entry(egui::Id::new(("geq-entry", b)), open, lbl_hit, |t| {
-                parse_label_range(58, 70, t, |v| format!("{:+}dB", v - 64))
+                parse_label_range(58, 70, t, |v| format!("{:+}dB", 2 * (v - 64)))
             }) {
                 self.set_geq(b, next_v as u8);
             }

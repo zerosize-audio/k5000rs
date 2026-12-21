@@ -15,6 +15,10 @@ pub struct Mn19412DspState {
     pub i2c_transactions: u64,
     pub pram_writes: u64,
     pub cram_writes: u64,
+    /// Program changed since the effects last took it over
+    pub pram_dirty: bool,
+    /// Coefficients the OS has written since; the running program changes its own copies of others
+    pub cram_dirty: Vec<u8>,
 
     // Bit-banged I2C receiver state
     prev_scl: bool,
@@ -35,6 +39,8 @@ impl Default for Mn19412DspState {
             i2c_transactions: 0,
             pram_writes: 0,
             cram_writes: 0,
+            pram_dirty: true,
+            cram_dirty: (0..=255).collect(),
             prev_scl: true,
             prev_sda: true,
             in_tx: false,
@@ -107,6 +113,7 @@ impl Mn19412DspState {
                     if addr < self.cram.len() {
                         self.cram[addr] = u16::from_be_bytes(chunk);
                         self.cram_writes += 1;
+                        self.cram_dirty.push(addr as u8);
                     }
                     addr = (addr + 1) & 0xFF;
                 }
@@ -120,10 +127,11 @@ impl Mn19412DspState {
                     if addr < self.pram.len() {
                         self.pram[addr] = u32::from_be_bytes(chunk);
                         self.pram_writes += 1;
+                        self.pram_dirty = true;
                     }
                     addr = (addr + 1) & 0x1FF;
                 }
-                false
+                true
             }
             _ => false,
         }
@@ -322,6 +330,7 @@ impl K5000Bus {
     #[inline(always)]
     pub fn sync_fx(&mut self) {
         self.synth.fx.sync_from_work_ram(&*self.work_ram);
+        self.synth.fx.sync_chips(&mut self.mn19412);
         self.fx_dirty = false;
     }
 

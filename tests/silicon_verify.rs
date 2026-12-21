@@ -737,57 +737,72 @@ fn verify_wav_decoder_formats_resampling_and_smpl_loop() {
     assert!(peaks.iter().any(|&(lo, hi)| hi - lo > 0.2));
 }
 
+/// Boots the OS, selects a Bank A program and returns the bus once the OS has loaded the DSPs.
+fn boot_with_program(fw: Vec<u8>, program: u8) -> K5000Bus {
+    let built = k5000_rs::rom_builder::build_cc0_rom(&fw, None);
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(fw, 44_100.0);
+    bus.load_boot_rom(&built.boot_rom);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    step_cycles(&mut cpu, &mut bus, 25_000_000);
+    bus.push_midi(&[0xB0, 0, 100, 0xB0, 32, 0, 0xC0, program]);
+    step_cycles(&mut cpu, &mut bus, 45_000_000);
+    bus.sync_fx();
+    bus.synth.fx.enable_geq = false;
+    bus
+}
+
 #[test]
-fn verify_reverb_hicut_and_reverse_reverb() {
-    use k5000_rs::fx::{K5000EffectsRack, ACTIVE_PATCH_RAM_OFFSET};
-
-    let mut wram = vec![0u8; 0x10_0000];
-    let base = ACTIVE_PATCH_RAM_OFFSET;
-    // Hall 1, wet=100, time=70, damp=10, predelay=5, hicut=0 vs hicut=100
-    wram[base + 2] = 0; // Hall 1
-    wram[base + 3] = 100; // wet
-    wram[base + 4] = 70; // time
-    wram[base + 5] = 10; // damp
-    wram[base + 6] = 5; // predelay
-    wram[base + 7] = 0; // hicut=0 (open)
-
-    let measure_hf = |wram: &[u8]| -> (f64, f64) {
-        let mut rack = K5000EffectsRack::new(44_100.0);
-        rack.sync_from_work_ram(wram);
-        let mut prev = 0.0f32;
-        let mut e = 0.0f64;
-        let mut diff = 0.0f64;
-        for i in 0..16384 {
-            // Feed broadband impulse (equal energy at all frequencies)
-            let x = if i == 0 { 1.0 } else { 0.0 };
-            let (l, r) = rack.process(x, x);
-            if i >= 1800 {
-                let m = 0.5 * (l + r);
-                e += (m * m) as f64;
-                diff += ((m - prev) * (m - prev)) as f64;
-                prev = m;
+fn dsp_microcode_passes_every_send_bus_to_the_output() {
+    let Some(fw_path) = find_firmware_path() else {
+        return;
+    };
+    let fw = fs::read(&fw_path).expect("STMATE.SYS");
+    // Programs 1 and 12 use algorithms 3 and 1; the phaser of program 13 needs the repeated block
+    for program in [0u8, 11, 12] {
+        let mut bus = boot_with_program(fw.clone(), program);
+        let fx = &mut bus.synth.fx;
+        for _ in 0..8_000 {
+            fx.process([(0.0, 0.0); 4]);
+        }
+        for send in 0..4 {
+            let mut energy = [0.0f64; 2];
+            // Noise, because a phaser can cancel any single sine
+            let mut noise = 1u32;
+            for n in 0..30_000 {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = noise as i32 as f32 / 2.0f32.powi(31) * 0.1;
+                let mut frame = [(0.0, 0.0); 4];
+                frame[send] = (x, x);
+                let (l, r) = fx.process(frame);
+                if n >= 15_000 {
+                    energy[0] += f64::from(l * l);
+                    energy[1] += f64::from(r * r);
+                }
+            }
+            for (side, e) in ["left", "right"].iter().zip(energy) {
+                let db = 10.0 * (e / 15_000.0 / (0.01 / 3.0)).log10();
+                assert!(
+                    (-15.0..9.0).contains(&db),
+                    "program {program} bus {send} {side}: {db:.1} dB"
+                );
             }
         }
-        (e.sqrt(), (diff / e.max(1e-12)).sqrt())
+    }
+}
+
+#[test]
+fn dsp_output_settles_to_silence() {
+    let Some(fw_path) = find_firmware_path() else {
+        return;
     };
-
-    let (e_open, hf_open) = measure_hf(&wram);
-    wram[base + 7] = 100; // hicut=100 (warm)
-    let (e_dark, hf_dark) = measure_hf(&wram);
-    assert!(e_open > 0.01 && e_dark > 0.005);
-    assert!(
-        hf_dark < hf_open * 0.65,
-        "reverb_hicut=100 must attenuate wet HF: open={hf_open:.3} dark={hf_dark:.3}"
-    );
-
-    // Reverse reverb (type 9)
-    wram[base + 2] = 9;
-    wram[base + 7] = 0;
-    let (e_rev, _) = measure_hf(&wram);
-    assert!(
-        e_rev > 0.01,
-        "Reverse reverb (type 9) must produce multi-tap output: e={e_rev}"
-    );
+    let mut bus = boot_with_program(fs::read(&fw_path).expect("STMATE.SYS"), 0);
+    let fx = &mut bus.synth.fx;
+    let mut last = (1.0, 1.0);
+    for _ in 0..88_200 {
+        last = fx.process([(0.0, 0.0); 4]);
+    }
+    assert!(last.0.abs() < 1e-4 && last.1.abs() < 1e-4, "{last:?}");
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //!   active status bitmask, and optional external PCM Sample ROM reader)
 //! - K016-FP 3× Effects DSP interface (bit-banged SPI PRAM/CRAM capture + firmware-driven FX/EQ rack)
 
-use crate::fx::K5000EffectsRack;
+use crate::fx::{K5000EffectsRack, FX_BUSES};
 use std::f32::consts::{PI, TAU};
 
 pub const NUM_VOICES: usize = 64; // Dual K015-FP chips: Chip 0 = voices 0..32, Chip 1 = voices 32..64
@@ -458,6 +458,8 @@ pub struct AdditiveVoice {
     pub tail_r: f32,
     pub last_l: f32,
     pub last_r: f32,
+    /// Effect bus this voice is sent to (key-on byte 0, bits 0..1)
+    pub fx_bus: usize,
 
     // K015-FP per-voice hardware LFO (decoded from STMATE.SYS register writes):
     //   voice byte 2 = pitch depth, byte 4 = speed, byte 6 = DCA depth (sign-magnitude, 0..32)
@@ -540,6 +542,7 @@ impl Default for AdditiveVoice {
             tail_r: 0.0,
             last_l: 0.0,
             last_r: 0.0,
+            fx_bus: 0,
         }
     }
 }
@@ -1151,6 +1154,7 @@ impl K5000Synth {
 
         self.keyon_count += 1;
         voice.k015_keyon.copy_from_slice(&k015_ram[0xE0..0x100]);
+        voice.fx_bus = usize::from(voice.k015_keyon[0] & 3);
 
         // Bit 6 (0x40) of stage[0] (0x0900E0) = K018-FP Additive ASIC source (chip 0 only)!
         let is_additive = chip == 0 && (voice.k015_keyon[0] & 0x40) != 0;
@@ -1359,8 +1363,8 @@ impl K5000Synth {
 
         for chunk in out.chunks_mut(64) {
             let n = chunk.len();
-            let mut buf_l = [0.0f32; 64];
-            let mut buf_r = [0.0f32; 64];
+            let mut bus_l = [[0.0f32; 64]; FX_BUSES];
+            let mut bus_r = [[0.0f32; 64]; FX_BUSES];
             let mut am_mod_buf = [0.0f32; 64];
             let mut am_mod_voice: usize = usize::MAX;
             // Precompute cutoff smoothing factor once per chunk (avoids per-voice `powi`)
@@ -1378,6 +1382,7 @@ impl K5000Synth {
                 let v = tm.trailing_zeros() as usize;
                 tm &= tm - 1;
                 let voice = &mut self.voices[v];
+                let (buf_l, buf_r) = (&mut bus_l[voice.fx_bus], &mut bus_r[voice.fx_bus]);
                 let mut tl = voice.tail_l;
                 let mut tr = voice.tail_r;
                 for i in 0..n {
@@ -1414,6 +1419,7 @@ impl K5000Synth {
                 let has_am_mod = is_am_car_role && am_mod_voice == v.wrapping_sub(1);
 
                 let voice = &mut self.voices[v];
+                let (buf_l, buf_r) = (&mut bus_l[voice.fx_bus], &mut bus_r[voice.fx_bus]);
                 voice.tick_lfo(n as f32 / sr);
                 voice.advance_dcf(n, cut_alpha, sr, &self.ifft);
                 let [mut stage1, mut stage2] = voice.dcf_stage;
@@ -1581,20 +1587,16 @@ impl K5000Synth {
                 }
             }
 
-            if self.enable_fx {
-                for i in 0..n {
-                    let (l, r) = self
-                        .fx
-                        .process(buf_l[i] * MIX_HEADROOM, buf_r[i] * MIX_HEADROOM);
-                    chunk[i] = (soft_clip_clean(l), soft_clip_clean(r));
-                }
-            } else {
-                for i in 0..n {
-                    chunk[i] = (
-                        soft_clip_clean(buf_l[i] * MIX_HEADROOM),
-                        soft_clip_clean(buf_r[i] * MIX_HEADROOM),
-                    );
-                }
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                let frame = std::array::from_fn(|b| {
+                    (bus_l[b][i] * MIX_HEADROOM, bus_r[b][i] * MIX_HEADROOM)
+                });
+                let (l, r) = if self.enable_fx {
+                    self.fx.process(frame)
+                } else {
+                    frame.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1))
+                };
+                *slot = (soft_clip_clean(l), soft_clip_clean(r));
             }
         }
     }

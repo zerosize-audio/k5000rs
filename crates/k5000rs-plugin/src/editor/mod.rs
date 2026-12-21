@@ -2230,9 +2230,9 @@ mod tests {
         );
 
         // GEQ dB (-6..+6 -> 58..70) and percent (0..100%)
-        let geq_fmt = |v: i32| format!("{:+}dB", v - 64);
-        assert_eq!(parse_label_range(58, 70, "-3dB", geq_fmt), Some(61));
-        assert_eq!(parse_label_range(58, 70, "+6", geq_fmt), Some(70));
+        let geq_fmt = |v: i32| format!("{:+}dB", 2 * (v - 64));
+        assert_eq!(parse_label_range(58, 70, "-6dB", geq_fmt), Some(61));
+        assert_eq!(parse_label_range(58, 70, "+12", geq_fmt), Some(70));
         assert_eq!(parse_label_range(58, 70, "-20", geq_fmt), Some(58));
         assert_eq!(
             parse_label_range(0, 100, "35%", |v| format!("{v}%")),

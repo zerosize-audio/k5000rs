@@ -120,7 +120,7 @@ pub const MACRO_PARAM_NAMES: [&str; 16] = [
     "Volume",
 ];
 
-pub const GEQ_BAND_LABELS: [&str; 7] = ["63", "160", "400", "1K", "2.5K", "6.3K", "16K"];
+pub const GEQ_BAND_LABELS: [&str; 7] = ["100", "200", "450", "1K", "2K", "4K", "8K"];
 
 #[inline]
 pub fn efx_name(fx_type: u8) -> &'static str {
@@ -168,7 +168,7 @@ pub struct FxSection {
     pub reverb_wet: u8,    // 0..100
     pub reverb_p: [u8; 4], // time, damp, predelay, hicut
     pub efx: [EfxSlot; 4], // EFX 1..4
-    pub geq: [u8; 7],      // 58..70 (-6..+6 dB around 64)
+    pub geq: [u8; 7],      // 58..70, 2 dB per step around 64
 }
 
 impl Default for FxSection {

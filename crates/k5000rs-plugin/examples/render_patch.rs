@@ -17,7 +17,8 @@
 //! `<events.txt>` holds one MIDI message per line: `<seconds> <hex byte> <hex byte> ...`.
 //! Lines starting with `#` are ignored.
 //!
-//! Environment: `K5000_DRY=1` renders without FX, `K5000_BASE=<n>` picks the Bank A slot an
+//! Environment: `K5000_DRY=1` renders without FX, `K5000_NO_GEQ=1` without the
+//! graphic EQ (the synthmania recordings do not have it), `K5000_BASE=<n>` picks the Bank A slot an
 //! imported patch is applied over (default 0), `K5000_SHOW_DIFF=1` lists parameters the OS did
 //! not take, and `K5000_SNAPSHOT=<sec>` prints each active voice's DCF/DCA state and K018 pages.
 
@@ -151,6 +152,7 @@ fn main() {
     bus.load_boot_rom(&boot_rom);
     bus.load_pcm_rom(&pcm_rom);
     bus.synth.enable_fx = env::var_os("K5000_DRY").is_none();
+    bus.synth.fx.enable_geq = env::var_os("K5000_NO_GEQ").is_none();
     bus.unmapped_log_on = env::var_os("K5000_UNMAPPED").is_some();
     if env::var_os("K5000_TALLY").is_some() {
         bus.chip_tally_on = true;
