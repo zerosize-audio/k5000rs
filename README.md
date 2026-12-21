@@ -34,7 +34,7 @@ k5000rs runs the Kawai K5000W OS v4.03 update (`STMATE.SYS`, 1,048,576 bytes). K
 
 | File | What it is | Where |
 |------|------------|-------|
-| `STMATE.SYS` (inside `k5kw403.zip`) | K5000W OS v4.03 firmware, **required** | [Kawai UK Downloads](https://www.kawai.co.uk/support/downloads/) (search `K5000W` → `K5KW403.zip`) or [Kawai US K5000 FAQ](https://kawaius.com/faq/what-software-sound-banks-and-os-updates-are-available-for-the-kawai-k5000-synthesizer-series) |
+| `STMATE.SYS` (inside `k5kw403.zip`) | K5000W OS v4.03 firmware, **required** | [Kawai Downloads](https://www.kawai.co.uk/support/downloadcenter/k5000r/) (search `K5000W` → `K5KW403.zip`) or [Kawai US K5000 FAQ](https://kawaius.com/faq/what-software-sound-banks-and-os-updates-are-available-for-the-kawai-k5000-synthesizer-series) |
 
 ### Loading it into k5000rs
 
