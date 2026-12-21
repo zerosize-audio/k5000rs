@@ -342,7 +342,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
             if vc.active {
                 println!(
                     "  v{:02} add={} k015={:02X?} keyon[6..16]={:02X?} cut_hz={:6.0} q={:.2} dca={:.3} k018_r5=0x{:04X}",
-                    v, vc.is_additive, vc.k015_voice, &vc.k015_keyon[6..16], vc.dcf_target_hz, vc.dcf_q, vc.dca_target, vc.k018_regs[5]
+                    v, vc.is_additive, vc.k015_voice, &vc.k015_keyon[6..16], vc.dcf_cutoff_hz, vc.dcf_stage[0].q, vc.dca_target, vc.k018_regs[5]
                 );
             }
         }
@@ -412,7 +412,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
         if vc.active {
             println!(
                 "  v{:02} add={} k015={:02X?} cut_hz={:6.0} q={:.2}",
-                v, vc.is_additive, vc.k015_voice, vc.dcf_target_hz, vc.dcf_q
+                v, vc.is_additive, vc.k015_voice, vc.dcf_cutoff_hz, vc.dcf_stage[0].q
             );
         }
     }
@@ -425,7 +425,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
         if vc.active {
             println!(
                 "  v{:02} add={} k015={:02X?} cut_hz={:6.0} q={:.2}",
-                v, vc.is_additive, vc.k015_voice, vc.dcf_target_hz, vc.dcf_q
+                v, vc.is_additive, vc.k015_voice, vc.dcf_cutoff_hz, vc.dcf_stage[0].q
             );
         }
     }

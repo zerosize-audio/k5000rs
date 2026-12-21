@@ -20,12 +20,20 @@ pub const IFFT_HOP: usize = 64;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
 const K018_SUM_SCALE: f32 = 0.30;
 
-/// K015-FP DCF cutoff byte -> Hz map (exponential) and filter order.
-/// Slope: with DCF key scaling at +63 the OS adds exactly 36 cutoff steps per keyboard octave,
-/// i.e. 36 steps = 1 octave for 1:1 tracking. Anchor (byte 0) fitted against hardware recordings.
+/// K015-FP DCF cutoff byte -> Hz map (exponential). Everything about the filter that the OS
+/// shows (two stages, their register fields, ramps, live cutoff) is decoded; the four constants
+/// below are properties of the silicon and are fitted against hardware recordings.
+/// The slope agrees with the OS: full key scaling adds 36 cutoff steps per keyboard octave.
 const DCF_STEPS_PER_OCTAVE: f32 = 36.0;
-const DCF_LO_HZ: f32 = 150.0;
-const DCF_POLES: u8 = 2;
+const DCF_LO_HZ: f32 = 102.0;
+/// Q of one 2-pole DCF stage per 2-bit resonance code.
+const DCF_STAGE_Q: [f32; 4] = [0.707, 1.0, 1.414, 2.0];
+/// Gain in dB of one DCF stage per 2-bit level code. Loudness across 46 patches gives
+/// -2.2 +/- 1.2 dB per step; balance inside multi-source patches also prefers -2 dB.
+const DCF_STAGE_LEVEL_DB: [f32; 4] = [0.0, -2.0, -4.0, -6.0];
+/// Rate of the OS envelope service that also defines the unit of the hardware cutoff ramps:
+/// STMATE.SYS rewrites the live cutoff every 2.56 ms.
+const OS_TICK_HZ: f32 = 390.625;
 
 /// Harmonic envelope speed: approach coefficient per chip frame = `float(rate) / 2^this`.
 const HARM_ENV_LOG2_SCALE: f32 = 20.0;
@@ -51,8 +59,9 @@ struct IfftTables {
     dcf_cutoff_lut: [f32; 256],
     /// Precomputed 128-entry K015-FP DCA gain LUT
     dca_gain_lut: [f32; 128],
-    /// DCF order: 2 (one SVF) or 4 (two cascaded SVFs; resonance on the second)
-    dcf_poles: u8,
+    /// Q and linear gain of one DCF stage per 2-bit code
+    dcf_q: [f32; 4],
+    dcf_level: [f32; 4],
     /// Formant band position = (K018 key/bias index + 12*log2(h)) * ff_band_per_st + ff_band_offset
     ff_band_per_st: f32,
     ff_band_offset: f32,
@@ -101,12 +110,23 @@ impl IfftTables {
         }
         let ff_mod_bands = env_f("K5000_FF_MOD", FF_MOD_BANDS);
         let lo = env_f("K5000_DCF_LO", DCF_LO_HZ);
-        let hi = env_f("K5000_DCF_HI", lo * (255.0 / DCF_STEPS_PER_OCTAVE).exp2());
+        let steps = env_f("K5000_DCF_STEPS", DCF_STEPS_PER_OCTAVE);
         for (i, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
-            let cut_norm = (i as f32) / 255.0;
-            *slot = lo * (hi / lo).powf(cut_norm);
+            *slot = lo * (i as f32 / steps).exp2();
         }
-        let dcf_poles = env_f("K5000_DCF_POLES", DCF_POLES as f32) as u8;
+        // Calibration aids: comma-separated per-code tables
+        let env_4 = |k: &str, d: [f32; 4]| {
+            let mut t = d;
+            if let Ok(v) = std::env::var(k) {
+                for (slot, x) in t.iter_mut().zip(v.split(',')) {
+                    *slot = x.trim().parse().unwrap_or(*slot);
+                }
+            }
+            t
+        };
+        let dcf_q = env_4("K5000_DCF_Q", DCF_STAGE_Q);
+        let dcf_level =
+            env_4("K5000_DCF_LEVEL", DCF_STAGE_LEVEL_DB).map(|db| 10.0f32.powf(db / 20.0));
         let ff_band_per_st = env_f("K5000_FF_BPS", FF_BANDS_PER_SEMITONE);
         let ff_band_offset = env_f("K5000_FF_OFFSET", FF_BAND_OFFSET);
         let ff_flat = std::env::var_os("K5000_FF_FLAT").is_some();
@@ -126,7 +146,8 @@ impl IfftTables {
             ff_mod_bands,
             dcf_cutoff_lut,
             dca_gain_lut,
-            dcf_poles,
+            dcf_q,
+            dcf_level,
             ff_band_per_st,
             ff_band_offset,
             ff_flat,
@@ -373,21 +394,14 @@ pub struct AdditiveVoice {
     // K015-FP real-time smoothed parameters (driven live by FR30 OS!)
     pub dca_gain: f32,
     pub dca_target: f32,
+    /// Cutoff currently applied, in Hz (after ramp, smoothing and LFO).
     pub dcf_cutoff_hz: f32,
-    pub dcf_target_hz: f32,
-    pub dcf_q: f32,
+    /// Smoothed cutoff register value (0..255) and the hardware ramp state.
+    pub dcf_code: f32,
+    pub dcf_ramp: DcfRamp,
     pub dcf_highpass: bool,
-    pub dcf_res_dirty: bool,
-    // Precomputed SVF coefficients (updated every 16 samples to cut tan() cost 16x!)
-    svf_a1: f32,
-    svf_a2: f32,
-    svf_a3: f32,
-    svf_k: f32,
-    svf_flat_coeffs: (f32, f32, f32, f32),
-    pub svf_ic1: f32,
-    pub svf_ic2: f32,
-    pub svf_ic3: f32,
-    pub svf_ic4: f32,
+    /// The two cascaded filter stages (key-on bytes 9 and 10).
+    pub dcf_stage: [DcfStage; 2],
     pub pan_l: f32,
     pub pan_r: f32,
 
@@ -453,10 +467,9 @@ pub struct AdditiveVoice {
     pub lfo_rand: f32,
     /// Current LFO pitch multiplier (applied to the oscillator increment).
     pub lfo_pitch_mul: f64,
-    /// Current LFO cutoff multiplier and DCA multiplier.
-    pub lfo_cut_mul: f32,
+    /// Current LFO cutoff offset (register steps) and DCA multiplier.
+    pub lfo_cut_steps: f32,
     pub lfo_dca_mul: f32,
-    lfo_cut_applied: bool,
 }
 
 impl Default for AdditiveVoice {
@@ -475,26 +488,16 @@ impl Default for AdditiveVoice {
             dca_gain: 0.0,
             dca_target: 0.0,
             dcf_cutoff_hz: 12000.0,
-            dcf_target_hz: 12000.0,
-            dcf_q: 0.707,
+            dcf_code: 255.0,
+            dcf_ramp: DcfRamp::Off,
             dcf_highpass: false,
-            dcf_res_dirty: false,
-            svf_a1: 0.0,
-            svf_a2: 0.0,
-            svf_a3: 0.0,
-            svf_k: 1.414,
-            svf_flat_coeffs: (1.0, 0.0, 0.0, 1.414),
+            dcf_stage: [DcfStage::default(); 2],
             lfo_phase: 0.0,
             lfo_time: 0.0,
             lfo_rand: 0.0,
             lfo_pitch_mul: 1.0,
-            lfo_cut_mul: 1.0,
+            lfo_cut_steps: 0.0,
             lfo_dca_mul: 1.0,
-            lfo_cut_applied: false,
-            svf_ic1: 0.0,
-            svf_ic2: 0.0,
-            svf_ic3: 0.0,
-            svf_ic4: 0.0,
             pan_l: 0.707,
             pan_r: 0.707,
             harm_raw: [0.0; NUM_HARMONICS],
@@ -541,18 +544,90 @@ impl Default for AdditiveVoice {
     }
 }
 
-/// One TPT state-variable filter stage (lowpass, or highpass when `hp`).
-/// Inverse of the OS's resonance split across the two K015-FP DCF stages (see `sync_res_from_k015`).
-fn dcf_res_index(a: u8, b: u8) -> u8 {
-    match (a, b) {
-        (0, 0) => 0,
-        (0, _) => 1,
-        (1, _) => 2,
-        (2, 1) | (2, 0) => 3,
-        (2, _) => 4,
-        (3, 0) | (3, 1) => 5,
-        (3, 2) => 6,
-        _ => 7,
+/// Hardware cutoff ramp for attacks (and first decays) too fast for the OS envelope service.
+/// Key-on bytes: 11 = start, 12/13 = rate/target of the attack, 14/15 = rate/target of decay 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DcfRamp {
+    /// Cutoff follows the live register (voice byte 3).
+    Off,
+    /// Fraction covered of the attack or decay-1 segment.
+    Attack(f32),
+    Decay1(f32),
+}
+
+/// Fraction of a cutoff ramp covered per OS tick: rates are 3-bit-exponent, 5-bit-mantissa
+/// minifloats, and `float(rate) * ticks` is 4096 in the OS's rate table 0x17A97E, whatever the
+/// distance between start and target.
+fn k015_ramp_per_tick(rate: u8) -> f32 {
+    k018_float(u32::from(rate), 5) as f32 * (1.0 / 4096.0)
+}
+
+/// One K015-FP filter stage: a TPT state-variable filter with its own resonance and level.
+#[derive(Clone, Copy, Debug)]
+pub struct DcfStage {
+    pub bypass: bool,
+    pub highpass: bool,
+    pub q: f32,
+    pub gain: f32,
+    ic1: f32,
+    ic2: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+}
+
+impl Default for DcfStage {
+    fn default() -> Self {
+        Self {
+            bypass: false,
+            highpass: false,
+            q: std::f32::consts::FRAC_1_SQRT_2,
+            gain: 1.0,
+            ic1: 0.0,
+            ic2: 0.0,
+            a1: 1.0,
+            a2: 0.0,
+            a3: 0.0,
+        }
+    }
+}
+
+impl DcfStage {
+    /// Decode a stage byte: bits 0..1 resonance, 2..3 level, 5 bypass, 7 highpass.
+    /// Bit 6 (first stage only) enables the cutoff ramp and is handled by the voice.
+    fn from_register(byte: u8, tables: &IfftTables) -> Self {
+        Self {
+            bypass: (byte & 0x20) != 0,
+            highpass: (byte & 0x80) != 0,
+            q: tables.dcf_q[usize::from(byte & 3)],
+            gain: tables.dcf_level[usize::from((byte >> 2) & 3)],
+            ..Self::default()
+        }
+    }
+
+    /// `g` = tan(pi * cutoff / sample rate)
+    fn set_cutoff(&mut self, g: f32) {
+        self.a1 = 1.0 / (1.0 + g * (g + 1.0 / self.q));
+        self.a2 = g * self.a1;
+        self.a3 = g * self.a2;
+    }
+
+    #[inline(always)]
+    fn process(&mut self, x: f32) -> f32 {
+        if self.bypass {
+            return x;
+        }
+        let x = x * self.gain;
+        let v3 = x - self.ic2;
+        let v1 = self.a1 * self.ic1 + self.a2 * v3;
+        let v2 = self.ic2 + self.a2 * self.ic1 + self.a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        if self.highpass {
+            x - v1 / self.q - v2
+        } else {
+            v2
+        }
     }
 }
 
@@ -565,47 +640,69 @@ pub fn k015_lfo_hz(speed: u8) -> f32 {
 /// Cents of vibrato per unit of the K015-FP LFO pitch-depth byte (measured: byte 11..13 -> ~±10 c triangle).
 const LFO_CENTS_PER_UNIT: f32 = 0.85;
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn svf_stage(
-    x: f32,
-    ic1: &mut f32,
-    ic2: &mut f32,
-    a1: f32,
-    a2: f32,
-    a3: f32,
-    k: f32,
-    hp: bool,
-) -> f32 {
-    let v3 = x - *ic2;
-    let v1 = a1 * *ic1 + a2 * v3;
-    let v2 = *ic2 + a2 * *ic1 + a3 * v3;
-    *ic1 = 2.0 * v1 - *ic1;
-    *ic2 = 2.0 * v2 - *ic2;
-    if hp {
-        x - k * v1 - v2
-    } else {
-        v2
-    }
-}
-
 impl AdditiveVoice {
-    #[inline]
-    fn update_svf_coeffs(&mut self, sr: f32) {
-        let fc = self.dcf_cutoff_hz.clamp(35.0, sr * 0.42);
-        let q = self.dcf_q.clamp(0.707, 7.5);
-        let g = (PI * fc / sr).tan();
-        let k = 1.0 / q;
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        self.svf_a1 = a1;
-        self.svf_a2 = a2;
-        self.svf_a3 = a3;
-        self.svf_k = k;
-        let kb = std::f32::consts::SQRT_2;
-        let b1 = 1.0 / (1.0 + g * (g + kb));
-        self.svf_flat_coeffs = (b1, g * b1, g * g * b1, kb);
+    /// Load both filter stages and the cutoff ramp from the key-on bytes.
+    fn start_dcf(&mut self, sr: f32, tables: &IfftTables) {
+        let ko = &self.k015_keyon;
+        self.dcf_stage = [ko[9], ko[10]].map(|b| DcfStage::from_register(b, tables));
+        self.dcf_highpass = self.dcf_stage[0].highpass;
+        (self.dcf_ramp, self.dcf_code) = if (ko[9] & 0x40) != 0 {
+            (DcfRamp::Attack(0.0), f32::from(ko[11]))
+        } else {
+            (DcfRamp::Off, f32::from(self.k015_voice[3]))
+        };
+        self.dcf_cutoff_hz = f32::NAN; // new stages: force a coefficient update
+        self.update_dcf_coeffs(sr, tables);
+    }
+
+    /// Advance the cutoff by `n` samples: hardware ramp, or smoothing towards the live register.
+    fn advance_dcf(&mut self, n: usize, smooth: f32, sr: f32, tables: &IfftTables) {
+        let ticks = n as f32 * OS_TICK_HZ / sr;
+        let ko = &self.k015_keyon;
+        let lerp = |a: u8, b: u8, t: f32| f32::from(a) + (f32::from(b) - f32::from(a)) * t;
+        match self.dcf_ramp {
+            DcfRamp::Attack(p) => {
+                let p = p + k015_ramp_per_tick(ko[12]) * ticks;
+                self.dcf_code = lerp(ko[11], ko[13], p.min(1.0));
+                self.dcf_ramp = if p < 1.0 {
+                    DcfRamp::Attack(p)
+                } else {
+                    DcfRamp::Decay1(0.0)
+                };
+            }
+            DcfRamp::Decay1(p) => {
+                let p = p + k015_ramp_per_tick(ko[14]) * ticks;
+                self.dcf_code = lerp(ko[13], ko[15], p.min(1.0));
+                self.dcf_ramp = if p < 1.0 {
+                    DcfRamp::Decay1(p)
+                } else {
+                    DcfRamp::Off
+                };
+            }
+            DcfRamp::Off => {
+                let live = f32::from(self.k015_voice[3]);
+                self.dcf_code += (live - self.dcf_code) * smooth;
+            }
+        }
+        self.update_dcf_coeffs(sr, tables);
+    }
+
+    fn update_dcf_coeffs(&mut self, sr: f32, tables: &IfftTables) {
+        let code = (self.dcf_code + self.lfo_cut_steps).clamp(0.0, 255.0);
+        let i = code as usize;
+        let (a, b) = (
+            tables.dcf_cutoff_lut[i],
+            tables.dcf_cutoff_lut[(i + 1).min(255)],
+        );
+        let hz = a + (b - a) * code.fract();
+        if hz == self.dcf_cutoff_hz {
+            return;
+        }
+        self.dcf_cutoff_hz = hz;
+        let g = (PI * hz.clamp(20.0, sr * 0.45) / sr).tan();
+        for stage in &mut self.dcf_stage {
+            stage.set_cutoff(g);
+        }
     }
 
     /// Advance the K015-FP hardware LFO by `dt` seconds and refresh its pitch/cutoff/DCA multipliers.
@@ -618,7 +715,7 @@ impl AdditiveVoice {
         self.lfo_time += dt;
         if pitch_dep == 0.0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0 {
             self.lfo_pitch_mul = 1.0;
-            self.lfo_cut_mul = 1.0;
+            self.lfo_cut_steps = 0.0;
             self.lfo_dca_mul = 1.0;
             return;
         }
@@ -660,7 +757,7 @@ impl AdditiveVoice {
         let lg = l * g;
         self.lfo_pitch_mul = ((pitch_dep * LFO_CENTS_PER_UNIT * lg / 1200.0) as f64).exp2();
         // DCF depth in cutoff-byte steps (36 steps per octave).
-        self.lfo_cut_mul = (dcf_dep * lg / DCF_STEPS_PER_OCTAVE).exp2();
+        self.lfo_cut_steps = dcf_dep * lg;
         let dca_dep = (dca_raw & 0x3F) as f32 / 32.0;
         let dca_l = if (dca_raw & 0x80) != 0 { -lg } else { lg };
         self.lfo_dca_mul = 1.0 - dca_dep.min(1.0) * 0.5 * (1.0 - dca_l);
@@ -682,24 +779,8 @@ impl AdditiveVoice {
     }
 
     #[inline]
-    fn sync_res_from_k015(&mut self) {
-        self.dcf_highpass = (self.k015_keyon[9] & 0x80) != 0;
-        // Key-on bytes 9/10 are the two cascaded DCF stages; bits 0..1 of each carry a 2-bit Q.
-        // The OS splits patch resonance 0..7 as (0,0)(0,1)(1,1)(2,1)(2,2)(3,1)(3,2)(3,3).
-        let res = dcf_res_index(self.k015_keyon[9] & 3, self.k015_keyon[10] & 3);
-        let res_norm = res as f32 * (1.0 / 7.0);
-        let new_q = 0.707 + res_norm * res_norm * 4.8;
-        if (new_q - self.dcf_q).abs() > 0.005 {
-            self.dcf_q = new_q;
-            self.dcf_res_dirty = true;
-        }
-    }
-
-    #[inline]
     fn sync_from_k015(&mut self, sr: f64, tables: &IfftTables) {
         self.sync_pitch_from_k015(sr);
-        self.dcf_target_hz = tables.dcf_cutoff_lut[self.k015_voice[3] as usize];
-        self.sync_res_from_k015();
         self.dca_target = tables.dca_gain_lut[(self.k015_voice[5] & 0x7F) as usize];
     }
 
@@ -1113,14 +1194,9 @@ impl K5000Synth {
                 voice.silent_samples = 0;
                 voice.lfo_phase = 0.0;
                 voice.lfo_time = 0.0;
-                voice.svf_ic1 = 0.0;
-                voice.svf_ic2 = 0.0;
-                voice.svf_ic3 = 0.0;
-                voice.svf_ic4 = 0.0;
                 voice.dca_gain = 0.0; // smooth 1 ms fade-in
                 voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
-                voice.dcf_cutoff_hz = voice.dcf_target_hz;
-                voice.update_svf_coeffs(self.sample_rate);
+                voice.start_dcf(self.sample_rate, &self.ifft);
                 voice.sync_pan_from_k015();
                 if voice.active {
                     self.active_mask |= 1u64 << v;
@@ -1135,7 +1211,7 @@ impl K5000Synth {
                         chip_v,
                         voice.freq_hz,
                         voice.k015_voice[5],
-                        voice.dcf_target_hz,
+                        voice.dcf_cutoff_hz,
                         voice.pcm_addr,
                         voice.pcm_len,
                         voice.pcm_loop,
@@ -1161,10 +1237,6 @@ impl K5000Synth {
         voice.lfo_phase = 0.0;
         voice.lfo_time = 0.0;
         voice.phase = 0.0;
-        voice.svf_ic1 = 0.0;
-        voice.svf_ic2 = 0.0;
-        voice.svf_ic3 = 0.0;
-        voice.svf_ic4 = 0.0;
         self.active_mask |= 1u64 << v;
 
         // Snapshot K018-FP per-voice control registers (`0x800000 + r*0x40 + v*2`)
@@ -1177,8 +1249,7 @@ impl K5000Synth {
 
         voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
         voice.dca_gain = 0.0; // smooth 1 ms fade-in
-        voice.dcf_cutoff_hz = voice.dcf_target_hz;
-        voice.update_svf_coeffs(self.sample_rate);
+        voice.start_dcf(self.sample_rate, &self.ifft);
         voice.load_k018_state(k018_ram, self.sample_rate, &self.ifft);
         voice.sync_pan_from_k015();
 
@@ -1188,8 +1259,8 @@ impl K5000Synth {
                 v,
                 voice.freq_hz,
                 voice.k015_voice[5],
-                voice.dcf_target_hz,
-                voice.dcf_q,
+                voice.dcf_cutoff_hz,
+                voice.dcf_stage[0].q,
                 voice.max_active_harm,
                 voice.ff_mod_depth,
                 voice.ff_bias_base,
@@ -1218,7 +1289,6 @@ impl K5000Synth {
         }
         match reg {
             0 | 1 => voice.sync_pitch_from_k015(self.sample_rate as f64),
-            3 => voice.dcf_target_hz = self.ifft.dcf_cutoff_lut[val as usize],
             5 => voice.dca_target = self.ifft.dca_gain_lut[(val & 0x7F) as usize],
             _ => {}
         }
@@ -1345,39 +1415,8 @@ impl K5000Synth {
 
                 let voice = &mut self.voices[v];
                 voice.tick_lfo(n as f32 / sr);
-                let lfo_cut_active = voice.lfo_cut_mul != 1.0;
-
-                // Update SVF coefficients when cutoff OR live resonance moved (or the LFO sweeps it)
-                let cut_diff = voice.dcf_target_hz - voice.dcf_cutoff_hz;
-                if cut_diff.abs() > 0.25
-                    || voice.dcf_res_dirty
-                    || voice.age_samples == 0
-                    || lfo_cut_active
-                    || voice.lfo_cut_applied
-                {
-                    voice.dcf_cutoff_hz += cut_diff * cut_alpha;
-                    voice.dcf_res_dirty = false;
-                    let base = voice.dcf_cutoff_hz;
-                    voice.dcf_cutoff_hz = base * voice.lfo_cut_mul;
-                    voice.update_svf_coeffs(sr);
-                    voice.dcf_cutoff_hz = base;
-                    voice.lfo_cut_applied = lfo_cut_active;
-                }
-
-                let a1 = voice.svf_a1;
-                let a2 = voice.svf_a2;
-                let a3 = voice.svf_a3;
-                let svf_k = voice.svf_k;
-                // Pre-stage of the 4-pole mode: same cutoff, Butterworth damping
-                let (a1b, a2b, a3b, kb) = voice.svf_flat_coeffs;
-                let is_hp = voice.dcf_highpass;
-                // Resonant passband gain compensation so high-Q DCF sweeps never overload the summing bus
-                let svf_in_gain = 1.0 / (1.0 + (voice.dcf_q - 0.707).max(0.0) * 0.45);
-                let mut ic1 = voice.svf_ic1;
-                let mut ic2 = voice.svf_ic2;
-                let mut ic3 = voice.svf_ic3;
-                let mut ic4 = voice.svf_ic4;
-                let four_pole = self.ifft.dcf_poles >= 4;
+                voice.advance_dcf(n, cut_alpha, sr, &self.ifft);
+                let [mut stage1, mut stage2] = voice.dcf_stage;
                 let mut dca = voice.dca_gain;
                 let dca_tgt = voice.dca_target * voice.lfo_dca_mul;
                 let pan_l = voice.pan_l;
@@ -1411,7 +1450,7 @@ impl K5000Synth {
                             phase = phase.rem_euclid(IFFT_SIZE as f64);
                         }
 
-                        let mut raw_sample = (s_prev + (s_curr - s_prev) * xfade) * svf_in_gain;
+                        let mut raw_sample = s_prev + (s_curr - s_prev) * xfade;
                         if is_am_car_role {
                             raw_sample = if has_am_mod {
                                 raw_sample * am_mod_buf[i] * 2.5
@@ -1421,11 +1460,7 @@ impl K5000Synth {
                         }
 
                         // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
-                        let mut filt = raw_sample;
-                        if four_pole {
-                            filt = svf_stage(filt, &mut ic3, &mut ic4, a1b, a2b, a3b, kb, is_hp);
-                        }
-                        filt = svf_stage(filt, &mut ic1, &mut ic2, a1, a2, a3, svf_k, is_hp);
+                        let filt = stage2.process(stage1.process(raw_sample));
 
                         // K015-FP DCA & stereo pan (or AM modulator tap)
                         dca += (dca_tgt - dca) * 0.015;
@@ -1466,13 +1501,13 @@ impl K5000Synth {
                                 let frac = (pos - (p0 as f64)) as f32;
                                 let s0 = (rom[base + p0] as f32) * (1.0 / 32768.0);
                                 let s1 = (rom[base + p1] as f32) * (1.0 / 32768.0);
-                                (s0 + (s1 - s0) * frac) * svf_in_gain
+                                s0 + (s1 - s0) * frac
                             } else if pos < len_f - 1.0 {
                                 let p0 = pos as usize;
                                 let frac = (pos - (p0 as f64)) as f32;
                                 let s0 = (rom[base + p0] as f32) * (1.0 / 32768.0);
                                 let s1 = (rom[base + p0 + 1] as f32) * (1.0 / 32768.0);
-                                (s0 + (s1 - s0) * frac) * svf_in_gain
+                                s0 + (s1 - s0) * frac
                             } else {
                                 0.0
                             }
@@ -1489,11 +1524,7 @@ impl K5000Synth {
                             };
                         }
 
-                        let mut filt = raw_sample;
-                        if four_pole {
-                            filt = svf_stage(filt, &mut ic3, &mut ic4, a1b, a2b, a3b, kb, is_hp);
-                        }
-                        filt = svf_stage(filt, &mut ic1, &mut ic2, a1, a2, a3, svf_k, is_hp);
+                        let filt = stage2.process(stage1.process(raw_sample));
 
                         dca += (dca_tgt - dca) * 0.015;
                         let s = filt * dca;
@@ -1517,10 +1548,7 @@ impl K5000Synth {
                     am_mod_voice = v;
                 }
 
-                voice.svf_ic1 = ic1;
-                voice.svf_ic2 = ic2;
-                voice.svf_ic3 = ic3;
-                voice.svf_ic4 = ic4;
+                voice.dcf_stage = [stage1, stage2];
                 voice.dca_gain = dca;
                 voice.last_l = last_l;
                 voice.last_r = last_r;
@@ -1703,15 +1731,61 @@ mod tests {
     }
 
     #[test]
+    fn dcf_stage_bytes_decode_resonance_level_bypass_and_mode() {
+        let t = IfftTables::new(44_100.0);
+        let s = DcfStage::from_register(0x80 | (2 << 2) | 3, &t);
+        assert!(s.highpass && !s.bypass);
+        assert_eq!((s.q, s.gain), (t.dcf_q[3], t.dcf_level[2]));
+        // Bit 6 only starts the cutoff ramp; it must not change the stage itself.
+        let r = DcfStage::from_register(0x40, &t);
+        assert!(!r.highpass && !r.bypass && r.q == t.dcf_q[0] && r.gain == t.dcf_level[0]);
+        // Bit 5: the OS sets it on both stages when the patch's filter is switched off.
+        let mut b = DcfStage::from_register(0x2F, &t);
+        b.set_cutoff(0.001);
+        assert_eq!(b.process(0.5), 0.5);
+    }
+
+    #[test]
+    fn dcf_ramp_takes_the_os_attack_time_for_any_depth() {
+        let t = IfftTables::new(44_100.0);
+        // Rate codes of OS table 0x17A97E for 1, 2 and 3 envelope ticks.
+        for (rate, ticks) in [(255u8, 1.0f32), (223, 2.0), (201, 3.0)] {
+            for start in [0u8, 150] {
+                let mut v = AdditiveVoice::default();
+                v.k015_keyon[9] = 0x40;
+                v.k015_keyon[11..16].copy_from_slice(&[start, rate, 200, 255, 90]);
+                v.k015_voice[3] = 90;
+                v.start_dcf(44_100.0, &t);
+                assert_eq!(v.dcf_code, f32::from(start));
+                let mut n = 0;
+                while matches!(v.dcf_ramp, DcfRamp::Attack(_)) {
+                    v.advance_dcf(1, 0.01, 44_100.0, &t);
+                    n += 1;
+                }
+                assert_eq!(v.dcf_code, 200.0);
+                let got = n as f32 / 44_100.0 * OS_TICK_HZ;
+                assert!(
+                    (got / ticks - 1.0).abs() < 0.06,
+                    "{got} ticks, want {ticks}"
+                );
+                while v.dcf_ramp != DcfRamp::Off {
+                    v.advance_dcf(1, 0.01, 44_100.0, &t);
+                }
+                assert_eq!(v.dcf_code, 90.0);
+            }
+        }
+    }
+
+    #[test]
     fn live_k015_lfo_depth_write_drives_vibrato_not_resonance_and_am_mod_never_leaks() {
         let mut synth = K5000Synth::new(44_100.0);
         // Voice byte 2 is the hardware LFO pitch depth (decoded from STMATE.SYS), not resonance.
         synth.voices[0].active = true;
         synth.voices[0].k015_keyon[0x15] = 1; // triangle
         synth.voices[0].k015_voice[4] = 90; // speed
-        let q_before = synth.voices[0].dcf_q;
+        let q_before = synth.voices[0].dcf_stage[0].q;
         synth.on_k015_voice_write(0, 2, 40);
-        assert_eq!(synth.voices[0].dcf_q, q_before);
+        assert_eq!(synth.voices[0].dcf_stage[0].q, q_before);
         let mut peak = 1.0f64;
         for _ in 0..200 {
             synth.voices[0].tick_lfo(0.005);

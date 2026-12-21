@@ -276,7 +276,7 @@ fn main() {
                 eprintln!(
                     "snap v{i} add {} f {:.1} cut {} res {} k9 {:02x} k10 {:02x} hp {} fc {:.0} q {:.2} dca {:.4} h17+ {:.1}dB",
                     v.is_additive as u8, v.freq_hz, v.k015_voice[3], v.k015_voice[2], v.k015_keyon[9],
-                    v.k015_keyon[10], v.dcf_highpass as u8, v.dcf_cutoff_hz, v.dcf_q, v.dca_gain,
+                    v.k015_keyon[10], v.dcf_highpass as u8, v.dcf_cutoff_hz, v.dcf_stage[0].q, v.dca_gain,
                     10.0 * (top / all).log10()
                 );
                 let mut idx: Vec<usize> = (0..v.dbg_shaped.len()).collect();

@@ -6,7 +6,7 @@ It emulates the hardware, not a modelled substitute. Kawai's own OS v4.03 firmwa
 
 - the **Fujitsu MB91101 (FR30)** 32-bit RISC CPU that runs the OS, MIDI, SysEx, envelopes and patch management;
 - the **Kawai K018-FP** additive ASIC (128 KiB RAM, 256-point Radix-2 IFFT, 64 harmonics × 4-stage envelopes, hardware Morph Mode, 128-band Formant Filter);
-- the **Kawai K015-FP (×2)** 32-voice tone generator, resonant 12 dB/oct DCF, DCA and 16-bit PCM sample ROM reader;
+- the **Kawai K015-FP (×2)** 32-voice tone generator, two-stage resonant 24 dB/oct DCF, DCA and 16-bit PCM sample ROM reader;
 - the **Panasonic MN19412A (×3)** bit-banged I2C capture driving the effects, reverb and 7-band graphic EQ rack (bypassable for dry K018/K015 silicon output).
 
 Every edit in the plugin sends real Kawai K5000 SysEx (`F0 40 00 10 00 0A … F7`) into the running FR30 OS. One instance runs at around 16–20× real time on a single Apple Silicon core.
