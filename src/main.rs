@@ -567,7 +567,69 @@ fn main() {
         bus.sync_fx();
         bus.synth.trace = env::var_os("K5000_TRACE").is_some();
         let events = vec![note_on(0.0, 0, note, vel), note_off(hold, 0, note)];
-        let (samples, _) = render_sequence(&mut cpu, &mut bus, &events, total, false);
+        // Optional analysis snapshot: K5000_SNAPSHOT=<seconds> writes `<out.wav>.voices.txt` with
+        // each active voice's pitch, K015 DCF/DCA bytes and pre-DCF K018 line spectrum.
+        let snap_t = env::var("K5000_SNAPSHOT")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok());
+        let (samples, _) = if let Some(t) = snap_t.filter(|&t| t < total) {
+            let (mut a, _) = render_sequence(&mut cpu, &mut bus, &events, t, false);
+            let mut txt = String::new();
+            for (i, v) in bus.synth.voices.iter().enumerate() {
+                if !v.active {
+                    continue;
+                }
+                txt.push_str(&format!(
+                    "voice {} add {} freq {:.4} dca {:.6} cut {} res {} keyon9 {} keyon10 {} hp {} pan {:.4} {:.4} am {:?} spec",
+                    i,
+                    v.is_additive as u8,
+                    v.freq_hz,
+                    v.dca_gain,
+                    v.k015_voice[3],
+                    v.k015_voice[2],
+                    v.k015_keyon[9],
+                    v.k015_keyon[10],
+                    v.dcf_highpass as u8,
+                    v.pan_l,
+                    v.pan_r,
+                    v.am_role
+                ));
+                for &x in &v.dbg_shaped {
+                    txt.push_str(&format!(" {x:.6e}"));
+                }
+                if v.is_additive {
+                    let r = &v.k018_regs;
+                    let ram = &bus.k018_ram[..];
+                    let page = |pg: usize| -> String {
+                        (0..64)
+                            .map(|h| format!("{:02x}", ram[pg * 0x80 + h * 2]))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    txt.push_str(&format!(
+                        " regs {:04x?} soft {} loud {}",
+                        r,
+                        page((r[0] & 0xFF) as usize),
+                        page((r[0] >> 8) as usize)
+                    ));
+                }
+                txt.push('\n');
+            }
+            fs::write(format!("{out_wav}.voices.txt"), txt).expect("write snapshot");
+            let rest: Vec<MidiEvent> = events
+                .iter()
+                .filter(|e| e.time_sec > t)
+                .map(|e| MidiEvent {
+                    time_sec: e.time_sec - t,
+                    bytes: e.bytes.clone(),
+                })
+                .collect();
+            let (b, p) = render_sequence(&mut cpu, &mut bus, &rest, total - t, false);
+            a.extend_from_slice(&b);
+            (a, p)
+        } else {
+            render_sequence(&mut cpu, &mut bus, &events, total, false)
+        };
         write_wav_stereo_16(Path::new(out_wav), SAMPLE_RATE, &samples).expect("write wav");
         let (peak, rms_db, _) = audio_stats(&samples);
         println!(

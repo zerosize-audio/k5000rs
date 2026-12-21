@@ -20,6 +20,11 @@ pub const IFFT_HOP: usize = 64;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
 const K018_SUM_SCALE: f32 = 0.30;
 
+/// K015-FP DCF cutoff byte range (exponential byte -> Hz map) and filter order.
+const DCF_LO_HZ: f32 = 50.0;
+const DCF_HI_HZ: f32 = 18000.0;
+const DCF_POLES: u8 = 2;
+
 /// Exact 64-entry piecewise-exponential amplitude LUT from STMATE.SYS @ 0x001999FC!
 const K018_EXP_LUT: [u16; 64] = [
     0x0000, 0x0020, 0x0040, 0x0060, 0x0080, 0x00a0, 0x00c0, 0x00e0, 0x0100, 0x0120, 0x0140, 0x0160,
@@ -43,6 +48,8 @@ struct IfftTables {
     dcf_cutoff_lut: [f32; 256],
     /// Precomputed 128-entry K015-FP DCA gain LUT
     dca_gain_lut: [f32; 128],
+    /// DCF order: 2 (one SVF) or 4 (two cascaded SVFs; resonance on the second)
+    dcf_poles: u8,
 }
 
 impl IfftTables {
@@ -77,10 +84,21 @@ impl IfftTables {
             *slot = k018_rate9_to_frame_coeff(r as u16, sample_rate);
         }
         let mut dcf_cutoff_lut = [0.0f32; 256];
+        let env_f = |k: &str, d: f32| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(d)
+        };
+        let (lo, hi) = (
+            env_f("K5000_DCF_LO", DCF_LO_HZ),
+            env_f("K5000_DCF_HI", DCF_HI_HZ),
+        );
         for (i, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
             let cut_norm = (i as f32) / 255.0;
-            *slot = 50.0 * (18000.0f32 / 50.0).powf(cut_norm);
+            *slot = lo * (hi / lo).powf(cut_norm);
         }
+        let dcf_poles = env_f("K5000_DCF_POLES", DCF_POLES as f32) as u8;
         let mut dca_gain_lut = [0.0f32; 128];
         dca_gain_lut[0] = 0.0;
         for (i, slot) in dca_gain_lut.iter_mut().enumerate().skip(1) {
@@ -96,6 +114,7 @@ impl IfftTables {
             rate9_lut,
             dcf_cutoff_lut,
             dca_gain_lut,
+            dcf_poles,
         }
     }
 
@@ -312,8 +331,11 @@ pub struct AdditiveVoice {
     svf_a2: f32,
     svf_a3: f32,
     svf_k: f32,
+    svf_flat_coeffs: (f32, f32, f32, f32),
     pub svf_ic1: f32,
     pub svf_ic2: f32,
+    pub svf_ic3: f32,
+    pub svf_ic4: f32,
     pub pan_l: f32,
     pub pan_r: f32,
 
@@ -335,6 +357,8 @@ pub struct AdditiveVoice {
     pub last_ff_bias: f32,
     pub last_ifft_freq_hz: f64,
     pub env_settled: bool,
+    /// Last pre-DCF K018 line spectrum (per-harmonic amplitude), for analysis tools.
+    pub dbg_shaped: [f32; NUM_HARMONICS],
 
     // K018-FP 128-Band Formant Filter + Modulation (Hardware LFO Tri/Saw, 4-stage Env, or CPU reg5)
     pub ff_table: [f32; 128], // 0.0..1.0 gain per formant band
@@ -397,8 +421,11 @@ impl Default for AdditiveVoice {
             svf_a2: 0.0,
             svf_a3: 0.0,
             svf_k: 1.414,
+            svf_flat_coeffs: (1.0, 0.0, 0.0, 1.414),
             svf_ic1: 0.0,
             svf_ic2: 0.0,
+            svf_ic3: 0.0,
+            svf_ic4: 0.0,
             pan_l: 0.707,
             pan_r: 0.707,
             harm_raw: [0.0; NUM_HARMONICS],
@@ -418,6 +445,7 @@ impl Default for AdditiveVoice {
             last_ff_bias: -999.0,
             last_ifft_freq_hz: 0.0,
             env_settled: false,
+            dbg_shaped: [0.0; NUM_HARMONICS],
             ff_table: [1.0; 128],
             ff_bias_base: 64.0,
             ff_mod_mode: FfModMode::CpuDriven,
@@ -448,6 +476,31 @@ impl Default for AdditiveVoice {
     }
 }
 
+/// One TPT state-variable filter stage (lowpass, or highpass when `hp`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn svf_stage(
+    x: f32,
+    ic1: &mut f32,
+    ic2: &mut f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    k: f32,
+    hp: bool,
+) -> f32 {
+    let v3 = x - *ic2;
+    let v1 = a1 * *ic1 + a2 * v3;
+    let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+    *ic1 = 2.0 * v1 - *ic1;
+    *ic2 = 2.0 * v2 - *ic2;
+    if hp {
+        x - k * v1 - v2
+    } else {
+        v2
+    }
+}
+
 impl AdditiveVoice {
     #[inline]
     fn update_svf_coeffs(&mut self, sr: f32) {
@@ -462,6 +515,9 @@ impl AdditiveVoice {
         self.svf_a2 = a2;
         self.svf_a3 = a3;
         self.svf_k = k;
+        let kb = std::f32::consts::SQRT_2;
+        let b1 = 1.0 / (1.0 + g * (g + kb));
+        self.svf_flat_coeffs = (b1, g * b1, g * g * b1, kb);
     }
 
     #[inline]
@@ -884,6 +940,7 @@ impl AdditiveVoice {
         }
 
         self.env_settled = all_settled;
+        self.dbg_shaped = shaped;
 
         if active_h > 0 {
             ifft.synthesize_frame(&shaped, active_h, &mut self.frame_curr);
@@ -1064,6 +1121,8 @@ impl K5000Synth {
                 voice.silent_samples = 0;
                 voice.svf_ic1 = 0.0;
                 voice.svf_ic2 = 0.0;
+                voice.svf_ic3 = 0.0;
+                voice.svf_ic4 = 0.0;
                 voice.dca_gain = 0.0; // smooth 1 ms fade-in
                 voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
                 voice.dcf_cutoff_hz = voice.dcf_target_hz;
@@ -1108,6 +1167,8 @@ impl K5000Synth {
         voice.phase = 0.0;
         voice.svf_ic1 = 0.0;
         voice.svf_ic2 = 0.0;
+        voice.svf_ic3 = 0.0;
+        voice.svf_ic4 = 0.0;
         self.active_mask |= 1u64 << v;
 
         // Snapshot K018-FP per-voice control registers (`0x800000 + r*0x40 + v*2`)
@@ -1309,11 +1370,16 @@ impl K5000Synth {
                 let a2 = voice.svf_a2;
                 let a3 = voice.svf_a3;
                 let svf_k = voice.svf_k;
+                // Pre-stage of the 4-pole mode: same cutoff, Butterworth damping
+                let (a1b, a2b, a3b, kb) = voice.svf_flat_coeffs;
                 let is_hp = voice.dcf_highpass;
                 // Resonant passband gain compensation so high-Q DCF sweeps never overload the summing bus
                 let svf_in_gain = 1.0 / (1.0 + (voice.dcf_q - 0.707).max(0.0) * 0.45);
                 let mut ic1 = voice.svf_ic1;
                 let mut ic2 = voice.svf_ic2;
+                let mut ic3 = voice.svf_ic3;
+                let mut ic4 = voice.svf_ic4;
+                let four_pole = self.ifft.dcf_poles >= 4;
                 let mut dca = voice.dca_gain;
                 let dca_tgt = voice.dca_target;
                 let pan_l = voice.pan_l;
@@ -1357,16 +1423,11 @@ impl K5000Synth {
                         }
 
                         // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
-                        let v3 = raw_sample - ic2;
-                        let v1 = a1 * ic1 + a2 * v3;
-                        let v2 = ic2 + a2 * ic1 + a3 * v3;
-                        ic1 = 2.0 * v1 - ic1;
-                        ic2 = 2.0 * v2 - ic2;
-                        let filt = if is_hp {
-                            raw_sample - svf_k * v1 - v2
-                        } else {
-                            v2
-                        };
+                        let mut filt = raw_sample;
+                        if four_pole {
+                            filt = svf_stage(filt, &mut ic3, &mut ic4, a1b, a2b, a3b, kb, is_hp);
+                        }
+                        filt = svf_stage(filt, &mut ic1, &mut ic2, a1, a2, a3, svf_k, is_hp);
 
                         // K015-FP DCA & stereo pan (or AM modulator tap)
                         dca += (dca_tgt - dca) * 0.015;
@@ -1429,16 +1490,11 @@ impl K5000Synth {
                             };
                         }
 
-                        let v3 = raw_sample - ic2;
-                        let v1 = a1 * ic1 + a2 * v3;
-                        let v2 = ic2 + a2 * ic1 + a3 * v3;
-                        ic1 = 2.0 * v1 - ic1;
-                        ic2 = 2.0 * v2 - ic2;
-                        let filt = if is_hp {
-                            raw_sample - svf_k * v1 - v2
-                        } else {
-                            v2
-                        };
+                        let mut filt = raw_sample;
+                        if four_pole {
+                            filt = svf_stage(filt, &mut ic3, &mut ic4, a1b, a2b, a3b, kb, is_hp);
+                        }
+                        filt = svf_stage(filt, &mut ic1, &mut ic2, a1, a2, a3, svf_k, is_hp);
 
                         dca += (dca_tgt - dca) * 0.015;
                         let s = filt * dca;
@@ -1464,6 +1520,8 @@ impl K5000Synth {
 
                 voice.svf_ic1 = ic1;
                 voice.svf_ic2 = ic2;
+                voice.svf_ic3 = ic3;
+                voice.svf_ic4 = ic4;
                 voice.dca_gain = dca;
                 voice.last_l = last_l;
                 voice.last_r = last_r;

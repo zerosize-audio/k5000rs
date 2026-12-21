@@ -23,3 +23,24 @@ k5000-rs --render-note STMATE.SYS note.wav <patch 0..63> <note> <velocity> [hold
 
 The reference demos are polyphonic and include effects, so pick segments with
 `harmseg.py` and check the fundamental with `peaks.py` before comparing harmonics.
+
+## Full-performance A/B renders
+
+Replays every synthmania recording through the emulator with its own patch loaded:
+
+1. `transcribe.py out_dir ref/*.wav`: polyphonic transcription with Spotify basic-pitch
+   (`pip install basic-pitch onnxruntime librosa`, then `pip install --no-deps basic-pitch`
+   if TensorFlow will not install).
+2. `perform.py notes.json events.txt`: drops overtone ghosts and fragments, maps note
+   amplitude to velocity 40..127, and writes the event list `render_patch` reads.
+3. `cargo run --release -p k5000rs-plugin --example render_patch -- STMATE.SYS boot_rom.bin
+   pcm_rom.bin <patch> events.txt out.wav [tail]`, where `<patch>` is `a:<n>` (STMATE Bank A),
+   `sr:K5000SR.SYS:<n>` (Bank A 65..100 only exist in the K5000R OS), or
+   `kaa:<bank.KAA>:<n>` (D bank: `DBANKINT.KAA`; v3.00 A/D: `PowrEbnk.KAA` / `PowrFbnk.KAA`
+   from Kawai's `supplement40r.zip`).
+4. `compare.py jobs.txt out.json`: loudness-matched ref-then-emulator WAVs plus octave-band
+   balance, chroma similarity and envelope correlation. It reads `EMU_DIR` / `AB_DIR` and
+   expects a `jobs.txt` of `<id> <patch> <ref.mp3>` lines.
+
+`K5000_DCF_LO`, `K5000_DCF_HI` (Hz at cutoff byte 0 / 255) and `K5000_DCF_POLES` (2 or 4)
+override the K015 DCF model for calibration runs without rebuilding.

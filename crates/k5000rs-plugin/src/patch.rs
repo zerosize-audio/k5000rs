@@ -1209,18 +1209,24 @@ pub struct BankAEntry {
 /// Extract all 64 Bank A factory patches straight from `STMATE.SYS` (for instant browser display
 /// and complete Additive Kit readback alongside live Work RAM sync).
 pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
-    let mut entries = Vec::with_capacity(64);
     if firmware.len() < 0xE0000 {
-        return entries;
+        return Vec::new();
     }
+    parse_packed_bank(firmware, BANK_A_FW_START, 64)
+}
+
+/// Walk `count` packed Single patches whose first Common block starts at `start` (the Bank A
+/// layout used by `STMATE.SYS`, and by `K5000SR.SYS` at `0xA0E2C` with 100 patches).
+pub fn parse_packed_bank(firmware: &[u8], start: usize, count: usize) -> Vec<BankAEntry> {
+    let mut entries = Vec::with_capacity(count);
 
     // In `STMATE.SYS` Bank A, each Single Patch is stored as:
     //   FX/EQ(40 bytes) IMMEDIATELY BEFORE Common(42 bytes), followed by
     //   Sources(num_src * 86 bytes) + AddKits(num_add * 806 bytes).
     // `BANK_A_FW_START` (0xC0E2C) points to Common of Patch 0 (`PowerK5K`),
     // so Patch 0's 40-byte FX block is at `BANK_A_FW_START - 40`.
-    let mut pos = BANK_A_FW_START;
-    for idx in 0..64u8 {
+    let mut pos = start;
+    for idx in 0..count.min(256) as u8 {
         if pos < 40 || pos + 42 + 86 >= firmware.len() {
             break;
         }
@@ -1284,7 +1290,7 @@ pub fn parse_bank_a_catalog(firmware: &[u8]) -> Vec<BankAEntry> {
             let ok_ascii = firmware[o..o + 4].iter().all(|&b| (32..127).contains(&b));
             ok_ascii && (1..=6).contains(&ns) && mask <= 0x3F && firmware[o + 8] <= 127
         };
-        if idx < 63 && !is_valid_hdr(next) {
+        if (idx as usize) + 1 < count && !is_valid_hdr(next) {
             for delta in 0..256usize {
                 if is_valid_hdr(cur + delta) {
                     next = cur + delta;
