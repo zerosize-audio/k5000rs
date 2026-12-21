@@ -152,6 +152,9 @@ fn main() {
     bus.load_pcm_rom(&pcm_rom);
     bus.synth.enable_fx = env::var_os("K5000_DRY").is_none();
     bus.unmapped_log_on = env::var_os("K5000_UNMAPPED").is_some();
+    if env::var_os("K5000_TALLY").is_some() {
+        bus.chip_tally_on = true;
+    }
     cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
     step(&mut cpu, &mut bus, 25_000_000);
     bus.sync_fx();
@@ -186,6 +189,9 @@ fn main() {
                     "k" => p.add_kits[f[0]].params[f[1]] = f[2] as u8,
                     "s" => p.add_kits[f[0]].soft_harm[f[1]] = f[2] as u8,
                     "l" => p.add_kits[f[0]].loud_harm[f[1]] = f[2] as u8,
+                    "er" => p.add_kits[f[0]].harm_env[f[1]].rate[f[2]] = f[3] as u8,
+                    "el" => p.add_kits[f[0]].harm_env[f[1]].level[f[2]] = f[3] as u8,
+                    "ff" => p.add_kits[f[0]].formant[f[1]] = f[2] as u8,
                     src => p.sources[src.parse::<usize>().unwrap()].raw[f[0]] = f[1] as u8,
                 }
             }
@@ -219,9 +225,6 @@ fn main() {
         bus.sync_fx();
     }
 
-    if env::var_os("K5000_TALLY").is_some() {
-        bus.chip_tally_on = true;
-    }
     if let Some(path) = env::var_os("K5000_DSPDUMP") {
         let mut txt = String::new();
         for (i, d) in bus.mn19412.iter().enumerate() {
