@@ -5,6 +5,7 @@
 //! - Modes:
 //!   - `k5000-rs <STMATE.SYS> <out.wav> [patch 0..63] [--dry] [--boot-rom <path>] [--pcm-rom <path>]`
 //!   - `k5000-rs --render-all <STMATE.SYS> <out_dir> [--dry] [--boot-rom <path>] [--pcm-rom <path>]`
+//!   - `k5000-rs --render-note <STMATE.SYS> <out.wav> <patch> <note> <vel> [hold] [total] [--dry]`
 //!   - `k5000-rs --bench <STMATE.SYS> [--dry] [--boot-rom <path>] [--pcm-rom <path>]`
 //!   - `k5000-rs --build-rom <STMATE.SYS> <out_dir> [--custom-wavs <wav_dir>]`
 
@@ -544,6 +545,40 @@ fn main() {
             dry,
             boot_rom_data.as_deref(),
             pcm_rom_data.as_deref(),
+        );
+        return;
+    }
+    if args.len() >= 2 && args[1] == "--render-note" {
+        // k5000-rs --render-note <STMATE.SYS> <out.wav> <patch> <note> <vel> [hold_sec] [total_sec]
+        let fw_path = args.get(2).map(|s| s.as_str()).unwrap_or("roms/STMATE.SYS");
+        let out_wav = args.get(3).map(|s| s.as_str()).unwrap_or("note.wav");
+        let parse = |i: usize, d: f64| args.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
+        let patch = parse(4, 0.0) as u8;
+        let note = parse(5, 60.0) as u8;
+        let vel = parse(6, 100.0) as u8;
+        let hold = parse(7, 2.0);
+        let total = parse(8, hold + 2.0);
+        let fw = fs::read(fw_path).expect("read firmware");
+        let (mut cpu, mut bus) = boot_os(fw, boot_rom_data.as_deref(), pcm_rom_data.as_deref());
+        bus.synth.enable_fx = !dry;
+        bus.push_midi(&bank_pc(0.0, 0, 100, 0, patch).bytes);
+        step_cpu_cycles(&mut cpu, &mut bus, (CPU_HZ * 0.15) as u64);
+        bus.synth.reset_voices();
+        bus.sync_fx();
+        bus.synth.trace = env::var_os("K5000_TRACE").is_some();
+        let events = vec![note_on(0.0, 0, note, vel), note_off(hold, 0, note)];
+        let (samples, _) = render_sequence(&mut cpu, &mut bus, &events, total, false);
+        write_wav_stereo_16(Path::new(out_wav), SAMPLE_RATE, &samples).expect("write wav");
+        let (peak, rms_db, _) = audio_stats(&samples);
+        println!(
+            "patch {} '{}' note {} vel {} -> {} (peak {:.3}, rms {:.1} dBFS)",
+            patch,
+            K5000FxConfig::patch_name(&bus.work_ram[..]),
+            note,
+            vel,
+            out_wav,
+            peak,
+            rms_db
         );
         return;
     }

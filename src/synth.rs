@@ -17,6 +17,8 @@ pub const IFFT_HALF: usize = IFFT_SIZE / 2; // 128-point real-packed IFFT
 pub const IFFT_MASK: usize = IFFT_SIZE - 1;
 /// Update K018-FP IFFT wavetable frames every 64 audio samples (~1.45 ms at 44.1 kHz)
 pub const IFFT_HOP: usize = 64;
+/// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
+const K018_SUM_SCALE: f32 = 0.30;
 
 /// Exact 64-entry piecewise-exponential amplitude LUT from STMATE.SYS @ 0x001999FC!
 const K018_EXP_LUT: [u16; 64] = [
@@ -200,23 +202,24 @@ fn k018_lvl6_to_amp(lvl6: usize) -> f32 {
     (K018_EXP_LUT[lvl6 & 63] as f32) * (1.0 / 30720.0)
 }
 
-/// Convert K018-FP harmonic level byte (`0x00` = silent, `0xFE` = max, verified on PowerEP/PsycDeli/NemeSys)
-/// to linear amplitude using the exact hardware 0x001999FC LUT (`0x0000..0x7800`).
+/// K018-FP 7-bit harmonic level (0..127) -> linear amplitude.
+///
+/// Measured against hardware recordings of the v4.0x factory patches (Squared, PsycDeli,
+/// Organ X): one level step is ~0.75 dB, i.e. amplitude doubles every 8 steps, exactly the
+/// slope of the 0x001999FC table but indexed by the full 7-bit level (not `level >> 1`,
+/// which halved the dynamic range and made quiet harmonics ~2x too loud in dB).
 #[inline(always)]
-fn k018_level_to_amp(raw: u8) -> f32 {
-    let level = raw >> 1; // 0..127 (0x00 -> 0, 0xFE -> 127)
-    if level == 0 {
+fn k018_level7_to_amp(level: f32) -> f32 {
+    if level <= 0.0 {
         return 0.0;
     }
-    let idx = (level >> 1).min(63) as usize;
-    let v0 = K018_EXP_LUT[idx] as f32;
-    let v1 = K018_EXP_LUT[(idx + 1).min(63)] as f32;
-    let val = if (level & 1) != 0 {
-        0.5 * (v0 + v1)
-    } else {
-        v0
-    };
-    val * (1.0 / 30720.0) // 0x7800 -> 1.0
+    (2.0f32).powf((level.min(127.0) - 127.0) * (1.0 / 8.0))
+}
+
+/// Convert K018-FP harmonic level byte (`0x00` = silent, `0xFE` = max) to its 7-bit level.
+#[inline(always)]
+fn k018_level_byte(raw: u8) -> f32 {
+    (raw >> 1) as f32
 }
 
 /// Convert K018-FP 9-bit hardware envelope rate code (bits 8..0 from 0x195AFC table!)
@@ -593,7 +596,6 @@ impl AdditiveVoice {
         let morph_mode =
             (page_soft == 0xAA && page_loud == 0xAA) || ((self.k018_regs[3] & 0x0300) == 0x0300);
         let mut max_h = 0usize;
-        let mut energy = 0.0f32;
 
         for h in 0..NUM_HARMONICS {
             let read_u16 = |base: usize, idx: usize| -> u16 {
@@ -608,11 +610,22 @@ impl AdditiveVoice {
             let base_amp = if morph_mode {
                 1.0
             } else {
-                let lvl_soft = (read_u16(off_soft, h) >> 8) as u8;
-                let lvl_loud = (read_u16(off_loud, h) >> 8) as u8;
-                let a_soft = k018_level_to_amp(lvl_soft);
-                let a_loud = k018_level_to_amp(lvl_loud);
-                a_soft * (1.0 - vel_blend) + a_loud * vel_blend
+                let lvl_soft = k018_level_byte((read_u16(off_soft, h) >> 8) as u8);
+                let lvl_loud = k018_level_byte((read_u16(off_loud, h) >> 8) as u8);
+                // Soft/Loud velocity morph happens in the level (log) domain; a silent
+                // endpoint stays silent rather than fading in from -95 dB.
+                if lvl_soft <= 0.0 && lvl_loud <= 0.0 {
+                    0.0
+                } else if lvl_soft <= 0.0 || lvl_loud <= 0.0 {
+                    k018_level7_to_amp(lvl_soft.max(lvl_loud))
+                        * if lvl_soft <= 0.0 {
+                            vel_blend
+                        } else {
+                            1.0 - vel_blend
+                        }
+                } else {
+                    k018_level7_to_amp(lvl_soft + (lvl_loud - lvl_soft) * vel_blend)
+                }
             };
 
             // Exact K018-FP 4-stage hardware envelope words from +0x200..+0x3FF (decoded from 0x175060..0x175376!):
@@ -664,16 +677,13 @@ impl AdditiveVoice {
             let peak = l1.max(l2).max(l3);
             if peak > 1e-5 {
                 max_h = h + 1;
-                energy += peak * peak;
             }
         }
 
         self.max_active_harm = max_h;
-        self.harm_norm_scale = if energy > 1e-10 {
-            (0.78 / energy.sqrt()).clamp(0.15, 24.0)
-        } else {
-            1.0
-        };
+        // No per-voice loudness normalisation: the hardware sums harmonics at their absolute
+        // levels, so sparse spectra are quieter than dense ones and source balance is kept.
+        self.harm_norm_scale = K018_SUM_SCALE;
         self.last_ff_bias = -999.0;
         self.env_settled = false;
 
@@ -1546,6 +1556,16 @@ mod tests {
             max_err < 1e-4,
             "128-pt real-packed IFFT diverged from direct sine sum: max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn k018_harmonic_level_is_0_75_db_per_step() {
+        // Measured on hardware recordings: amplitude halves every 8 level steps.
+        assert_eq!(k018_level7_to_amp(0.0), 0.0);
+        assert!((k018_level7_to_amp(127.0) - 1.0).abs() < 1e-6);
+        assert!((k018_level7_to_amp(119.0) - 0.5).abs() < 1e-6);
+        let db_63 = 20.0 * k018_level7_to_amp(63.0).log10();
+        assert!((db_63 + 48.2).abs() < 0.1, "level 63 = {db_63} dB");
     }
 
     #[test]

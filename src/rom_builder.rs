@@ -316,16 +316,42 @@ fn add_sine(out: &mut [f32], amp: f32, omega: f64, phase: f64) {
     }
 }
 
-/// Smoothly cap harmonic count for a given mip-map tier (`tier = 0`: full BW up to C4/B4,
-/// `tier = 1`: mid-high C5..B5 <= 11 harmonics, `tier = 2`: ultra-high C6+ <= 5 harmonics).
+/// Mip-map tiers. Every CC0 sample is rendered at C4 pitch (168.56 samples/cycle @ 44.1 kHz) and
+/// the K015-FP resamples it, so each zone gets as many harmonics as its highest note allows below
+/// ~20 kHz. Hardware K5000 PCM samples are full-bandwidth recordings: the previous single
+/// 28-harmonic base shared by every zone up to B4 left bass notes with nothing above ~1.8 kHz.
+const TIER_BASE: u8 = 0; // zone 3 (C4..B4): <= 40 harmonics
+const TIER_C5: u8 = 1; // zone 4 (C5..B5): <= 20
+const TIER_C6: u8 = 2; // zone 5 (C6..B6): <= 10
+const TIER_C7: u8 = 3; // zone 6 (C7+):    <= 5
+const TIER_LOW: u8 = 4; // zones 0..2 (..B3): <= 80
+const TIER_SINGLE: u8 = 5; // single-zone (non mip-mapped) waves: legacy 28-harmonic compromise
+
+/// Whether `mip_tier` is one of the full-bandwidth low tiers (gets one-off layers such as breath air).
+#[inline]
+fn is_low_tier(mip_tier: u8) -> bool {
+    matches!(mip_tier, TIER_BASE | TIER_LOW | TIER_SINGLE)
+}
+
+/// Harmonic count for a tier. `desired` is the brightness each generator was voiced with at the
+/// legacy 28-harmonic base; it scales with the tier's bandwidth so the spectral shape (`1/h^tilt`
+/// with a gentle top roll-off) extends up to the tier's alias-free limit instead of stopping early.
 #[inline]
 fn cap_harmonics(desired: usize, mip_tier: u8) -> usize {
     let limit = match mip_tier {
-        0 => 28,
-        1 => 11,
-        _ => 5,
+        TIER_BASE => 40,
+        TIER_C5 => 20,
+        TIER_C6 => 10,
+        TIER_C7 => 5,
+        TIER_LOW => 80,
+        _ => 28,
     };
-    desired.min(limit).max(1)
+    let scaled = if mip_tier == TIER_SINGLE {
+        desired
+    } else {
+        (desired * limit).div_ceil(28)
+    };
+    scaled.min(limit).max(1)
 }
 
 /// Synthesize a 100% original CC0 bandlimited PCM waveform (`samples`, `is_looped`) for slot `idx`
@@ -710,7 +736,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     add_sine(&mut out, a, w, ph);
                 }
             }
-            if is_srw && mip_tier == 0 {
+            if is_srw && is_low_tier(mip_tier) {
                 // Ultra-silky Fairlight vocal breath layer (-22 dB, smooth 1024-sample loop crossfade)
                 let xfade = 1024usize;
                 let mut air = vec![0.0f32; n + xfade];
@@ -933,8 +959,11 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut out = vec![0.0f32; n];
             let cycles = 32.0f64;
             let hi_harms: &[usize] = match mip_tier {
-                0 => &[8, 10, 12, 15, 18, 21],
-                1 => &[5, 6, 8, 10],
+                TIER_LOW => &[8, 10, 12, 15, 18, 21, 25, 30, 36, 42, 50, 60, 72],
+                TIER_BASE => &[8, 10, 12, 15, 18, 21, 25, 30, 36],
+                TIER_SINGLE => &[8, 10, 12, 15, 18, 21],
+                TIER_C5 => &[5, 6, 8, 10, 12, 15, 18],
+                TIER_C6 => &[3, 4, 5, 6, 8, 10],
                 _ => &[3, 4, 5],
             };
             for &h in hi_harms {
@@ -1854,6 +1883,17 @@ pub fn build_cc0_rom_with_slots(
     for (w, &desc_va) in all_ptrs.iter().enumerate().take(NUM_PCM_WAVES) {
         let cat = category_for_wave(w);
         let base_sample_id = (w + 1) as u16; // 1-indexed (STMATE.SYS 0x1123F6..0x112408)
+                                             // CC0 waves that will get a 7-zone mip-map use the zone-3 (C4..B4) tier as their base
+                                             // sample; single-zone waves keep the legacy compromise bandwidth.
+        let desc_mip_capable = w >= 341
+            && (BOOT_ROM_BASE..SAMPLE_HDR_TABLE_VA).contains(&desc_va)
+            && slot_space.get(&desc_va).copied().unwrap_or(14) >= 92
+            && ((desc_va - BOOT_ROM_BASE) as usize) + 92 <= BOOT_ROM_SIZE;
+        let base_tier = if desc_mip_capable && cat.supports_mipmaps() || w == 397 {
+            TIER_BASE
+        } else {
+            TIER_SINGLE
+        };
 
         let mut custom_f32: Option<Vec<f32>> = None;
         let (samples_lo, looped) = if let Some(path) = custom_map.get(&w) {
@@ -1879,11 +1919,11 @@ pub fn build_cc0_rom_with_slots(
                 }
                 Err(err) => {
                     warnings.push(format!("Wave #{:03} skipped ({err}) — using CC0", w + 1));
-                    generate_cc0_wave(w, cat, 0)
+                    generate_cc0_wave(w, cat, base_tier)
                 }
             }
         } else {
-            generate_cc0_wave(w, cat, 0)
+            generate_cc0_wave(w, cat, base_tier)
         };
 
         let len_lo = samples_lo.len().min(65535) as u16;
@@ -1932,7 +1972,7 @@ pub fn build_cc0_rom_with_slots(
                     looped,
                 )
             } else {
-                generate_cc0_wave(w, cat, 1)
+                generate_cc0_wave(w, cat, TIER_C5)
             };
             let len_hi = samples_hi.len().min(65535) as u16;
             let (start_hi, actual_len_hi) =
@@ -1971,50 +2011,65 @@ pub fn build_cc0_rom_with_slots(
                 };
 
             if can_mipmap {
-                let (s_mid, l_mid, s_hi, l_hi) = if let Some(ref cf32) = custom_f32 {
-                    (
-                        bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()),
-                        looped,
-                        bandlimit_custom_tier(cf32, 2600.0, cat.target_peak()),
-                        looped,
-                    )
+                // Tier samples for zones 0..2 (low), 4 (C5), 5 (C6) and 6 (C7+); zone 3 uses the base.
+                let tiers: [(Vec<i16>, bool); 4] = if let Some(ref cf32) = custom_f32 {
+                    [
+                        (samples_lo.clone(), looped),
+                        (
+                            bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()),
+                            looped,
+                        ),
+                        (
+                            bandlimit_custom_tier(cf32, 2600.0, cat.target_peak()),
+                            looped,
+                        ),
+                        (
+                            bandlimit_custom_tier(cf32, 1300.0, cat.target_peak()),
+                            looped,
+                        ),
+                    ]
                 } else {
-                    let (sm, lm) = generate_cc0_wave(w, cat, 1);
-                    let (sh, lh) = generate_cc0_wave(w, cat, 2);
-                    (sm, lm, sh, lh)
+                    [
+                        generate_cc0_wave(w, cat, TIER_LOW),
+                        generate_cc0_wave(w, cat, TIER_C5),
+                        generate_cc0_wave(w, cat, TIER_C6),
+                        generate_cc0_wave(w, cat, TIER_C7),
+                    ]
                 };
-                let mid_id = alloc_extra_slot(
-                    &mut pcm_samples,
-                    &mut boot_rom,
-                    &mut warnings,
-                    &mut rom_full_warned,
-                    &s_mid,
-                    l_mid,
-                )
-                .unwrap_or(base_sample_id);
-                let hi_id = alloc_extra_slot(
-                    &mut pcm_samples,
-                    &mut boot_rom,
-                    &mut warnings,
-                    &mut rom_full_warned,
-                    &s_hi,
-                    l_hi,
-                )
-                .unwrap_or(mid_id);
+                let mut ids = [base_sample_id; 4];
+                let mut fallback = base_sample_id;
+                for (i, (smp, lp)) in tiers.iter().enumerate() {
+                    // Custom WAVs are already full-band: the low tier is the base sample itself.
+                    if i == 0 && custom_f32.is_some() {
+                        continue;
+                    }
+                    ids[i] = alloc_extra_slot(
+                        &mut pcm_samples,
+                        &mut boot_rom,
+                        &mut warnings,
+                        &mut rom_full_warned,
+                        smp,
+                        *lp,
+                    )
+                    .unwrap_or(fallback);
+                    if i > 0 {
+                        fallback = ids[i];
+                    }
+                }
+                let [low_id, mid_id, hi_id, top_id] = ids;
 
                 // split_mode = 0x01 (STMATE.SYS 0x11231E..0x112344):
-                //   zone 0 (<C2), zone 1 (C2..B2), zone 2 (C3..B3), zone 3 (C4..B4) -> base (full BW)
-                //   zone 4 (C5..B5) -> mid_id (bandlimited)
-                //   zone 5 (C6..B6), zone 6 (C7+) -> hi_id (bandlimited)
+                //   zones 0..2 (..B3) -> low_id (full band), zone 3 (C4..B4) -> base,
+                //   zone 4 (C5..B5) -> mid_id, zone 5 (C6..B6) -> hi_id, zone 6 (C7+) -> top_id
                 boot_rom[off] = 0x01;
                 let zone_ids = [
-                    base_sample_id,
-                    base_sample_id,
-                    base_sample_id,
+                    low_id,
+                    low_id,
+                    low_id,
                     base_sample_id,
                     mid_id,
                     hi_id,
-                    hi_id,
+                    top_id,
                 ];
                 for (z, &sid) in zone_ids.iter().enumerate() {
                     write_zone_entry(&mut boot_rom, off + 1 + z * 13, sid);
