@@ -281,6 +281,15 @@ fn k018_level_byte(raw: u8) -> f32 {
     (raw >> 1) as f32
 }
 
+/// Formant band byte (`0x00` = cut, `0xFE` = pass) -> amplitude, as 3-bit exponent + 4-bit
+/// mantissa (~0.38 dB per step). The mantissa width is inferred from recordings: Squared's notch
+/// (level 70) measures -14..-27 dB there, ruling out the harmonic levels' law (-43 dB).
+#[inline]
+fn k018_formant_band_to_amp(raw: u8) -> f32 {
+    const FULL: f32 = k018_float(127, 4) as f32;
+    k018_float(u32::from(raw >> 1), 4) as f32 * (1.0 / FULL)
+}
+
 /// Envelope stages end once they are within one unit of the 0x1999FC scale of their target.
 const K018_ENV_EPS: f32 = 1.0 / 30_720.0;
 
@@ -746,8 +755,7 @@ impl AdditiveVoice {
             } else {
                 k018_ram.get(off_ff + (b ^ 1)).copied().unwrap_or(0xFE)
             };
-            // Same 7-bit level code as the harmonic pages
-            *slot = k018_level7_to_amp(k018_level_byte(raw));
+            *slot = k018_formant_band_to_amp(raw);
         }
 
         // Reg 1: high byte = total gain (6-bit level), low byte = soft->loud morph amount, which
