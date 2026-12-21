@@ -485,7 +485,7 @@ fn verify_cutoff_and_controls_affect_silicon_and_audio() {
 
 #[test]
 fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
-    use k5000_rs::synth::{AmRole, FfModMode, HarmLoop};
+    use k5000_rs::synth::{AmRole, HarmLoop};
 
     let Some(fw_path) = find_firmware_path() else {
         return;
@@ -570,12 +570,12 @@ fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
         "AM=1 must pair even Modulator and odd Carrier voices"
     );
 
-    // 3. Verify K018-FP Formant Filter Modes (Env, LFO Tri, LFO Saw, LFO Rand/CPU) & Loop 1 / Loop 2
-    for &(sel, shp, expected) in &[
-        (0u8, 0u8, FfModMode::Env),
-        (1, 0, FfModMode::LfoTri),
-        (1, 1, FfModMode::LfoSaw),
-        (1, 2, FfModMode::CpuDriven),
+    // 3. The OS builds formant LFO shapes from the looping envelope: triangle swings
+    //    +depth/-depth in Loop 1, sawtooth uses Loop 2, random is rewritten live by the CPU
+    for (sel, shp, expected, swings) in [
+        (1u8, 0u8, HarmLoop::Loop1, true),
+        (1, 1, HarmLoop::Loop2, true),
+        (1, 2, HarmLoop::Off, false),
     ] {
         for s in 2..=4u8 {
             bus.push_midi(&[
@@ -594,11 +594,14 @@ fn verify_k015_pan_am_k018_formant_and_loop2_on_silicon() {
         }
         let _ = trigger_and_measure(&mut cpu, &mut bus);
         assert!(
-            bus.synth
-                .voices
-                .iter()
-                .any(|v| v.active && v.is_additive && v.ff_mod_mode == expected),
-            "Expected K018 FF mode {expected:?} for sel={sel}, shp={shp}"
+            bus.synth.voices.iter().any(|v| {
+                let [_, hi, lo, _] = v.ff_env_l;
+                v.active
+                    && v.is_additive
+                    && v.ff_env_loop == expected
+                    && (!swings || (hi > 0.9 && lo == -hi))
+            }),
+            "Expected K018 formant loop {expected:?} for shp={shp}"
         );
     }
 

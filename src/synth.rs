@@ -27,20 +27,15 @@ const DCF_STEPS_PER_OCTAVE: f32 = 36.0;
 const DCF_LO_HZ: f32 = 150.0;
 const DCF_POLES: u8 = 2;
 
+/// Harmonic envelope speed: approach coefficient per chip frame = `float(rate) / 2^this`.
+const HARM_ENV_LOG2_SCALE: f32 = 20.0;
+/// Formant shift in bands for full envelope level at full depth.
+const FF_MOD_BANDS: f32 = 64.0;
+
 /// K018 formant filter band mapping (see `IfftTables::ff_band_per_st`).
 const FF_BANDS_PER_SEMITONE: f32 = 1.0;
 /// Fitted against hardware recordings (Squared notch, Vector/Melmaker passbands).
 const FF_BAND_OFFSET: f32 = -22.0;
-
-/// Exact 64-entry piecewise-exponential amplitude LUT from STMATE.SYS @ 0x001999FC!
-const K018_EXP_LUT: [u16; 64] = [
-    0x0000, 0x0020, 0x0040, 0x0060, 0x0080, 0x00a0, 0x00c0, 0x00e0, 0x0100, 0x0120, 0x0140, 0x0160,
-    0x0180, 0x01a0, 0x01c0, 0x01e0, 0x0200, 0x0240, 0x0280, 0x02c0, 0x0300, 0x0340, 0x0380, 0x03c0,
-    0x0400, 0x0480, 0x0500, 0x0580, 0x0600, 0x0680, 0x0700, 0x0780, 0x0800, 0x0900, 0x0a00, 0x0b00,
-    0x0c00, 0x0d00, 0x0e00, 0x0f00, 0x1000, 0x1200, 0x1400, 0x1600, 0x1800, 0x1a00, 0x1c00, 0x1e00,
-    0x2000, 0x2400, 0x2800, 0x2c00, 0x3000, 0x3400, 0x3800, 0x3c00, 0x4000, 0x4800, 0x5000, 0x5800,
-    0x6000, 0x6800, 0x7000, 0x7800,
-];
 
 /// Precomputed 128-point real-packed Radix-2 IFFT tables + static hardware LUTs (zero runtime trig/powf).
 struct IfftTables {
@@ -51,6 +46,7 @@ struct IfftTables {
     pack_sin: [f32; IFFT_HALF],
     /// Precomputed 512-entry K018-FP 9-bit rate -> per-hop smoothing coeff LUT
     rate9_lut: [f32; 512],
+    ff_mod_bands: f32,
     /// Precomputed 256-entry K015-FP DCF cutoff LUT (Hz)
     dcf_cutoff_lut: [f32; 256],
     /// Precomputed 128-entry K015-FP DCA gain LUT
@@ -91,10 +87,6 @@ impl IfftTables {
             pack_cos[k] = ang.cos();
             pack_sin[k] = ang.sin();
         }
-        let mut rate9_lut = [0.0f32; 512];
-        for (r, slot) in rate9_lut.iter_mut().enumerate() {
-            *slot = k018_rate9_to_frame_coeff(r as u16, sample_rate);
-        }
         let mut dcf_cutoff_lut = [0.0f32; 256];
         let env_f = |k: &str, d: f32| {
             std::env::var(k)
@@ -102,6 +94,12 @@ impl IfftTables {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(d)
         };
+        let env_scale = env_f("K5000_HENV_LOG2", HARM_ENV_LOG2_SCALE);
+        let mut rate9_lut = [0.0f32; 512];
+        for (r, slot) in rate9_lut.iter_mut().enumerate() {
+            *slot = k018_rate9_to_hop_coeff(r as u16, sample_rate, env_scale);
+        }
+        let ff_mod_bands = env_f("K5000_FF_MOD", FF_MOD_BANDS);
         let lo = env_f("K5000_DCF_LO", DCF_LO_HZ);
         let hi = env_f("K5000_DCF_HI", lo * (255.0 / DCF_STEPS_PER_OCTAVE).exp2());
         for (i, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
@@ -125,6 +123,7 @@ impl IfftTables {
             pack_cos,
             pack_sin,
             rate9_lut,
+            ff_mod_bands,
             dcf_cutoff_lut,
             dca_gain_lut,
             dcf_poles,
@@ -230,25 +229,50 @@ const HARM_SEMITONES: [f32; NUM_HARMONICS] = [
     69.994680, 70.295772, 70.591716, 70.882687, 71.168851, 71.450356, 71.727359, 72.000000,
 ];
 
-/// Convert K018-FP 6-bit hardware target level (0..63, from bits 14..9 of envelope RAM word)
-/// directly through the exact 0x001999FC LUT (`0x0000..0x7800` -> `0.0..1.0`).
-#[inline(always)]
-fn k018_lvl6_to_amp(lvl6: usize) -> f32 {
-    (K018_EXP_LUT[lvl6 & 63] as f32) * (1.0 / 30720.0)
+/// K018 envelope time base: one chip frame is 256 samples at 44.1 kHz. The OS period tables
+/// give the same figure: 0x199A7C (1 ms ticks) / 0x199B7C (chip frames) = 5.82 for every speed.
+const K018_FRAME_SEC: f32 = 256.0 / 44_100.0;
+
+/// The K018's unsigned minifloat: `mant_bits` of mantissa with a hidden one, exponent above.
+/// The OS encoder at 0x1749A4..0x1749F4 builds rate bytes in exactly this format.
+#[inline]
+const fn k018_float(code: u32, mant_bits: u32) -> u32 {
+    let mant = code & ((1 << mant_bits) - 1);
+    match code >> mant_bits {
+        0 => mant,
+        e => (mant | (1 << mant_bits)) << (e - 1),
+    }
 }
 
-/// K018-FP 7-bit harmonic level (0..127) -> linear amplitude.
-///
-/// Measured against hardware recordings of the v4.0x factory patches (Squared, PsycDeli,
-/// Organ X): one level step is ~0.75 dB, i.e. amplitude doubles every 8 steps, exactly the
-/// slope of the 0x001999FC table but indexed by the full 7-bit level (not `level >> 1`,
-/// which halved the dynamic range and made quiet harmonics ~2x too loud in dB).
-#[inline(always)]
+/// 6-bit envelope level (bits 14..9) -> 0..1 (3-bit exponent, 3-bit mantissa; OS table 0x1999FC).
+#[inline]
+fn k018_lvl6_to_amp(lvl6: usize) -> f32 {
+    k018_float(lvl6 as u32 & 63, 3) as f32 * (1.0 / 960.0)
+}
+
+/// 7-bit signed formant level/depth (OS table 0x199D10) -> -1..1. Negative codes are the
+/// two's-complement mirror of the positive ones, with bit 3 as the sign.
+fn k018_signed7(code: u16) -> f32 {
+    let (exp, step) = (u32::from(code >> 4) & 7, u32::from(code) & 7);
+    let mag = if code & 8 == 0 {
+        k018_float(exp << 3 | step, 3) as f32
+    } else {
+        -(k018_float((exp << 3) + 8 - step, 3) as f32)
+    };
+    mag * (1.0 / 960.0)
+}
+
+/// 7-bit harmonic / formant-band level -> linear amplitude (4-bit exponent, 3-bit mantissa).
+/// Amplitude doubles every 8 steps, which is also what hardware recordings of the factory
+/// patches measure (~0.75 dB per step). Fractional levels interpolate between codes.
+#[inline]
 fn k018_level7_to_amp(level: f32) -> f32 {
-    if level <= 0.0 {
-        return 0.0;
-    }
-    (2.0f32).powf((level.min(127.0) - 127.0) * (1.0 / 8.0))
+    const FULL: f32 = k018_float(127, 3) as f32;
+    let level = level.clamp(0.0, 127.0);
+    let lo = level as u32;
+    let a = k018_float(lo, 3) as f32;
+    let b = k018_float((lo + 1).min(127), 3) as f32;
+    (a + (b - a) * (level - lo as f32)) * (1.0 / FULL)
 }
 
 /// Convert K018-FP harmonic level byte (`0x00` = silent, `0xFE` = max) to its 7-bit level.
@@ -257,26 +281,28 @@ fn k018_level_byte(raw: u8) -> f32 {
     (raw >> 1) as f32
 }
 
-/// Convert K018-FP 9-bit hardware envelope rate code (bits 8..0 from 0x195AFC table!)
-/// to per-frame (IFFT_HOP samples) smoothing coefficient.
-/// Hardware verified against STMATE.SYS 0x17503C..0x175354 & live k018_ram:
-/// - `0x1FF` (511): Time=0 -> instant jump (`1.0`)
-/// - `0x1FC` (508): Time=0 table entry -> ~1.5 ms
-/// - `0x14E` (334): Time=32 -> ~620 ms
-/// - `0x12B` (299): Time=64 -> ~2.1 s
-/// - `0x0ED` (237): Time=127 -> ~17.9 s
-#[inline(always)]
-fn k018_rate9_to_frame_coeff(rate9: u16, sample_rate: f32) -> f32 {
-    let r = rate9 & 0x01FF;
-    if r == 0 {
-        return 0.0; // Hardware HOLD
+/// Envelope stages end once they are within one unit of the 0x1999FC scale of their target.
+const K018_ENV_EPS: f32 = 1.0 / 30_720.0;
+
+/// 9-bit harmonic envelope rate (4-bit exponent, 5-bit mantissa) -> per-hop approach coefficient.
+///
+/// The OS rate table 0x195AFC, indexed by [level difference][time], fits
+/// `duration = ln(difference / eps) / rate` to 0.8 % rms over all 63x128 entries, so segments
+/// are exponential approaches in linear amplitude. `log2_scale` sets the absolute speed.
+fn k018_rate9_to_hop_coeff(rate9: u16, sample_rate: f32, log2_scale: f32) -> f32 {
+    let r = u32::from(rate9 & 0x01FF);
+    if r == 0x01FF {
+        return 1.0;
     }
-    if r >= 0x01FD {
-        return 1.0; // Instant transition (Time = 0 -> 0x1FF)
-    }
-    let hop_dt = (IFFT_HOP as f32) / sample_rate;
-    let tau = 0.0015 * 2.0f32.powf((508.0 - (r as f32)) * (1.0 / 20.0));
-    (hop_dt / tau.max(0.001)).clamp(0.00003, 1.0)
+    let k = (k018_float(r, 5) as f32 * (-log2_scale).exp2()).min(1.0);
+    let hops = IFFT_HOP as f32 / sample_rate / K018_FRAME_SEC;
+    1.0 - (1.0 - k).powf(hops)
+}
+
+/// 8-bit formant envelope rate (4-bit exponent, 4-bit mantissa) -> linear full-scale units per
+/// second. The OS derives LFO rates as `level span / period`, so these segments are linear.
+fn k018_rate8_to_slope(rate8: u16) -> f32 {
+    k018_float(u32::from(rate8 & 0xFF), 4) as f32 / (16.0 * 960.0 * K018_FRAME_SEC)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +311,19 @@ pub enum HarmStage {
     Decay1,
     Sustain,
     Release,
+}
+
+impl HarmStage {
+    /// Stage that follows once this one reaches its target
+    fn next(self, looping: HarmLoop) -> Self {
+        match (self, looping) {
+            (Self::Attack, _) => Self::Decay1,
+            (Self::Decay1, _) => Self::Sustain,
+            (Self::Sustain, HarmLoop::Loop1) => Self::Attack,
+            (Self::Sustain, HarmLoop::Loop2) => Self::Decay1,
+            (stage, _) => stage,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,18 +342,6 @@ pub enum AmRole {
     Modulator,
     /// Odd hardware voice `2k+1` (`keyon[0] & 0x10 != 0`): ring-modulated by voice `2k` before DCF/DCA
     Carrier,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FfModMode {
-    /// Hardware K018 Triangle LFO (`r6.r9==0x1FF, r7.b15==1, r8.b15==1`)
-    LfoTri,
-    /// Hardware K018 Sawtooth LFO (`r6.r9==0x1FF, r7.b15==0, r8.b15==1`)
-    LfoSaw,
-    /// Hardware K018 4-stage Formant Envelope (`regs[6..10]` rates, levels & Loop 1/2)
-    Env,
-    /// FR30 CPU-driven live `regs[5]` bias (Random LFO / aftertouch / CC / macros)
-    CpuDriven,
 }
 
 #[derive(Debug, Clone)]
@@ -366,7 +393,8 @@ pub struct AdditiveVoice {
     pub harm_r_d2: [f32; NUM_HARMONICS],
     pub harm_r_rel: [f32; NUM_HARMONICS],
     pub harm_stage: [HarmStage; NUM_HARMONICS],
-    pub harm_prog: [f32; NUM_HARMONICS],
+    /// Static level from the soft/loud pages, key scaling and total gain (0..1)
+    pub harm_base: [f32; NUM_HARMONICS],
     pub harm_loop: [HarmLoop; NUM_HARMONICS],
     pub harm_norm_scale: f32,
     pub max_active_harm: usize,
@@ -378,17 +406,13 @@ pub struct AdditiveVoice {
 
     // K018-FP 128-Band Formant Filter + Modulation (Hardware LFO Tri/Saw, 4-stage Env, or CPU reg5)
     pub ff_table: [f32; 128], // 0.0..1.0 gain per formant band
-    pub ff_bias_base: f32,    // From K018 reg 5 high byte (live updated by CPU!)
-    pub ff_mod_mode: FfModMode,
-    pub ff_mod_depth: f32, // In formant bands (from reg 1 low byte)
-    pub ff_lfo_phase: f32,
-    pub ff_lfo_rate_hz: f32,
+    pub ff_bias_base: f32,    // reg 5, 8.8 fixed point (live updated by CPU!)
+    pub ff_mod_depth: f32,    // reg 4 bits 14..8, -1..+1
     pub ff_env_val: f32,
-    pub ff_env_prog: f32,
     pub ff_env_stage: HarmStage,
     pub ff_env_loop: HarmLoop,
     pub ff_env_l: [f32; 4], // target levels (-1..+1) from regs[6..10]
-    pub ff_env_r: [f32; 4], // per-hop smoothing coeffs from regs[6..10]
+    pub ff_env_r: [f32; 4], // linear slopes per second from regs[6..10]
 
     // K015-FP AM Ring Modulation role (verified: keyon[0] bit 3 = Modulator 2k, bit 4 = Carrier 2k+1)
     pub am_role: AmRole,
@@ -474,8 +498,8 @@ impl Default for AdditiveVoice {
             harm_r_d2: [0.005; NUM_HARMONICS],
             harm_r_rel: [0.02; NUM_HARMONICS],
             harm_stage: [HarmStage::Attack; NUM_HARMONICS],
-            harm_prog: [0.0; NUM_HARMONICS],
             harm_loop: [HarmLoop::Off; NUM_HARMONICS],
+            harm_base: [0.0; NUM_HARMONICS],
             harm_norm_scale: 1.0,
             max_active_harm: 0,
             last_ff_bias: -999.0,
@@ -484,12 +508,8 @@ impl Default for AdditiveVoice {
             dbg_shaped: [0.0; NUM_HARMONICS],
             ff_table: [1.0; 128],
             ff_bias_base: 64.0,
-            ff_mod_mode: FfModMode::CpuDriven,
             ff_mod_depth: 0.0,
-            ff_lfo_phase: 0.0,
-            ff_lfo_rate_hz: 1.0,
             ff_env_val: 0.0,
-            ff_env_prog: 0.0,
             ff_env_stage: HarmStage::Attack,
             ff_env_loop: HarmLoop::Off,
             ff_env_l: [0.0; 4],
@@ -683,9 +703,27 @@ impl AdditiveVoice {
         self.pan_r = ang.sin();
     }
 
+    /// Decode the formant registers. LFO shapes need no special case: the OS programs them as
+    /// looping envelopes (triangle: +depth/-depth with Loop 1; sawtooth: Loop 2 with an instant
+    /// return; random: the CPU rewrites the D2 level live).
+    fn sync_formant_regs(&mut self) {
+        let r = &self.k018_regs;
+        self.ff_bias_base = f32::from(r[5] & 0x7FFF) * (1.0 / 256.0);
+        self.ff_mod_depth = k018_signed7((r[4] >> 8) & 0x7F);
+        for i in 0..4 {
+            self.ff_env_l[i] = k018_signed7((r[6 + i] >> 8) & 0x7F);
+            self.ff_env_r[i] = k018_rate8_to_slope(r[6 + i]);
+        }
+        self.ff_env_loop = match ((r[7] & 0x8000) != 0, (r[8] & 0x8000) != 0) {
+            (true, true) => HarmLoop::Loop1,
+            (false, true) => HarmLoop::Loop2,
+            _ => HarmLoop::Off,
+        };
+    }
+
     /// Load 64-harmonic spectrum, 128-band Formant Filter, and 4-stage harmonic envelope rates
     /// directly from K018-FP shared RAM (`0x00800400..0x008183FF`) and `regs[0..10]`.
-    fn load_k018_state(&mut self, k018_ram: &[u8], sr: f32, ifft: &IfftTables, midi_vel: u8) {
+    fn load_k018_state(&mut self, k018_ram: &[u8], sr: f32, ifft: &IfftTables) {
         let page_soft = (self.k018_regs[0] & 0xFF) as usize;
         let page_loud = ((self.k018_regs[0] >> 8) & 0xFF) as usize;
         let page_ff = (self.k018_regs[2] & 0xFF) as usize;
@@ -696,57 +734,8 @@ impl AdditiveVoice {
         let off_ff = page_ff * 0x80;
         let off_rates = rate_blk * 0x200;
 
-        // Decode K018-FP Formant Filter Bias & Modulation Mode from regs[1, 5, 6, 7, 8, 9]
-        self.ff_bias_base = ((self.k018_regs[5] >> 8) & 0x7F) as f32;
-        let reg1_lo = (self.k018_regs[1] & 0xFF) as f32;
-        self.ff_mod_depth = if reg1_lo > 0.0 {
-            (reg1_lo / 127.0) * 16.0
-        } else {
-            0.0
-        };
-
-        // Verified against STMATE.SYS live register probes:
-        // - CPU-driven (Random LFO / macro / aftertouch): r6 & 0x0FFF == 0x01FF && r7 == 0x02BF
-        // - Hardware Triangle LFO: (r6 & 0x01FF) == 0x01FF && r7.b15 == 1 && r8.b15 == 1
-        // - Hardware Sawtooth LFO: (r6 & 0x01FF) == 0x01FF && r7.b15 == 0 && r8.b15 == 1
-        // - Hardware 4-Stage Formant Envelope: regs[6..10] carry 6-bit levels (bits 14..9),
-        //   9-bit rates (bits 8..0), and Loop 1 / Loop 2 flags (r7.b15, r8.b15)!
-        let r6 = self.k018_regs[6];
-        let r7 = self.k018_regs[7];
-        let r8 = self.k018_regs[8];
-        let r9 = self.k018_regs[9];
-        if (r6 & 0x0FFF) == 0x01FF && r7 == 0x02BF {
-            self.ff_mod_mode = FfModMode::CpuDriven;
-        } else if (r6 & 0x01FF) == 0x01FF && (r7 & 0x8000) != 0 && (r8 & 0x8000) != 0 {
-            self.ff_mod_mode = FfModMode::LfoTri;
-            let rate_byte = (r7 & 0xFF).max(1) as f32;
-            self.ff_lfo_rate_hz = 0.12 + (rate_byte / 191.0).powi(2) * 8.0;
-        } else if (r6 & 0x01FF) == 0x01FF && (r8 & 0x8000) != 0 {
-            self.ff_mod_mode = FfModMode::LfoSaw;
-            let rate_byte = (r7 & 0xFF).max(1) as f32;
-            self.ff_lfo_rate_hz = 0.12 + (rate_byte / 191.0).powi(2) * 8.0;
-        } else {
-            self.ff_mod_mode = FfModMode::Env;
-            let lvl_of = |w: u16| -> f32 {
-                let l6 = ((w >> 9) & 0x3F) as f32;
-                (l6 - 32.0) * (1.0 / 32.0) // signed -1.0..+1.0
-            };
-            self.ff_env_l = [lvl_of(r6), lvl_of(r7), lvl_of(r8), lvl_of(r9)];
-            self.ff_env_r = [
-                ifft.rate9_lut[(r6 & 0x1FF) as usize],
-                ifft.rate9_lut[(r7 & 0x1FF) as usize],
-                ifft.rate9_lut[(r8 & 0x1FF) as usize],
-                ifft.rate9_lut[(r9 & 0x1FF) as usize].max(0.00008),
-            ];
-            self.ff_env_loop = match ((r7 & 0x8000) != 0, (r8 & 0x8000) != 0) {
-                (true, true) => HarmLoop::Loop1,
-                (false, true) => HarmLoop::Loop2,
-                _ => HarmLoop::Off,
-            };
-        }
-        self.ff_lfo_phase = 0.0;
+        self.sync_formant_regs();
         self.ff_env_val = 0.0;
-        self.ff_env_prog = 0.0;
         self.ff_env_stage = HarmStage::Attack;
 
         // Load 128-band Formant Filter table (0x00 = cut, 0xFE = 0 dB pass)
@@ -757,12 +746,16 @@ impl AdditiveVoice {
             } else {
                 k018_ram.get(off_ff + (b ^ 1)).copied().unwrap_or(0xFE)
             };
-            let g = (raw as f32) * (1.0 / 254.0);
-            // ~36 dB formant filter dynamic range
-            *slot = g * g * g;
+            // Same 7-bit level code as the harmonic pages
+            *slot = k018_level7_to_amp(k018_level_byte(raw));
         }
 
-        let vel_blend = (midi_vel as f32 / 127.0).clamp(0.0, 1.0);
+        // Reg 1: high byte = total gain (6-bit level), low byte = soft->loud morph amount, which
+        // the OS computes from velocity and the patch's harmonic velocity depth.
+        let vel_blend = (f32::from(self.k018_regs[1] & 0xFF) / 127.0).min(1.0);
+        let total_gain = k018_lvl6_to_amp(usize::from(self.k018_regs[1] >> 8) & 63);
+        // Reg 4 low byte: key-scaled level, same 7-bit code as the harmonic levels
+        let ks_gain = k018_level7_to_amp(k018_level_byte((self.k018_regs[4] & 0xFF) as u8));
         // Hardware-verified K018-FP Morph Mode (STMATE.SYS 0x1744B0..0x1744EE):
         // When Harmonic Morph is active, CPU writes regs[0] = 0xAAAA and regs[3] |= 0x0300.
         // In this silicon mode, harmonic amplitudes come directly from the 4-stage harmonic
@@ -781,25 +774,14 @@ impl AdditiveVoice {
                 }
             };
 
+            // Soft/loud morph is a linear amplitude crossfade: in the Squared recording harmonic 15
+            // (soft 43, loud 92) sits at -31..-38 dB, where a crossfade in dB would give <= -44.
             let base_amp = if morph_mode {
                 1.0
             } else {
-                let lvl_soft = k018_level_byte((read_u16(off_soft, h) >> 8) as u8);
-                let lvl_loud = k018_level_byte((read_u16(off_loud, h) >> 8) as u8);
-                // Soft/Loud velocity morph happens in the level (log) domain; a silent
-                // endpoint stays silent rather than fading in from -95 dB.
-                if lvl_soft <= 0.0 && lvl_loud <= 0.0 {
-                    0.0
-                } else if lvl_soft <= 0.0 || lvl_loud <= 0.0 {
-                    k018_level7_to_amp(lvl_soft.max(lvl_loud))
-                        * if lvl_soft <= 0.0 {
-                            vel_blend
-                        } else {
-                            1.0 - vel_blend
-                        }
-                } else {
-                    k018_level7_to_amp(lvl_soft + (lvl_loud - lvl_soft) * vel_blend)
-                }
+                let soft = k018_level7_to_amp(k018_level_byte((read_u16(off_soft, h) >> 8) as u8));
+                let loud = k018_level7_to_amp(k018_level_byte((read_u16(off_loud, h) >> 8) as u8));
+                soft + (loud - soft) * vel_blend
             };
 
             // Exact K018-FP 4-stage hardware envelope words from +0x200..+0x3FF (decoded from 0x175060..0x175376!):
@@ -811,18 +793,11 @@ impl AdditiveVoice {
             let w_d2 = read_u16(off_rates, h * 4 + 2);
             let w_rel = read_u16(off_rates, h * 4 + 3);
 
-            // Envelope target multipliers from hardware 6-bit levels (normalized to full scale 0..1)
-            let l1_hw = k018_lvl6_to_amp(((w_atk >> 9) & 0x3F) as usize);
-            let l2_hw = k018_lvl6_to_amp(((w_d1 >> 9) & 0x3F) as usize);
-            let l3_hw = k018_lvl6_to_amp(((w_d2 >> 9) & 0x3F) as usize);
-            let l4_hw = k018_lvl6_to_amp(((w_rel >> 9) & 0x3F) as usize);
-
-            // Scale harmonic base level by its per-harmonic hardware envelope curve
-            // (keep exact 0.0 for MORF / silent-attack harmonics — no artificial 5% burst!)
-            let l1 = base_amp * l1_hw;
-            let l2 = base_amp * l2_hw;
-            let l3 = base_amp * l3_hw;
-            let l4 = base_amp * l4_hw;
+            self.harm_base[h] = base_amp * total_gain * ks_gain;
+            let l1 = k018_lvl6_to_amp(((w_atk >> 9) & 0x3F) as usize);
+            let l2 = k018_lvl6_to_amp(((w_d1 >> 9) & 0x3F) as usize);
+            let l3 = k018_lvl6_to_amp(((w_d2 >> 9) & 0x3F) as usize);
+            let l4 = k018_lvl6_to_amp(((w_rel >> 9) & 0x3F) as usize);
 
             self.harm_l1[h] = l1;
             self.harm_l2[h] = l2;
@@ -837,19 +812,17 @@ impl AdditiveVoice {
             let r_atk = ifft.rate9_lut[(w_atk & 0x1FF) as usize];
             let r_d1 = ifft.rate9_lut[(w_d1 & 0x1FF) as usize];
             let r_d2 = ifft.rate9_lut[(w_d2 & 0x1FF) as usize];
-            let r_rel = ifft.rate9_lut[(w_rel & 0x1FF) as usize].max(0.00008);
+            let r_rel = ifft.rate9_lut[(w_rel & 0x1FF) as usize];
             self.harm_r_atk[h] = r_atk;
             self.harm_r_d1[h] = r_d1;
             self.harm_r_d2[h] = r_d2;
             self.harm_r_rel[h] = r_rel;
 
-            // Instant attack if rate is at max, otherwise ramp smoothly from 0
-            self.harm_raw[h] = if r_atk >= 0.8 { l1 } else { 0.0 };
-            self.harm_prog[h] = if r_atk >= 0.8 { 1.0 } else { 0.0 };
+            self.harm_raw[h] = 0.0;
             self.harm_stage[h] = HarmStage::Attack;
 
             let peak = l1.max(l2).max(l3);
-            if peak > 1e-5 {
+            if peak * self.harm_base[h] > 0.0 {
                 max_h = h + 1;
             }
         }
@@ -875,63 +848,20 @@ impl AdditiveVoice {
 
         // Advance Formant Filter LFO / 4-Stage Hardware Envelope modulation
         let hop_dt = (IFFT_HOP as f32) / sr;
-        let ff_mod = match self.ff_mod_mode {
-            FfModMode::LfoTri => {
-                // Hardware K018 Triangle LFO (-1..+1)
-                self.ff_lfo_phase = (self.ff_lfo_phase + self.ff_lfo_rate_hz * hop_dt).fract();
-                let tri = if self.ff_lfo_phase < 0.5 {
-                    self.ff_lfo_phase * 4.0 - 1.0
-                } else {
-                    3.0 - self.ff_lfo_phase * 4.0
-                };
-                tri * self.ff_mod_depth
-            }
-            FfModMode::LfoSaw => {
-                // Hardware K018 Sawtooth LFO (-1..+1)
-                self.ff_lfo_phase = (self.ff_lfo_phase + self.ff_lfo_rate_hz * hop_dt).fract();
-                (self.ff_lfo_phase * 2.0 - 1.0) * self.ff_mod_depth
-            }
-            FfModMode::Env => {
-                // Authentic K018-FP 4-stage Formant Envelope (rates, levels & Loop 1 / Loop 2 from regs[6..10])
-                if !self.gate && self.ff_env_stage != HarmStage::Release {
-                    self.ff_env_stage = HarmStage::Release;
-                    self.ff_env_prog = 0.0;
-                }
-                let stg_idx = match self.ff_env_stage {
-                    HarmStage::Attack => 0,
-                    HarmStage::Decay1 => 1,
-                    HarmStage::Sustain => 2,
-                    HarmStage::Release => 3,
-                };
-                let tgt = self.ff_env_l[stg_idx];
-                let r = self.ff_env_r[stg_idx];
-                if r > 0.0 {
-                    let v = self.ff_env_val + (tgt - self.ff_env_val) * r;
-                    self.ff_env_prog += (1.0 - self.ff_env_prog) * r;
-                    if self.ff_env_prog >= 0.996 {
-                        self.ff_env_val = tgt;
-                        let next_stage = match self.ff_env_stage {
-                            HarmStage::Attack => HarmStage::Decay1,
-                            HarmStage::Decay1 => HarmStage::Sustain,
-                            HarmStage::Sustain => match self.ff_env_loop {
-                                HarmLoop::Loop1 => HarmStage::Attack,
-                                HarmLoop::Loop2 => HarmStage::Decay1,
-                                HarmLoop::Off => HarmStage::Sustain,
-                            },
-                            HarmStage::Release => HarmStage::Release,
-                        };
-                        if next_stage != self.ff_env_stage {
-                            self.ff_env_stage = next_stage;
-                            self.ff_env_prog = 0.0;
-                        }
-                    } else {
-                        self.ff_env_val = v;
-                    }
-                }
-                self.ff_env_val * self.ff_mod_depth
-            }
-            FfModMode::CpuDriven => 0.0, // FR30 CPU directly updates self.ff_bias_base via K018 reg 5!
-        };
+        if !self.gate {
+            self.ff_env_stage = HarmStage::Release;
+        }
+        let stage = self.ff_env_stage;
+        let target = self.ff_env_l[stage as usize];
+        let step = self.ff_env_r[stage as usize] * hop_dt;
+        let delta = target - self.ff_env_val;
+        if delta.abs() <= step {
+            self.ff_env_val = target;
+            self.ff_env_stage = stage.next(self.ff_env_loop);
+        } else {
+            self.ff_env_val += step.copysign(delta);
+        }
+        let ff_mod = self.ff_env_val * self.ff_mod_depth * ifft.ff_mod_bands;
 
         let ff_bias = (self.ff_bias_base - 32.0) + ff_mod;
         // Fast path: if all harmonic envelopes have settled AND formant bias hasn't moved, reuse current frame!
@@ -956,86 +886,22 @@ impl AdditiveVoice {
                 break;
             }
 
-            // Step authentic K018-FP 4-stage harmonic envelope with per-stage progress timer
-            // so zero-delta stages (e.g. MORF l1=0 silent-attack delay) hold for their full duration.
-            let cur = self.harm_raw[h];
-            let next = match self.harm_stage[h] {
-                HarmStage::Attack => {
-                    all_settled = false;
-                    let tgt = self.harm_l1[h];
-                    let r = self.harm_r_atk[h];
-                    if r == 0.0 {
-                        cur // HOLD
-                    } else {
-                        let v = cur + (tgt - cur) * r;
-                        self.harm_prog[h] += (1.0 - self.harm_prog[h]) * r;
-                        if self.harm_prog[h] >= 0.996 {
-                            self.harm_stage[h] = HarmStage::Decay1;
-                            self.harm_prog[h] = 0.0;
-                            tgt
-                        } else {
-                            v
-                        }
-                    }
-                }
-                HarmStage::Decay1 => {
-                    all_settled = false;
-                    let tgt = self.harm_l2[h];
-                    let r = self.harm_r_d1[h];
-                    if r == 0.0 {
-                        cur
-                    } else {
-                        let v = cur + (tgt - cur) * r;
-                        self.harm_prog[h] += (1.0 - self.harm_prog[h]) * r;
-                        if self.harm_prog[h] >= 0.996 {
-                            self.harm_stage[h] = HarmStage::Sustain;
-                            self.harm_prog[h] = 0.0;
-                            tgt
-                        } else {
-                            v
-                        }
-                    }
-                }
-                HarmStage::Sustain => {
-                    let tgt = self.harm_l3[h];
-                    let r = self.harm_r_d2[h];
-                    if r == 0.0 {
-                        cur
-                    } else {
-                        self.harm_prog[h] += (1.0 - self.harm_prog[h]) * r;
-                        if self.harm_prog[h] >= 0.996 {
-                            match self.harm_loop[h] {
-                                HarmLoop::Loop1 => {
-                                    self.harm_stage[h] = HarmStage::Attack;
-                                    self.harm_prog[h] = 0.0;
-                                    all_settled = false;
-                                }
-                                HarmLoop::Loop2 => {
-                                    self.harm_stage[h] = HarmStage::Decay1;
-                                    self.harm_prog[h] = 0.0;
-                                    all_settled = false;
-                                }
-                                HarmLoop::Off => {}
-                            }
-                            tgt
-                        } else {
-                            all_settled = false;
-                            cur + (tgt - cur) * r
-                        }
-                    }
-                }
-                HarmStage::Release => {
-                    let tgt = self.harm_l4[h];
-                    let r = self.harm_r_rel[h];
-                    self.harm_prog[h] += (1.0 - self.harm_prog[h]) * r;
-                    if self.harm_prog[h] >= 0.997 {
-                        tgt
-                    } else {
-                        all_settled = false;
-                        cur + (tgt - cur) * r
-                    }
-                }
+            // Exponential approach; a stage ends within one LSB of its target.
+            let stage = self.harm_stage[h];
+            let (tgt, r) = match stage {
+                HarmStage::Attack => (self.harm_l1[h], self.harm_r_atk[h]),
+                HarmStage::Decay1 => (self.harm_l2[h], self.harm_r_d1[h]),
+                HarmStage::Sustain => (self.harm_l3[h], self.harm_r_d2[h]),
+                HarmStage::Release => (self.harm_l4[h], self.harm_r_rel[h]),
             };
+            let mut next = self.harm_raw[h] + (tgt - self.harm_raw[h]) * r;
+            if (tgt - next).abs() <= K018_ENV_EPS {
+                next = tgt;
+                self.harm_stage[h] = stage.next(self.harm_loop[h]);
+            }
+            if next != self.harm_raw[h] || self.harm_stage[h] != stage {
+                all_settled = false;
+            }
             self.harm_raw[h] = next;
 
             // Apply K018-FP 128-Band Formant Filter (1 band per semitone, precomputed log2 table!)
@@ -1050,7 +916,7 @@ impl AdditiveVoice {
                 self.ff_table[b0] + (self.ff_table[b0 + 1] - self.ff_table[b0]) * frac
             };
 
-            let amp = next * ff_gain * scale;
+            let amp = next * self.harm_base[h] * ff_gain * scale;
             if amp > 1e-6 {
                 shaped[h] = amp;
                 active_h = h + 1;
@@ -1305,24 +1171,19 @@ impl K5000Synth {
         voice.dca_gain = 0.0; // smooth 1 ms fade-in
         voice.dcf_cutoff_hz = voice.dcf_target_hz;
         voice.update_svf_coeffs(self.sample_rate);
-        voice.load_k018_state(
-            k018_ram,
-            self.sample_rate,
-            &self.ifft,
-            self.last_midi_velocity,
-        );
+        voice.load_k018_state(k018_ram, self.sample_rate, &self.ifft);
         voice.sync_pan_from_k015();
 
         if self.trace {
             println!(
-                "[K018 v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz Q={:.2} harms={:2} ff_mode={:?} ff_bias={:.0} pan=0x{:02X} am={:?}",
+                "[K018 v{:02}] ON  freq={:7.2}Hz dca={:3} cut={:5.0}Hz Q={:.2} harms={:2} ff_depth={:.2} ff_bias={:.0} pan=0x{:02X} am={:?}",
                 v,
                 voice.freq_hz,
                 voice.k015_voice[5],
                 voice.dcf_target_hz,
                 voice.dcf_q,
                 voice.max_active_harm,
-                voice.ff_mod_mode,
+                voice.ff_mod_depth,
                 voice.ff_bias_base,
                 voice.k015_keyon[0x1A],
                 voice.am_role
@@ -1389,12 +1250,12 @@ impl K5000Synth {
                     voice.env_settled = false;
                     for h in 0..voice.max_active_harm {
                         voice.harm_stage[h] = HarmStage::Release;
-                        voice.harm_prog[h] = 0.0;
                     }
                 }
             }
             // Reg 4 (`0x800100 + v*2`): bit 15 = K018 voice run/mute flag (cleared at 0x1742f6)
             4 => {
+                voice.sync_formant_regs();
                 let was_run = (old & 0x8000) != 0;
                 let now_run = (val & 0x8000) != 0;
                 if was_run && !now_run && voice.gate {
@@ -1402,14 +1263,11 @@ impl K5000Synth {
                     voice.env_settled = false;
                     for h in 0..voice.max_active_harm {
                         voice.harm_stage[h] = HarmStage::Release;
-                        voice.harm_prog[h] = 0.0;
                     }
                 }
             }
-            // Reg 5 (`0x800140 + v*2`): live CPU-driven Formant Filter Bias (LFO/aftertouch/CC)!
-            5 => {
-                voice.ff_bias_base = ((val >> 8) & 0x7F) as f32;
-            }
+            // Regs 5..9: formant bias and envelope, rewritten live by LFO / aftertouch / CC
+            5..=9 => voice.sync_formant_regs(),
             _ => {}
         }
     }
@@ -1760,84 +1618,80 @@ mod tests {
     }
 
     #[test]
-    fn k018_rate_zero_is_true_hold() {
-        assert_eq!(k018_rate9_to_frame_coeff(0, 44_100.0), 0.0);
-        assert!(k018_rate9_to_frame_coeff(1, 44_100.0) > 0.0);
-        assert!(
-            k018_rate9_to_frame_coeff(0x1FF, 44_100.0) > k018_rate9_to_frame_coeff(0x80, 44_100.0)
-        );
+    fn k018_level_codes_match_os_tables() {
+        // Entries of the OS tables 0x1999FC (6-bit, scaled by 32) and 0x199D10 (signed 7-bit).
+        for (lvl, want) in [(0, 0), (7, 0xE0), (17, 0x240), (40, 0x1000), (63, 0x7800)] {
+            assert_eq!(k018_float(lvl, 3) * 32, want, "level {lvl}");
+        }
+        for (code, want) in [(0x01, 1.0), (0x0F, -1.0), (0x40, 64.0), (0x38, -64.0)] {
+            assert_eq!(k018_signed7(code) * 960.0, want, "code {code:#04x}");
+        }
+        assert_eq!(k018_signed7(0x77), 1.0);
+        assert_eq!(k018_signed7(0x79), -1.0);
     }
 
     #[test]
-    fn k018_slow_attack_uses_midi_velocity_and_respects_zero_attack_and_long_release() {
-        let mut synth = K5000Synth::new(44_100.0);
-        // Set up K018 shared RAM:
-        //   page 0 (0x000..0x07F): Soft harmonics = 0
-        //   page 1 (0x080..0x0FF): Loud harmonics = max (0xFE00)
-        //   page 2 (0x100..0x17F): Formant table = open (0xFE)
-        //   rate_blk 1 (0x200..0x3FF): 4-stage envelopes
-        let mut k018_ram = vec![0u8; 4096];
-        // Formant page (page 2 = 0x100): all open
-        for b in 0..128 {
-            k018_ram[0x100 + b] = 0xFE;
+    fn k018_harmonic_rates_give_equal_times_for_any_level_difference() {
+        // Row/column samples of OS rate table 0x195AFC: [difference code - 1][time = 32].
+        let frames =
+            |diff: f32, rate: u32| (diff / 960.0 / K018_ENV_EPS).ln() / k018_float(rate, 5) as f32;
+        let full = frames(k018_float(61, 3) as f32, 333);
+        for (code, rate) in [(1, 285), (7, 304), (31, 322)] {
+            let t = frames(k018_float(code, 3) as f32, rate);
+            assert!((t / full - 1.0).abs() < 0.05, "code {code}: {t} vs {full}");
         }
-        let mut write_u16 = |off: usize, val: u16| {
-            k018_ram[off] = (val >> 8) as u8;
-            k018_ram[off + 1] = (val & 0xFF) as u8;
+        assert_eq!(k018_rate9_to_hop_coeff(0, 44_100.0, 20.0), 0.0);
+        assert_eq!(k018_rate9_to_hop_coeff(0x1FF, 44_100.0, 20.0), 1.0);
+    }
+
+    #[test]
+    fn k018_formant_lfo_rate_keeps_period_for_any_depth() {
+        // Rate bytes the OS writes for triangle speed 64 at depths 16 / 32 / 63.
+        for (level, rate) in [(0x20, 0x10), (0x40, 0x30), (0x77, 0x6E)] {
+            let period = 4.0 * k018_signed7(level) / k018_rate8_to_slope(rate);
+            assert!(
+                (period - 0.379).abs() < 0.03,
+                "level {level:#x}: {period} s"
+            );
+        }
+    }
+
+    #[test]
+    fn k018_soft_loud_crossfade_and_gains_come_from_registers() {
+        // page 0: soft (H0 = 0), page 1: loud (H0 = max), page 2: formant (open), rates at 0x200
+        let mut ram = vec![0u8; 4096];
+        ram[0x80] = 0xFE;
+        ram[0x100..0x180].fill(0xFE);
+        for (stage, word) in [(63u16 << 9) | 0x1FF, 63 << 9, 63 << 9, 1]
+            .into_iter()
+            .enumerate()
+        {
+            ram[0x200 + stage * 2..][..2].copy_from_slice(&word.to_be_bytes());
+        }
+        let mut synth = K5000Synth::new(44_100.0);
+        let voice = &mut synth.voices[0];
+        voice.active = true;
+        voice.is_additive = true;
+        voice.k018_regs[0] = 0x0100;
+        voice.k018_regs[2] = 2;
+        voice.k018_regs[3] = 1;
+        let mut base = |reg1: u16, reg4: u16| {
+            voice.k018_regs[1] = reg1;
+            voice.k018_regs[4] = reg4;
+            voice.load_k018_state(&ram, 44_100.0, &synth.ifft);
+            voice.harm_base[0]
         };
-        // Loud page (page 1 = 0x80): H0 & H1 loud = 0xFE00, Soft page (page 0 = 0x00) = 0x0000
-        write_u16(0x80, 0xFE00);
-        write_u16(0x82, 0xFE00);
-        // Rate block 1 (0x200):
-        //   H0: l1=63 r1=0x1FF, l2=63 r2=0, l3=63 r3=0, l4=0 r_rel=1 (very slow release!)
-        write_u16(0x200, (63 << 9) | 0x1FF);
-        write_u16(0x202, 63 << 9);
-        write_u16(0x204, 63 << 9);
-        write_u16(0x206, 1); // r_rel = 1, l4 = 0
-                             //   H1: l1=0 (MORF silent attack!), r1=0x100, l2=63 r2=0x100
-        write_u16(0x208, 0x100); // l1 = 0!
-        write_u16(0x20A, (63 << 9) | 0x100);
-
-        synth.voices[0].active = true;
-        synth.voices[0].is_additive = true;
-        synth.voices[0].k018_regs[0] = 1 << 8; // loud=page 1, soft=page 0
-        synth.voices[0].k018_regs[2] = 2; // ff=page 2
-        synth.voices[0].k018_regs[3] = 1; // rate_blk=1
-                                          // Simulate slow-attack pad: live K015 DCA [5] == 0, MIDI velocity == 127!
-        synth.voices[0].k015_voice = [0; 7];
-        synth.voices[0].load_k018_state(&k018_ram, 44_100.0, &synth.ifft, 127);
-
-        // Must pick Loud (not Soft=0) despite live DCA gain == 0!
-        assert!(
-            synth.voices[0].harm_l1[0] > 0.5,
-            "Slow-attack pad fell back to Soft=0: {}",
-            synth.voices[0].harm_l1[0]
-        );
-        // Harmonic 1 had l1 == 0 (MORF silent attack) — must NOT get a 0.05 floor burst,
-        // and must remain in Attack stage on frame 1 (zero-delta stage progress timer holds!)
-        assert_eq!(synth.voices[0].harm_l1[1], 0.0);
-        assert_eq!(synth.voices[0].harm_stage[1], HarmStage::Attack);
+        assert_eq!(base(0x3F7F, 0x00FE), 1.0);
+        assert_eq!(base(0x3F00, 0x00FE), 0.0);
+        assert!((base(0x3F40, 0x00FE) - 64.0 / 127.0).abs() < 1e-6);
+        assert!((base(0x377F, 0x00FE) - 0.5).abs() < 1e-6); // 8 gain steps = 6 dB
+        assert!((base(0x3F7F, 0x00EE) - 0.5).abs() < 1e-6); // 8 key-scale steps = 6 dB
 
         // Live pitch shift (>0.5%) must invalidate env_settled so Nyquist bandlimiting updates
-        synth.voices[0].env_settled = true;
-        synth.voices[0].k015_voice[1] = 80;
-        synth.voices[0].sync_pitch_from_k015(44_100.0);
-        assert!(
-            !synth.voices[0].env_settled,
-            "Live pitch change failed to invalidate env_settled"
-        );
-
-        // Verify slow harmonic release (r_rel=1) persists well past 500 ms (~172 frames)
-        let mut cur = synth.voices[0].harm_l1[0];
-        let r = synth.voices[0].harm_r_rel[0];
-        let t = synth.voices[0].harm_l4[0];
-        for _ in 0..172 {
-            cur += (t - cur) * r;
-        }
-        assert!(
-            cur > 0.5 * synth.voices[0].harm_l1[0],
-            "Slow harmonic release truncated prematurely: cur={cur}"
-        );
+        voice.env_settled = true;
+        voice.k015_voice[1] = 80;
+        voice.sync_pitch_from_k015(44_100.0);
+        assert!(!voice.env_settled);
     }
 
     #[test]

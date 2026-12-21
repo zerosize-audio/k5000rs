@@ -192,6 +192,7 @@ fn main() {
                     "er" => p.add_kits[f[0]].harm_env[f[1]].rate[f[2]] = f[3] as u8,
                     "el" => p.add_kits[f[0]].harm_env[f[1]].level[f[2]] = f[3] as u8,
                     "ff" => p.add_kits[f[0]].formant[f[1]] = f[2] as u8,
+                    "lp" => p.add_kits[f[0]].harm_env[f[1]].loop_mode = f[2] as u8,
                     src => p.sources[src.parse::<usize>().unwrap()].raw[f[0]] = f[1] as u8,
                 }
             }
