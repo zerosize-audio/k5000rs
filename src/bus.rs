@@ -4,6 +4,11 @@ use crate::fr30::{Fr30, MemoryBus};
 use crate::synth::K5000Synth;
 use std::collections::VecDeque;
 
+/// CPU cycles from a K015 trigger to its "accepted" interrupt. The OS (0x1152CC) waits for that
+/// interrupt before it keys the next voice, so this sets the offset between the sources of a note:
+/// recordings of Squared and Pulse show 40 to 58 samples, 48 on average.
+const K015_ACCEPT_CYCLES: u32 = 21_400;
+
 /// Silicon-accurate state & bit-banged I2C receiver for one Panasonic MN19412A Effects DSP
 /// (3 chips driven in parallel via MB91101 Port 0x0015 at I2C slave address 0x30).
 #[derive(Debug, Clone)]
@@ -160,6 +165,10 @@ pub struct K5000Bus {
     midi_in_sysex: bool,
     midi_data_expect: u8,
     midi_data_pos: u8,
+    /// Cycles until each K015 reports its last trigger as accepted (ExtIRQ 1 and 2), 0 = idle
+    k015_accept: [u32; 2],
+    /// Triggers written during the current CPU batch, whose accept time starts at its end
+    k015_triggered: [bool; 2],
     pub pending_ext_irq: u8, // bitmask for ExtIRQ 0..7 (mirrors EIRR 0x0094)
     pub timer0_pending: bool,
     pub timer0_cycles: u64,
@@ -238,6 +247,8 @@ impl K5000Bus {
             midi_in_sysex: false,
             midi_data_expect: 0,
             midi_data_pos: 0,
+            k015_accept: [0; 2],
+            k015_triggered: [false; 2],
             pending_ext_irq: 0,
             timer0_pending: false,
             timer0_cycles: 0,
@@ -339,6 +350,11 @@ impl K5000Bus {
     /// eliminating ~90% of redundant `tick_peripherals` calls while remaining cycle-exact!
     #[inline(always)]
     pub fn max_safe_batch_cycles(&self, cap: u32) -> u32 {
+        let cap = self
+            .k015_accept
+            .iter()
+            .filter(|&&c| c > 0)
+            .fold(cap, |cap, &c| cap.min(c));
         if self.irq_dirty
             || self.timer0_pending
             || self.pending_ext_irq != 0
@@ -373,6 +389,17 @@ impl K5000Bus {
     #[inline]
     pub fn tick_peripherals(&mut self, cpu: &mut Fr30, elapsed_cycles: u32) {
         self.synth.advance_cpu(elapsed_cycles);
+        for (chip, left) in self.k015_accept.iter_mut().enumerate() {
+            if std::mem::take(&mut self.k015_triggered[chip]) {
+                *left = K015_ACCEPT_CYCLES;
+            } else if *left > 0 {
+                *left = left.saturating_sub(elapsed_cycles);
+                if *left == 0 {
+                    self.pending_ext_irq |= 0x02 << chip;
+                    self.irq_dirty = true;
+                }
+            }
+        }
         // 1. Reload Timer 0 (TMCSR0 at 0x036: bit 1 = CNTE, bit 3 = INTE)
         let tmcsr0 = u16::from_be_bytes([self.io[0x036], self.io[0x037]]);
         if (tmcsr0 & 0x0002) != 0 {
@@ -678,7 +705,7 @@ impl K5000Bus {
                                 &self.k015_ram[0],
                                 &self.k018_ram[..],
                             );
-                            self.pending_ext_irq |= 0x02;
+                            self.k015_triggered[0] = true;
                             self.irq_dirty = true;
                         }
                     }
@@ -705,7 +732,7 @@ impl K5000Bus {
                                 &self.k015_ram[1],
                                 &self.k018_ram[..],
                             );
-                            self.pending_ext_irq |= 0x04;
+                            self.k015_triggered[1] = true;
                             self.irq_dirty = true;
                         }
                     }
@@ -909,5 +936,22 @@ mod tests {
             bus.write_u8(addr + 1, lo);
         }
         assert_eq!(bus.timer0_period_cycles, 40_008); // 2.0004 ms at 20 MHz
+    }
+
+    #[test]
+    fn k015_reports_a_trigger_as_accepted_after_its_latency() {
+        let mut bus = K5000Bus::new(vec![0; 0x10_0000], 44_100.0);
+        let mut cpu = Fr30::new();
+        bus.write_u8(0x0008_0003, 5);
+        bus.tick_peripherals(&mut cpu, 900); // the batch that ended in the trigger
+        assert_eq!(bus.pending_ext_irq, 0);
+        assert_eq!(
+            bus.max_safe_batch_cycles(u32::MAX).max(64),
+            K015_ACCEPT_CYCLES
+        );
+        bus.tick_peripherals(&mut cpu, K015_ACCEPT_CYCLES - 1);
+        assert_eq!(bus.pending_ext_irq, 0);
+        bus.tick_peripherals(&mut cpu, 1);
+        assert_eq!(bus.pending_ext_irq, 0x02);
     }
 }
