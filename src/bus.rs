@@ -372,6 +372,7 @@ impl K5000Bus {
     /// Advance timers & deliver pending interrupts to the FR30 CPU.
     #[inline]
     pub fn tick_peripherals(&mut self, cpu: &mut Fr30, elapsed_cycles: u32) {
+        self.synth.advance_cpu(elapsed_cycles);
         // 1. Reload Timer 0 (TMCSR0 at 0x036: bit 1 = CNTE, bit 3 = INTE)
         let tmcsr0 = u16::from_be_bytes([self.io[0x036], self.io[0x037]]);
         if (tmcsr0 & 0x0002) != 0 {

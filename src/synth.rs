@@ -11,6 +11,8 @@ use std::f32::consts::{PI, TAU};
 
 pub const NUM_VOICES: usize = 64; // Dual K015-FP chips: Chip 0 = voices 0..32, Chip 1 = voices 32..64
 pub const VOICES_PER_CHIP: usize = 32;
+/// 20 MHz FR30 clock against the 44.1 kHz sample clock
+const CPU_CYCLES_PER_SAMPLE: f64 = 20_000_000.0 / 44_100.0;
 pub const NUM_HARMONICS: usize = 64;
 pub const IFFT_SIZE: usize = 256;
 pub const IFFT_HALF: usize = IFFT_SIZE / 2; // 128-point real-packed IFFT
@@ -473,6 +475,8 @@ pub struct AdditiveVoice {
     pub k015_voice: [u8; 7],
     pub k015_keyon: [u8; 32],
     pub age_samples: u64,
+    /// Samples of the next render block that pass before this voice's trigger is written.
+    start_delay: usize,
     pub silent_samples: u64,
 
     // Click-free de-click tail on voice steal / hard-off
@@ -560,6 +564,7 @@ impl Default for AdditiveVoice {
             k015_voice: [0; 7],
             k015_keyon: [0; 32],
             age_samples: 0,
+            start_delay: 0,
             silent_samples: 0,
             tail_l: 0.0,
             tail_r: 0.0,
@@ -1177,6 +1182,10 @@ pub struct K5000Synth {
     /// Active voice bitmask reported back to K015-FP Chip 0 (bits 0..31 -> 0x0900FC..FF)
     /// and Chip 1 (bits 32..63 -> 0x0B00FC..FF).
     pub active_mask: u64,
+    /// Voices triggered since the CPU clock was last advanced
+    new_keyons: u64,
+    /// CPU cycles executed since the last rendered block
+    block_cycles: u64,
     /// Bitmask of voices with non-zero de-click tails
     pub tail_mask: u64,
 }
@@ -1204,6 +1213,8 @@ impl K5000Synth {
             additive_keyons: 0,
             pcm_keyons: 0,
             active_mask: 0,
+            new_keyons: 0,
+            block_cycles: 0,
             tail_mask: 0,
         }
     }
@@ -1276,6 +1287,8 @@ impl K5000Synth {
         }
 
         self.keyon_count += 1;
+        self.new_keyons |= 1u64 << v;
+        voice.start_delay = 0;
         voice.k015_keyon.copy_from_slice(&k015_ram[0xE0..0x100]);
         voice.fx_bus = usize::from(voice.k015_keyon[0] & 3);
 
@@ -1477,13 +1490,29 @@ impl K5000Synth {
         }
     }
 
+    /// Advance the CPU clock inside the current block. A voice starts on the sample its trigger was
+    /// written, so the sources of one note keep the sub-millisecond offset the OS gives them.
+    #[inline]
+    pub fn advance_cpu(&mut self, cycles: u32) {
+        self.block_cycles += u64::from(cycles);
+        let mut keyed = std::mem::take(&mut self.new_keyons);
+        while keyed != 0 {
+            let v = keyed.trailing_zeros() as usize;
+            keyed &= keyed - 1;
+            self.voices[v].start_delay =
+                (self.block_cycles as f64 / CPU_CYCLES_PER_SAMPLE) as usize;
+        }
+    }
+
     /// Render a block of `n` stereo samples using voice-outer / sample-inner L1-cache-friendly
     /// sparse active-voice bitmask iteration, with hardware K015-FP amplitude modulation between
     /// paired even/odd voices (`2k` Modulator -> `2k+1` Carrier).
     pub fn render_block(&mut self, out: &mut [(f32, f32)]) {
+        self.block_cycles = 0;
         let sr = self.sample_rate;
         let inv_hop = 1.0f32 / (IFFT_HOP as f32);
 
+        let out_len = out.len();
         for chunk in out.chunks_mut(64) {
             let n = chunk.len();
             let mut bus_l = [[0.0f32; 64]; FX_BUSES];
@@ -1544,6 +1573,13 @@ impl K5000Synth {
                     self.voices[v].am_role == AmRole::Carrier && am_mod_voice == v.wrapping_sub(1);
 
                 let voice = &mut self.voices[v];
+                let start = voice.start_delay;
+                if start >= n {
+                    // Triggered while no audio was being rendered, or in a later chunk
+                    voice.start_delay = if start < out_len { start - n } else { 0 };
+                    continue;
+                }
+                voice.start_delay = 0;
                 let (buf_l, buf_r) = (&mut bus_l[voice.fx_bus], &mut bus_r[voice.fx_bus]);
                 voice.tick_lfo(n as f32 / sr);
                 voice.advance_dcf(n, cut_alpha, sr, &self.ifft);
@@ -1559,7 +1595,7 @@ impl K5000Synth {
                     let mut phase = voice.phase;
                     let phase_inc = voice.phase_inc * voice.lfo_pitch_mul;
 
-                    for i in 0..n {
+                    for i in start..n {
                         if voice.hop_pos >= IFFT_HOP {
                             voice.hop_pos = 0;
                             voice.compute_next_ifft_frame(sr, &self.ifft);
@@ -1617,7 +1653,7 @@ impl K5000Synth {
                     let mut pos = voice.pcm_pos;
                     let rom_len = rom.len();
 
-                    for i in 0..n {
+                    for i in start..n {
                         let mut raw_sample = if len > 1 && base + len <= rom_len {
                             if looped {
                                 if pos >= len_f {
@@ -1746,6 +1782,26 @@ mod tests {
             max_err < 1e-4,
             "128-pt real-packed IFFT diverged from direct sine sum: max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn voices_start_on_the_sample_their_trigger_was_written() {
+        // The OS keys the two sources of a note about 4300 CPU cycles (0.21 ms) apart.
+        let mut synth = K5000Synth::new(44_100.0);
+        for (v, cycles) in [(0, 3_000), (1, 4_300)] {
+            synth.new_keyons = 1 << v;
+            synth.advance_cpu(cycles);
+            synth.voices[v].is_additive = true;
+            synth.voices[v].active = true;
+            synth.voices[v].gate = true;
+            synth.voices[v].phase_inc = 1.0;
+        }
+        synth.active_mask = 0b11;
+        synth.render_block(&mut [(0.0, 0.0); 32]);
+        assert_eq!(synth.voices[0].phase, 32.0 - 6.0);
+        assert_eq!(synth.voices[1].phase, 32.0 - 16.0);
+        synth.render_block(&mut [(0.0, 0.0); 32]);
+        assert_eq!(synth.voices[1].phase, 64.0 - 16.0);
     }
 
     #[test]
