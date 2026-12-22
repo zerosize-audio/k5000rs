@@ -496,7 +496,10 @@ pub struct AdditiveVoice {
     //   key-on 0xF0 = DCF depth (0..63), 0xF5 = wave, 0xF6 = delay, 0xF7 = fade-in (bit 7 set)
     pub lfo_phase: f32,
     pub lfo_time: f32,
+    /// Value the random LFO wave holds for this cycle
     pub lfo_rand: f32,
+    /// Generator state of the random wave; it runs on across notes
+    lfo_noise: u32,
     /// Current LFO pitch multiplier (applied to the oscillator increment).
     pub lfo_pitch_mul: f64,
     /// Current LFO cutoff offset (register steps) and DCA multiplier.
@@ -528,6 +531,7 @@ impl Default for AdditiveVoice {
             lfo_phase: 0.0,
             lfo_time: 0.0,
             lfo_rand: 0.0,
+            lfo_noise: 0x2545_F491,
             lfo_pitch_mul: 1.0,
             lfo_cut_steps: 0.0,
             lfo_dca_mul: 1.0,
@@ -883,10 +887,10 @@ impl AdditiveVoice {
             4 => 1.0 - 2.0 * ph,                                // sawtooth
             5 => (ph * std::f32::consts::TAU).sin(),            // sine
             _ => {
-                // random: new value each cycle
+                // Random: one value per cycle, the first drawn at key-on. In the Meltonin
+                // recording each note starts off its semitone and holds that pitch for a cycle.
                 if ph < prev {
-                    let x = (self.lfo_time * 12_345.679).sin() * 43_758.547;
-                    self.lfo_rand = 2.0 * (x - x.floor()) - 1.0;
+                    self.draw_lfo_rand();
                 }
                 self.lfo_rand
             }
@@ -898,6 +902,21 @@ impl AdditiveVoice {
         let dca_dep = f32::from(dca_raw & 0x3F) / 32.0;
         let dca_l = if (dca_raw & 0x80) != 0 { -lg } else { lg };
         self.lfo_dca_mul = 1.0 - dca_dep.min(1.0) * 0.5 * (1.0 - dca_l);
+    }
+
+    fn restart_lfo(&mut self) {
+        self.lfo_phase = 0.0;
+        self.lfo_time = 0.0;
+        self.draw_lfo_rand();
+    }
+
+    fn draw_lfo_rand(&mut self) {
+        let mut x = self.lfo_noise ^ (self.chip_voice as u32).wrapping_mul(0x9E37_79B9);
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.lfo_noise = x;
+        self.lfo_rand = (x >> 8) as f32 / 8_388_608.0 - 1.0;
     }
 
     #[inline]
@@ -1336,8 +1355,7 @@ impl K5000Synth {
                 voice.gate = voice.active;
                 voice.age_samples = 0;
                 voice.silent_samples = 0;
-                voice.lfo_phase = 0.0;
-                voice.lfo_time = 0.0;
+                voice.restart_lfo();
                 voice.start_dca();
                 voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
                 voice.start_dcf(self.sample_rate, &self.ifft);
@@ -1378,8 +1396,7 @@ impl K5000Synth {
         voice.gate = true;
         voice.age_samples = 0;
         voice.silent_samples = 0;
-        voice.lfo_phase = 0.0;
-        voice.lfo_time = 0.0;
+        voice.restart_lfo();
         voice.phase = 0.0;
         self.active_mask |= 1u64 << v;
 
@@ -1872,6 +1889,31 @@ mod tests {
             k018_rate9_to_hop_coeff(0x1FF, 44_100.0, HARM_ENV_LOG2_SCALE),
             1.0
         );
+    }
+
+    #[test]
+    fn random_lfo_draws_a_value_at_key_on_and_holds_it_for_a_cycle() {
+        let mut voice = AdditiveVoice::default();
+        voice.k015_voice[2] = 0x7F; // vibrato depth
+        voice.k015_voice[4] = 60; // speed: 1.18 Hz
+        voice.k015_keyon[0x15] = 0; // random wave
+        let mut first = Vec::new();
+        for _ in 0..8 {
+            voice.restart_lfo();
+            voice.tick_lfo(0.01);
+            let start = voice.lfo_pitch_mul;
+            first.push(start);
+            for _ in 0..80 {
+                voice.tick_lfo(0.01);
+                assert_eq!(voice.lfo_pitch_mul, start);
+            }
+            for _ in 0..10 {
+                voice.tick_lfo(0.01);
+            }
+            assert_ne!(voice.lfo_pitch_mul, start);
+        }
+        first.dedup();
+        assert_eq!(first.len(), 8, "every note draws its own value");
     }
 
     #[test]
