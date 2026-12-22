@@ -19,8 +19,6 @@ pub const NUM_HARMONICS: usize = 64;
 pub const IFFT_SIZE: usize = 512;
 pub const IFFT_HALF: usize = IFFT_SIZE / 2; // half-size real-packed IFFT
 pub const IFFT_MASK: usize = IFFT_SIZE - 1;
-/// Update K018-FP IFFT wavetable frames every 64 audio samples (~1.45 ms at 44.1 kHz)
-pub const IFFT_HOP: usize = 64;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
 const K018_SUM_SCALE: f32 = 1.0 / K018_CLIP_LEVEL;
 /// Digital full scale of one voice. The K018 output and both DCF stages saturate here (measured:
@@ -281,6 +279,14 @@ const HARM_SEMITONES: [f32; NUM_HARMONICS] = [
 /// 0x199A7C (2.0004 ms ticks) / 0x199B7C (chip frames) = 5.82 for every speed, i.e. 11.6 ms.
 const K018_FRAME_SEC: f32 = 512.0 / 44_100.0;
 
+/// Host samples per K018 frame. The chip recomputes envelopes, formant position and spectrum once
+/// per frame and fades between frames. Fast formant LFOs show it: Frogs sweeps at 13.8 Hz, and its
+/// recording repeats every 25 frames (0.2905 s) at every pitch, as such a sweep does when sampled
+/// once per frame.
+fn k018_hop(sample_rate: f32) -> usize {
+    ((K018_FRAME_SEC * sample_rate).round() as usize).max(1)
+}
+
 /// The K018's unsigned minifloat: `mant_bits` of mantissa with a hidden one, exponent above.
 /// The OS encoder at 0x1749A4..0x1749F4 builds rate bytes in exactly this format.
 #[inline]
@@ -352,7 +358,7 @@ fn k018_rate9_to_hop_coeff(rate9: u16, sample_rate: f32, log2_scale: f32) -> f32
         return 1.0;
     }
     let k = (k018_float(r, 5) as f32 * (-log2_scale).exp2()).min(1.0);
-    let hops = IFFT_HOP as f32 / sample_rate / K018_FRAME_SEC;
+    let hops = k018_hop(sample_rate) as f32 / sample_rate / K018_FRAME_SEC;
     1.0 - (1.0 - k).powf(hops)
 }
 
@@ -376,8 +382,9 @@ impl HarmStage {
         match (self, looping) {
             (Self::Attack, _) => Self::Decay1,
             (Self::Decay1, _) => Self::Sustain,
-            (Self::Sustain, HarmLoop::Loop1) => Self::Attack,
-            (Self::Sustain, HarmLoop::Loop2) => Self::Decay1,
+            // The OS programs the triangle LFO as Loop 1; only a return to Decay 1 gives it the
+            // period of the speed table (and of the Frogs recording). The sawtooth is Loop 2.
+            (Self::Sustain, HarmLoop::Loop1 | HarmLoop::Loop2) => Self::Decay1,
             (stage, _) => stage,
         }
     }
@@ -386,7 +393,7 @@ impl HarmStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarmLoop {
     Off,
-    /// Loop 1 (`w1.b15=1, w2.b15=1`): D2 end loops back to Attack
+    /// Loop 1 (`w1.b15=1, w2.b15=1`): D2 end loops back to Decay1
     Loop1,
     /// Loop 2 (`w1.b15=0, w2.b15=1`): D2 end loops back to Decay1
     Loop2,
@@ -1088,26 +1095,37 @@ impl AdditiveVoice {
         self.frame_prev.copy_from_slice(&self.frame_curr);
     }
 
-    /// Advance per-harmonic envelopes & Formant Filter modulation by one K018-FP frame (`IFFT_HOP`
+    /// Advance per-harmonic envelopes & Formant Filter modulation by one K018-FP frame (`k018_hop`
     /// samples) and run the 256-point Radix-2 IFFT to produce the next time-domain wavetable!
     #[inline]
     fn compute_next_ifft_frame(&mut self, sr: f32, ifft: &IfftTables) {
         self.frame_prev.copy_from_slice(&self.frame_curr);
 
         // Advance Formant Filter LFO / 4-Stage Hardware Envelope modulation
-        let hop_dt = (IFFT_HOP as f32) / sr;
+        let hop_dt = k018_hop(sr) as f32 / sr;
         if !self.gate {
             self.ff_env_stage = HarmStage::Release;
         }
-        let stage = self.ff_env_stage;
-        let target = self.ff_env_l[stage as usize];
-        let step = self.ff_env_r[stage as usize] * hop_dt;
-        let delta = target - self.ff_env_val;
-        if delta.abs() <= step {
-            self.ff_env_val = target;
+        // A ramp that reaches its target within the frame spends the rest of the frame on the next
+        // stage, so fast LFOs keep their period although the spectrum follows only once per frame.
+        let mut left = hop_dt;
+        for _ in 0..16 {
+            let stage = self.ff_env_stage;
+            let delta = self.ff_env_l[stage as usize] - self.ff_env_val;
+            let slope = self.ff_env_r[stage as usize];
+            if delta.abs() > slope * left {
+                self.ff_env_val += (slope * left).copysign(delta);
+                break;
+            }
+            self.ff_env_val += delta;
             self.ff_env_stage = stage.next(self.ff_env_loop);
-        } else {
-            self.ff_env_val += step.copysign(delta);
+            if slope <= 0.0 {
+                break;
+            }
+            left -= delta.abs() / slope;
+            if delta == 0.0 && self.ff_env_stage == stage {
+                break;
+            }
         }
         let ff_mod = self.ff_env_val * self.ff_mod_depth * ifft.ff_mod_bands;
 
@@ -1534,7 +1552,8 @@ impl K5000Synth {
     pub fn render_block(&mut self, out: &mut [(f32, f32)]) {
         self.block_cycles = 0;
         let sr = self.sample_rate;
-        let inv_hop = 1.0f32 / (IFFT_HOP as f32);
+        let hop = k018_hop(sr);
+        let inv_hop = 1.0 / hop as f32;
 
         let out_len = out.len();
         for chunk in out.chunks_mut(64) {
@@ -1620,7 +1639,7 @@ impl K5000Synth {
                     let phase_inc = voice.phase_inc * voice.lfo_pitch_mul;
 
                     for i in start..n {
-                        if voice.hop_pos >= IFFT_HOP {
+                        if voice.hop_pos >= hop {
                             voice.hop_pos = 0;
                             voice.compute_next_ifft_frame(sr, &self.ifft);
                         }
@@ -1930,6 +1949,25 @@ mod tests {
                 "level {level:#x}: {period} s"
             );
         }
+    }
+
+    #[test]
+    fn triangle_formant_lfo_sweeps_at_the_programmed_rate() {
+        // Registers the OS writes for Frogs (triangle, speed 117), whose recording sweeps at 13.8 Hz
+        let mut voice = AdditiveVoice::default();
+        voice.k018_regs[6..10].copy_from_slice(&[0x8FFF, 0xE692, 0xEA92, 0x00BF]);
+        voice.sync_formant_regs();
+        voice.gate = true;
+        let ifft = IfftTables::new(44_100.0);
+        let frames = 2_000;
+        let (mut upward, mut last) = (0, 0.0f32);
+        for _ in 0..frames {
+            voice.compute_next_ifft_frame(44_100.0, &ifft);
+            upward += u32::from(last < 0.0 && voice.ff_env_val >= 0.0);
+            last = voice.ff_env_val;
+        }
+        let hz = upward as f32 / (frames as f32 * K018_FRAME_SEC);
+        assert!((hz - 13.8).abs() < 0.2, "{hz} Hz");
     }
 
     #[test]

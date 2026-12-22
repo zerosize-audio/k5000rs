@@ -1104,13 +1104,9 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     0.04,
                     0.24,
                 ),
-                // #360 Cave Spect. Noise Loop: dark hollow cavernous drone + soft wind (AZOIC, Chroom)
-                _ => (
-                    &[(128.0, 0.72), (192.0, 0.40), (256.0, 0.28), (384.0, 0.16)],
-                    0.10,
-                    0.025,
-                    0.32,
-                ),
+                // #360 Cave Spect. Noise Loop: noise only. The Frogs recording has a noise floor under
+                // its notes but no steady tone.
+                _ => (&[], 0.10, 0.025, 0.32),
             };
             for &(cyc, a) in modes {
                 let w = std::f64::consts::TAU * cyc / (n as f64);
