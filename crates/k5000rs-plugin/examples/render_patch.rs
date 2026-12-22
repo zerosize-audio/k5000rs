@@ -159,6 +159,13 @@ fn main() {
     }
     cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
     step(&mut cpu, &mut bus, 25_000_000);
+    if env::var_os("K5000_IODUMP").is_some() {
+        for a in (0..0x800).step_by(16) {
+            if bus.io[a..a + 16].iter().any(|&b| b != 0) {
+                println!("{a:03x}: {:02x?}", &bus.io[a..a + 16]);
+            }
+        }
+    }
     bus.sync_fx();
 
     let base_slot = native.unwrap_or_else(|| {
@@ -168,7 +175,7 @@ fn main() {
             .unwrap_or(0)
     });
     bus.push_midi(&[0xB0, 123, 0, 0xB0, 0, 100, 0xB0, 32, 0, 0xC0, base_slot]);
-    step(&mut cpu, &mut bus, 3_000_000);
+    step(&mut cpu, &mut bus, 20_000_000); // let the OS fade the effects back in
     bus.synth.reset_voices();
     bus.sync_fx();
 
@@ -223,7 +230,7 @@ fn main() {
         }
         name = next.name();
         eprintln!("applied '{}' ({} params still differ)", name, left);
-        step(&mut cpu, &mut bus, 2_000_000);
+        step(&mut cpu, &mut bus, 20_000_000);
         bus.synth.reset_voices();
         bus.sync_fx();
     }

@@ -241,8 +241,8 @@ impl K5000Bus {
             pending_ext_irq: 0,
             timer0_pending: false,
             timer0_cycles: 0,
-            // ~20 MHz / 1000 Hz = 20,000 cycles per 1 ms tick (Reload Timer 0)
-            timer0_period_cycles: 20_000,
+            // Reload timer 0 at reset; reprogrammed by `update_timer0_period`.
+            timer0_period_cycles: 2 * 0x1_0000,
             irq_dirty: false,
             fx_dirty: true,
             synth: K5000Synth::new(sample_rate),
@@ -354,6 +354,19 @@ impl K5000Bus {
         } else {
             cap
         }
+    }
+
+    /// Underflow period of reload timer 0 in peripheral clocks: `(TMRLR0 + 1) * prescaler`, with the
+    /// prescaler from TMCSR0 bits 11..10 (2, 8 or 32). The OS (0x111E30) writes 5000 and /8, and its
+    /// MIDI baud rate (U-TIMER 0 reload 19 = clock / 640) fixes the clock at 20 MHz: a 2.0004 ms tick.
+    fn update_timer0_period(&mut self) {
+        let reload = u64::from(u16::from_be_bytes([self.io[0x030], self.io[0x031]]));
+        let prescaler = match (self.io[0x036] >> 2) & 3 {
+            0 => 2,
+            1 => 8,
+            _ => 32,
+        };
+        self.timer0_period_cycles = (reload + 1) * prescaler;
     }
 
     /// Advance timers & deliver pending interrupts to the FR30 CPU.
@@ -633,8 +646,13 @@ impl K5000Bus {
                             self.pending_ext_irq &= val;
                             self.io[0x094] = self.pending_ext_irq;
                         }
+                        0x0030 | 0x0031 => {
+                            self.io[off] = val;
+                            self.update_timer0_period();
+                        }
                         0x0036 | 0x0037 => {
                             self.io[off] = val;
+                            self.update_timer0_period();
                             if (self.io[0x037] & 0x04) == 0 {
                                 self.timer0_pending = false;
                             }
@@ -873,5 +891,22 @@ impl MemoryBus for K5000Bus {
             }
         }
         self.write_u32_slow(addr, val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_timer_setup_gives_a_2_ms_tick() {
+        let mut bus = K5000Bus::new(vec![0; 0x10_0000], 44_100.0);
+        // STMATE.SYS 0x111E48..0x111E56
+        for (addr, val) in [(0x036, 0x041Bu16), (0x030, 5000)] {
+            let [hi, lo] = val.to_be_bytes();
+            bus.write_u8(addr, hi);
+            bus.write_u8(addr + 1, lo);
+        }
+        assert_eq!(bus.timer0_period_cycles, 40_008); // 2.0004 ms at 20 MHz
     }
 }

@@ -20,30 +20,39 @@ pub const IFFT_HOP: usize = 64;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
 const K018_SUM_SCALE: f32 = 0.30;
 
-/// K015-FP DCF cutoff byte -> Hz map (exponential). Everything about the filter that the OS
-/// shows (two stages, their register fields, ramps, live cutoff) is decoded; the four constants
-/// below are properties of the silicon and are fitted against hardware recordings.
-/// The slope agrees with the OS: full key scaling adds 36 cutoff steps per keyboard octave.
-const DCF_STEPS_PER_OCTAVE: f32 = 36.0;
-const DCF_LO_HZ: f32 = 102.0;
-/// Q of one 2-pole DCF stage per 2-bit resonance code.
-const DCF_STAGE_Q: [f32; 4] = [0.707, 1.0, 1.414, 2.0];
+/// The K018 saturates the harmonic sum at this multiple of one full-level harmonic, before the
+/// filter: patches with many harmonics at level 127 show the spectrum of a clipped waveform.
+const K018_CLIP_LEVEL: f32 = 1.4;
+
+/// K015-FP DCF cutoff in Hz per unit of the cutoff byte, which is a minifloat like every other rate
+/// of the chip (3-bit exponent, 5-bit mantissa). Measured: per-harmonic levels of 12 filtered
+/// additive patches fit best at 4.95 (4.4: +0.17 dB, 5.4: +0.21 dB, best exponential law: +0.05 dB),
+/// i.e. 20 kHz for code 255.
+const DCF_HZ_PER_UNIT: f32 = 4.95;
+/// Volume codes per doubling of amplitude: the OS linearises envelopes, velocity and volume
+/// through table 0x179B01, which is `127 + 16 * log2(x / 127)`.
+const DCA_STEPS_PER_OCTAVE: f32 = 16.0;
+/// Q of one 2-pole DCF stage per 2-bit resonance code: Butterworth, then a factor `1 + sqrt(2)` per
+/// code. Isolated notes give 0.71 (static filters), 1.71 (A049, A052), ~4 (A023) and 10..12 (A054).
+const DCF_STAGE_Q: [f32; 4] = [0.707, 1.707, 4.121, 9.95];
 /// Gain in dB of one DCF stage per 2-bit level code. Loudness across 46 patches gives
 /// -2.2 +/- 1.2 dB per step; balance inside multi-source patches also prefers -2 dB.
 const DCF_STAGE_LEVEL_DB: [f32; 4] = [0.0, -2.0, -4.0, -6.0];
-/// Rate of the OS envelope service that also defines the unit of the hardware cutoff ramps:
-/// STMATE.SYS rewrites the live cutoff every 2.56 ms.
-const OS_TICK_HZ: f32 = 390.625;
+/// OS time base: reload timer 0 counts 5001 * 8 cycles of the 20 MHz peripheral clock (2.0004 ms).
+/// Envelope times and the matching hardware ramp rates are in these ticks.
+const OS_TICK_HZ: f32 = 20_000_000.0 / (5001.0 * 8.0);
 
 /// Harmonic envelope speed: approach coefficient per chip frame = `float(rate) / 2^this`.
-const HARM_ENV_LOG2_SCALE: f32 = 20.0;
+/// Measured on isolated notes of A056 and A066: 17.0 +/- 0.15.
+const HARM_ENV_LOG2_SCALE: f32 = 17.0;
 /// Formant shift in bands for full envelope level at full depth.
 const FF_MOD_BANDS: f32 = 64.0;
 
 /// K018 formant filter band mapping (see `IfftTables::ff_band_per_st`).
 const FF_BANDS_PER_SEMITONE: f32 = 1.0;
-/// Fitted against hardware recordings (Squared notch, Vector/Melmaker passbands).
-const FF_BAND_OFFSET: f32 = -22.0;
+/// The owner's manual gives band 70 (counted from 1) = 440 Hz at bias 0, and register 5 holds
+/// `key + bias` (A4 = 69), so the register is the band index of the fundamental.
+const FF_BAND_OFFSET: f32 = 0.0;
 
 /// Precomputed 128-point real-packed Radix-2 IFFT tables + static hardware LUTs (zero runtime trig/powf).
 struct IfftTables {
@@ -55,6 +64,8 @@ struct IfftTables {
     /// Precomputed 512-entry K018-FP 9-bit rate -> per-hop smoothing coeff LUT
     rate9_lut: [f32; 512],
     ff_mod_bands: f32,
+    /// Saturation level of the summed waveform, in units of one full-level harmonic
+    clip_level: f32,
     /// Precomputed 256-entry K015-FP DCF cutoff LUT (Hz)
     dcf_cutoff_lut: [f32; 256],
     /// Precomputed 128-entry K015-FP DCA gain LUT
@@ -109,10 +120,9 @@ impl IfftTables {
             *slot = k018_rate9_to_hop_coeff(r as u16, sample_rate, env_scale);
         }
         let ff_mod_bands = env_f("K5000_FF_MOD", FF_MOD_BANDS);
-        let lo = env_f("K5000_DCF_LO", DCF_LO_HZ);
-        let steps = env_f("K5000_DCF_STEPS", DCF_STEPS_PER_OCTAVE);
-        for (i, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
-            *slot = lo * (i as f32 / steps).exp2();
+        let dcf_hz = env_f("K5000_DCF_HZ", DCF_HZ_PER_UNIT);
+        for (code, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
+            *slot = k018_float(code as u32, 5) as f32 * dcf_hz;
         }
         // Calibration aids: comma-separated per-code tables
         let env_4 = |k: &str, d: [f32; 4]| {
@@ -132,9 +142,9 @@ impl IfftTables {
         let ff_flat = std::env::var_os("K5000_FF_FLAT").is_some();
         let mut dca_gain_lut = [0.0f32; 128];
         dca_gain_lut[0] = 0.0;
+        let dca_steps = env_f("K5000_DCA_STEPS", DCA_STEPS_PER_OCTAVE);
         for (i, slot) in dca_gain_lut.iter_mut().enumerate().skip(1) {
-            let norm = (i as f32) / 127.0;
-            *slot = 10.0f32.powf((norm - 1.0) * 1.8);
+            *slot = ((i as f32 - 127.0) / dca_steps).exp2();
         }
         Self {
             bitrev128,
@@ -144,6 +154,7 @@ impl IfftTables {
             pack_sin,
             rate9_lut,
             ff_mod_bands,
+            clip_level: env_f("K5000_CLIP", K018_CLIP_LEVEL),
             dcf_cutoff_lut,
             dca_gain_lut,
             dcf_q,
@@ -250,9 +261,9 @@ const HARM_SEMITONES: [f32; NUM_HARMONICS] = [
     69.994680, 70.295772, 70.591716, 70.882687, 71.168851, 71.450356, 71.727359, 72.000000,
 ];
 
-/// K018 envelope time base: one chip frame is 256 samples at 44.1 kHz. The OS period tables
-/// give the same figure: 0x199A7C (1 ms ticks) / 0x199B7C (chip frames) = 5.82 for every speed.
-const K018_FRAME_SEC: f32 = 256.0 / 44_100.0;
+/// K018 envelope time base: one chip frame is 512 samples at 44.1 kHz. The OS period tables
+/// 0x199A7C (2.0004 ms ticks) / 0x199B7C (chip frames) = 5.82 for every speed, i.e. 11.6 ms.
+const K018_FRAME_SEC: f32 = 512.0 / 44_100.0;
 
 /// The K018's unsigned minifloat: `mant_bits` of mantissa with a hidden one, exponent above.
 /// The OS encoder at 0x1749A4..0x1749F4 builds rate bytes in exactly this format.
@@ -394,6 +405,7 @@ pub struct AdditiveVoice {
     // K015-FP real-time smoothed parameters (driven live by FR30 OS!)
     pub dca_gain: f32,
     pub dca_target: f32,
+    dca_ramp: DcaRamp,
     /// Cutoff currently applied, in Hz (after ramp, smoothing and LFO).
     pub dcf_cutoff_hz: f32,
     /// Smoothed cutoff register value (0..255) and the hardware ramp state.
@@ -489,6 +501,7 @@ impl Default for AdditiveVoice {
             hop_pos: 0,
             dca_gain: 0.0,
             dca_target: 0.0,
+            dca_ramp: DcaRamp::Off,
             dcf_cutoff_hz: 12000.0,
             dcf_code: 255.0,
             dcf_ramp: DcfRamp::Off,
@@ -556,6 +569,25 @@ pub enum DcfRamp {
     /// Fraction covered of the attack or decay-1 segment.
     Attack(f32),
     Decay1(f32),
+}
+
+/// Hardware volume ramp for attacks (and first decays) too fast for the OS envelope service.
+/// Key-on bytes: 17 = attack rate (bit 7 enables the ramp), 18 = peak, 19/20 = rate/target of
+/// the first decay. Slower attacks leave bit 7 clear and the CPU writes voice byte 5 itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DcaRamp {
+    /// Volume follows the live register (voice byte 5).
+    Off,
+    /// Fraction covered of the attack or decay segment.
+    Attack(f32),
+    Decay(f32),
+}
+
+/// Fraction of a volume ramp covered per OS tick: rates are 3-bit-exponent, 4-bit-mantissa
+/// minifloats, and `float(rate) * ticks` is 2048 for the OS's rate table 0x17B176 against its
+/// tick table 0x17AB34.
+fn k015_dca_ramp_per_tick(rate: u8) -> f32 {
+    k018_float(u32::from(rate & 0x7F), 4) as f32 * (1.0 / 2048.0)
 }
 
 /// Fraction of a cutoff ramp covered per OS tick: rates are 3-bit-exponent, 5-bit-mantissa
@@ -634,14 +666,19 @@ impl DcfStage {
     }
 }
 
-/// K015-FP LFO speed byte (0..127) -> Hz. Exponential fit to vibrato measured on hardware
-/// recordings (speed 82..85 -> 3.05 Hz, 89 -> 4.2 Hz, 93 -> 5.0 Hz); about 0.04..30 Hz overall.
+/// Chip sample clock: every K015 phase and time counter advances once per output sample.
+const K015_CLOCK_HZ: f32 = 44_100.0;
+
+/// K015-FP LFO speed byte -> Hz. The byte is a minifloat (3-bit exponent, 4-bit mantissa) added
+/// to a 22-bit phase counter every sample. Vibrato on hardware recordings agrees within 0.5 %:
+/// speed 90 -> 4.37 Hz (measured 4.36), 91 -> 4.54 (4.53), 93 -> 4.88 (4.88).
 pub fn k015_lfo_hz(speed: u8) -> f32 {
-    3.05 * ((speed as f32 - 83.5) / 13.3).exp2()
+    k018_float(u32::from(speed & 0x7F), 4) as f32 * (K015_CLOCK_HZ / (1u32 << 22) as f32)
 }
 
-/// Cents of vibrato per unit of the K015-FP LFO pitch-depth byte (measured: byte 11..13 -> ~±10 c triangle).
-const LFO_CENTS_PER_UNIT: f32 = 0.85;
+/// Cents of vibrato per unit of the K015-FP LFO pitch-depth byte: 3 steps of the 1/256-semitone
+/// pitch register (measured 1.177 +/- 0.02 on hardware recordings).
+const LFO_CENTS_PER_UNIT: f32 = 300.0 / 256.0;
 
 impl AdditiveVoice {
     /// Load both filter stages and the cutoff ramp from the key-on bytes.
@@ -708,25 +745,80 @@ impl AdditiveVoice {
         }
     }
 
+    /// Restart the volume from silence, on the hardware ramp when key-on byte 17 enables it.
+    fn start_dca(&mut self) {
+        self.dca_gain = 0.0;
+        self.dca_ramp = if (self.k015_keyon[0x11] & 0x80) != 0 {
+            DcaRamp::Attack(0.0)
+        } else {
+            DcaRamp::Off
+        };
+    }
+
+    /// Volume to reach by the end of the next `n` samples, before LFO tremolo.
+    fn advance_dca(&mut self, n: usize, sr: f32, tables: &IfftTables) -> f32 {
+        let ticks = n as f32 * OS_TICK_HZ / sr;
+        let gain = |code: u8| tables.dca_gain_lut[usize::from(code & 0x7F)];
+        let [rate, peak, decay_rate, decay_level] =
+            [0x11, 0x12, 0x13, 0x14].map(|i: usize| self.k015_keyon[i]);
+        match self.dca_ramp {
+            DcaRamp::Attack(p) => {
+                let p = p + k015_dca_ramp_per_tick(rate) * ticks;
+                self.dca_ramp = if p < 1.0 {
+                    DcaRamp::Attack(p)
+                } else {
+                    DcaRamp::Decay(0.0)
+                };
+                gain(peak) * p.min(1.0)
+            }
+            DcaRamp::Decay(p) => {
+                let p = p + k015_dca_ramp_per_tick(decay_rate) * ticks;
+                self.dca_ramp = if p < 1.0 {
+                    DcaRamp::Decay(p)
+                } else {
+                    DcaRamp::Off
+                };
+                gain(peak) + (gain(decay_level) - gain(peak)) * p.min(1.0)
+            }
+            DcaRamp::Off => self.dca_target,
+        }
+    }
+
     /// Advance the K015-FP hardware LFO by `dt` seconds and refresh its pitch/cutoff/DCA multipliers.
+    ///
+    /// The oscillator restarts from phase 0 at key-on, waits for the onset delay, then depth fades
+    /// in linearly while the speed rises from `1 - fade_speed / 64` of its setting. Delay and
+    /// fade-in count units of 2048 samples (measured on note-aligned vibrato in recordings).
     fn tick_lfo(&mut self, dt: f32) {
+        const UNIT_SECONDS: f32 = 2048.0 / K015_CLOCK_HZ;
         let wave = self.k015_keyon[0x15];
         let speed = self.k015_voice[4] & 0x7F;
-        let pitch_dep = self.k015_voice[2] as f32;
+        let pitch_dep = f32::from(self.k015_voice[2]);
         let dca_raw = self.k015_voice[6];
-        let dcf_dep = (self.k015_keyon[0x10] & 0x7F) as f32;
+        let dcf_dep = f32::from(self.k015_keyon[0x10] & 0x7F);
+        // Key-on bytes 0xF6..0xF8: bit 7 enables, bits 0..6 are the value
+        let [delay, fade, fade_speed] =
+            [0x16, 0x17, 0x18].map(|i: usize| f32::from(self.k015_keyon[i] & 0x7F));
         self.lfo_time += dt;
-        if pitch_dep == 0.0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0 {
+        let t = self.lfo_time - delay * UNIT_SECONDS;
+        if t <= 0.0 || (pitch_dep == 0.0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0) {
             self.lfo_pitch_mul = 1.0;
             self.lfo_cut_steps = 0.0;
             self.lfo_dca_mul = 1.0;
             return;
         }
+        let fade_in = if fade > 0.0 {
+            (t / (fade * UNIT_SECONDS)).min(1.0)
+        } else {
+            1.0
+        };
+        let start_speed = 1.0 - fade_speed / 64.0;
+        let hz = k015_lfo_hz(speed) * (start_speed + (1.0 - start_speed) * fade_in);
         let prev = self.lfo_phase;
-        self.lfo_phase = (self.lfo_phase + k015_lfo_hz(speed) * dt).fract();
+        self.lfo_phase = (self.lfo_phase + hz * dt.min(t)).fract();
         let ph = self.lfo_phase;
         let l = match wave {
-            1 => 1.0 - 4.0 * (ph - 0.5).abs(), // triangle
+            1 => 1.0 - 4.0 * ((ph + 0.25).fract() - 0.5).abs(), // triangle
             3 => {
                 if ph < 0.5 {
                     1.0
@@ -734,8 +826,8 @@ impl AdditiveVoice {
                     -1.0
                 }
             } // square
-            4 => 1.0 - 2.0 * ph,               // sawtooth
-            5 => (ph * std::f32::consts::TAU).sin(), // sine
+            4 => 1.0 - 2.0 * ph,                                // sawtooth
+            5 => (ph * std::f32::consts::TAU).sin(),            // sine
             _ => {
                 // random: new value each cycle
                 if ph < prev {
@@ -745,23 +837,11 @@ impl AdditiveVoice {
                 self.lfo_rand
             }
         };
-        // Delay onset and fade-in (key-on 0xF6/0xF7, bit 7 = enable flag). Units are not yet
-        // measured on hardware: 20 ms per step for delay, 30 ms per step for fade-in.
-        let delay = (self.k015_keyon[0x16] & 0x7F) as f32 * 0.02;
-        let fade = (self.k015_keyon[0x17] & 0x7F) as f32 * 0.03;
-        let t = self.lfo_time - delay;
-        let g = if t <= 0.0 {
-            0.0
-        } else if fade > 0.0 {
-            (t / fade).min(1.0)
-        } else {
-            1.0
-        };
-        let lg = l * g;
-        self.lfo_pitch_mul = ((pitch_dep * LFO_CENTS_PER_UNIT * lg / 1200.0) as f64).exp2();
-        // DCF depth in cutoff-byte steps (36 steps per octave).
+        let lg = l * fade_in;
+        self.lfo_pitch_mul = f64::from(pitch_dep * LFO_CENTS_PER_UNIT * lg / 1200.0).exp2();
+        // DCF depth in cutoff-byte steps (32 steps per octave).
         self.lfo_cut_steps = dcf_dep * lg;
-        let dca_dep = (dca_raw & 0x3F) as f32 / 32.0;
+        let dca_dep = f32::from(dca_raw & 0x3F) / 32.0;
         let dca_l = if (dca_raw & 0x80) != 0 { -lg } else { lg };
         self.lfo_dca_mul = 1.0 - dca_dep.min(1.0) * 0.5 * (1.0 - dca_l);
     }
@@ -955,7 +1035,7 @@ impl AdditiveVoice {
         }
         let ff_mod = self.ff_env_val * self.ff_mod_depth * ifft.ff_mod_bands;
 
-        let ff_bias = (self.ff_bias_base - 32.0) + ff_mod;
+        let ff_bias = self.ff_bias_base + ff_mod;
         // Fast path: if all harmonic envelopes have settled AND formant bias hasn't moved, reuse current frame!
         if self.env_settled && (ff_bias - self.last_ff_bias).abs() < 0.02 {
             return;
@@ -1020,16 +1100,10 @@ impl AdditiveVoice {
 
         if active_h > 0 {
             ifft.synthesize_frame(&shaped, active_h, &mut self.frame_curr);
-            // Respect K018-FP 16-bit fixed-point wavetable peak headroom (prevents coherent-phase spikes)
-            let mut pk = 0.0f32;
-            for &s in &self.frame_curr {
-                pk = pk.max(s.abs());
-            }
-            if pk > 1.25 {
-                let inv = 1.25 / pk;
-                for s in &mut self.frame_curr {
-                    *s *= inv;
-                }
+            // The chip sums the harmonics in fixed point and saturates.
+            let limit = ifft.clip_level * scale;
+            for s in &mut self.frame_curr {
+                *s = s.clamp(-limit, limit);
             }
         } else {
             self.frame_curr.fill(0.0);
@@ -1198,7 +1272,7 @@ impl K5000Synth {
                 voice.silent_samples = 0;
                 voice.lfo_phase = 0.0;
                 voice.lfo_time = 0.0;
-                voice.dca_gain = 0.0; // smooth 1 ms fade-in
+                voice.start_dca();
                 voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
                 voice.start_dcf(self.sample_rate, &self.ifft);
                 voice.sync_pan_from_k015();
@@ -1252,7 +1326,7 @@ impl K5000Synth {
         }
 
         voice.sync_from_k015(self.sample_rate as f64, &self.ifft);
-        voice.dca_gain = 0.0; // smooth 1 ms fade-in
+        voice.start_dca();
         voice.start_dcf(self.sample_rate, &self.ifft);
         voice.load_k018_state(k018_ram, self.sample_rate, &self.ifft);
         voice.sync_pan_from_k015();
@@ -1424,7 +1498,7 @@ impl K5000Synth {
                 voice.advance_dcf(n, cut_alpha, sr, &self.ifft);
                 let [mut stage1, mut stage2] = voice.dcf_stage;
                 let mut dca = voice.dca_gain;
-                let dca_tgt = voice.dca_target * voice.lfo_dca_mul;
+                let dca_tgt = voice.advance_dca(n, sr, &self.ifft) * voice.lfo_dca_mul;
                 let pan_l = voice.pan_l;
                 let pan_r = voice.pan_r;
                 let mut last_l = voice.last_l;
@@ -1678,20 +1752,55 @@ mod tests {
             let t = frames(k018_float(code, 3) as f32, rate);
             assert!((t / full - 1.0).abs() < 0.05, "code {code}: {t} vs {full}");
         }
-        assert_eq!(k018_rate9_to_hop_coeff(0, 44_100.0, 20.0), 0.0);
-        assert_eq!(k018_rate9_to_hop_coeff(0x1FF, 44_100.0, 20.0), 1.0);
+        assert_eq!(
+            k018_rate9_to_hop_coeff(0, 44_100.0, HARM_ENV_LOG2_SCALE),
+            0.0
+        );
+        assert_eq!(
+            k018_rate9_to_hop_coeff(0x1FF, 44_100.0, HARM_ENV_LOG2_SCALE),
+            1.0
+        );
     }
 
     #[test]
     fn k018_formant_lfo_rate_keeps_period_for_any_depth() {
-        // Rate bytes the OS writes for triangle speed 64 at depths 16 / 32 / 63.
+        // Rate bytes the OS writes for triangle speed 64 at depths 16 / 32 / 63: the OS times the
+        // random wave of the same speed at 379 timer ticks (table 0x199A7C) = 0.758 s.
         for (level, rate) in [(0x20, 0x10), (0x40, 0x30), (0x77, 0x6E)] {
             let period = 4.0 * k018_signed7(level) / k018_rate8_to_slope(rate);
             assert!(
-                (period - 0.379).abs() < 0.03,
+                (period - 0.758).abs() < 0.06,
                 "level {level:#x}: {period} s"
             );
         }
+    }
+
+    #[test]
+    fn k018_saturates_the_harmonic_sum() {
+        // 6 full-level harmonics (soft page) through an open formant filter
+        let mut ram = vec![0u8; 4096];
+        for h in 0..6 {
+            ram[h * 2] = 0xFE;
+        }
+        ram[0x100..0x180].fill(0xFE);
+        for h in 0..64 {
+            for (stage, word) in [(63u16 << 9) | 0x1FF, 63 << 9, 63 << 9, 1]
+                .into_iter()
+                .enumerate()
+            {
+                ram[0x200 + h * 8 + stage * 2..][..2].copy_from_slice(&word.to_be_bytes());
+            }
+        }
+        let mut synth = K5000Synth::new(44_100.0);
+        let voice = &mut synth.voices[0];
+        voice.freq_hz = 100.0;
+        voice.k018_regs[..5].copy_from_slice(&[0x0000, 0x3F00, 2, 1, 0x00FE]);
+        voice.load_k018_state(&ram, 44_100.0, &synth.ifft);
+        let peak = voice.frame_curr.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let limit = K018_CLIP_LEVEL * K018_SUM_SCALE;
+        assert!((peak - limit).abs() < 1e-6, "{peak}");
+        let flat = voice.frame_curr.iter().filter(|s| s.abs() >= limit).count();
+        assert!(flat > 4, "peaks are cut, not scaled: {flat}");
     }
 
     #[test]
