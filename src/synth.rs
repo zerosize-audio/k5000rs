@@ -888,7 +888,10 @@ impl AdditiveVoice {
             5 => (ph * std::f32::consts::TAU).sin(),            // sine
             _ => {
                 // Random: one value per cycle, the first drawn at key-on. In the Meltonin
-                // recording each note starts off its semitone and holds that pitch for a cycle.
+                // recording notes start off their semitone and hold that pitch for a cycle.
+                // The generator itself is not decoded: the first four notes measured all sit
+                // about half a semitone flat, later ones differ, so the chip's sequence may
+                // not be random at key-on, and scores do not tell the variants apart.
                 if ph < prev {
                     self.draw_lfo_rand();
                 }
