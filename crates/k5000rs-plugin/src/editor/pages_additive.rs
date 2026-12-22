@@ -6,7 +6,7 @@ use nih_plug_egui::egui::{self, pos2, vec2, Align2, CornerRadius, Rect, Sense, S
 use super::{
     black_alpha, line_ink, st, Cx, Gui, Page, ACCENT, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
 };
-use crate::patch::{add_idx, FF_LFO_SHAPE_NAMES, FF_SEL_NAMES, HARM_LOOP_NAMES};
+use crate::patch::{add_idx, src_idx, FF_LFO_SHAPE_NAMES, FF_SEL_NAMES, HARM_LOOP_NAMES};
 
 impl Gui {
     // ========================================================================= HARMONICS
@@ -758,7 +758,7 @@ impl Gui {
         // 128-Band Interactive Spectral Curve Drawpad
         cx.caption(
             pos2(48.0, 128.0),
-            "128-BAND SPECTRAL CURVE (1 BAND / SEMITONE)  ·  CLICK & DRAG TO PAINT FORMANT PEAKS",
+            "128-BAND SPECTRAL CURVE (1 BAND / SEMITONE)  ·  MARKER = C4 FUNDAMENTAL  ·  DRAG TO PAINT",
             INK2,
         );
         let plot = Rect::from_min_max(pos2(48.0, 152.0), pos2(W - 48.0, 422.0));
@@ -815,8 +815,10 @@ impl Gui {
         }
         cx.painter().add(Shape::line(pts, st(2.0, INK)));
 
-        // Bias marker vertical line
-        let bias_x = inner.min.x + (ff_bias as f32 / 127.0) * inner.width();
+        // Marker where the fundamental of C4 reads the curve: band = note number + bias
+        let coarse = self.patch.sources[s].raw[src_idx::DCO_COARSE] as i32 - 64;
+        let c4_band = (60 + coarse + ff_bias - 64).clamp(0, 127);
+        let bias_x = inner.min.x + (c4_band as f32 + 0.5) * band_w;
         cx.painter().line_segment(
             [pos2(bias_x, inner.min.y), pos2(bias_x, inner.max.y)],
             st(1.4, ACCENT),

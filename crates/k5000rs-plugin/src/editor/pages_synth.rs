@@ -3,6 +3,8 @@
 
 use nih_plug_egui::egui::{self, pos2, vec2, Align2, CornerRadius, Rect, Sense, Shape, StrokeKind};
 
+use k5000_rs::synth::{dcf_panel_cutoff_hz, dcf_panel_magnitude};
+
 use super::{
     line_ink, parse_label_range, st, Cx, Gui, ACCENT, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
 };
@@ -1424,21 +1426,17 @@ impl Gui {
 }
 
 fn draw_dcf_response_curve(cx: &Cx, rect: Rect, highpass: bool, cutoff: u8, reso: u8) {
-    let cut_norm = (cutoff as f32 / 127.0).clamp(0.02, 0.98);
-    let fc = 20.0 * (1000.0_f32).powf(cut_norm); // 20 Hz .. 20 kHz log
-    let q = 0.707 + (reso as f32 / 7.0) * 5.2;
+    // 20 Hz .. 20 kHz, logarithmic
+    let cut_norm = ((dcf_panel_cutoff_hz(cutoff).max(20.0) / 20.0).log10() / 3.0).min(1.0);
 
     let n = 220usize;
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
         let frac = i as f32 / (n - 1) as f32;
         let f = 20.0 * (1000.0_f32).powf(frac);
-        let r = f / fc;
-        let r2 = r * r;
-        let denom = ((1.0 - r2).powi(2) + (r / q).powi(2)).sqrt().max(1e-4);
-        let mag = if highpass { r2 / denom } else { 1.0 / denom };
-        let db = 20.0 * mag.max(1e-4).log10(); // roughly -48..+15 dB
-        let y_norm = ((db + 42.0) / 58.0).clamp(0.0, 1.0);
+        let mag = dcf_panel_magnitude(highpass, cutoff, reso, f);
+        let db = 20.0 * mag.max(1e-4).log10();
+        let y_norm = ((db + 48.0) / 90.0).clamp(0.0, 1.0);
         let x = rect.min.x + frac * rect.width();
         let y = rect.max.y - y_norm * rect.height();
         pts.push(pos2(x, y));

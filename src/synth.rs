@@ -637,6 +637,39 @@ impl Default for DcfStage {
     }
 }
 
+/// Stage resonance codes the OS writes for the panel resonance values 0..7.
+const DCF_RESONANCE_STAGES: [[usize; 2]; 8] = [
+    [0, 0],
+    [0, 1],
+    [1, 1],
+    [2, 1],
+    [2, 2],
+    [3, 1],
+    [3, 2],
+    [3, 3],
+];
+
+/// Cutoff in Hz for a panel cutoff value 0..127; the OS doubles it into the 8-bit chip code.
+pub fn dcf_panel_cutoff_hz(cutoff: u8) -> f32 {
+    k018_float(u32::from(cutoff.min(127)) * 2, 5) as f32 * DCF_HZ_PER_UNIT
+}
+
+/// Magnitude of the two-stage DCF at `hz` for panel settings, without envelope or key tracking.
+pub fn dcf_panel_magnitude(highpass: bool, cutoff: u8, resonance: u8, hz: f32) -> f32 {
+    let r = hz / dcf_panel_cutoff_hz(cutoff).max(1.0);
+    DCF_RESONANCE_STAGES[usize::from(resonance & 7)]
+        .iter()
+        .map(|&code| {
+            let den = (1.0 - r * r).hypot(r / DCF_STAGE_Q[code]);
+            if highpass {
+                r * r / den
+            } else {
+                1.0 / den
+            }
+        })
+        .product()
+}
+
 impl DcfStage {
     /// Decode a stage byte: bits 0..1 resonance, 2..3 level, 5 bypass, 7 highpass.
     /// Bit 6 (first stage only) enables the cutoff ramp and is handled by the voice.
@@ -1797,6 +1830,18 @@ mod tests {
         assert!((peak - limit).abs() < 1e-6, "{peak}");
         let flat = voice.frame_curr.iter().filter(|s| s.abs() >= limit).count();
         assert!(flat > 4, "peaks are cut, not scaled: {flat}");
+    }
+
+    #[test]
+    fn dcf_panel_cutoff_spans_the_audio_band() {
+        assert_eq!(dcf_panel_cutoff_hz(0), 0.0);
+        assert!((dcf_panel_cutoff_hz(127) - 19_642.0).abs() < 1.0);
+        // 16 panel steps per octave
+        assert_eq!(dcf_panel_cutoff_hz(80), 2.0 * dcf_panel_cutoff_hz(64));
+        // -3 dB per stage at the cutoff without resonance, the product of the stage Qs with it
+        let at_cutoff = |res| dcf_panel_magnitude(false, 64, res, dcf_panel_cutoff_hz(64));
+        assert!((at_cutoff(0) - 0.5).abs() < 1e-3);
+        assert!((at_cutoff(7) - DCF_STAGE_Q[3].powi(2)).abs() < 1e-2);
     }
 
     #[test]
