@@ -41,6 +41,8 @@ pub const FLASH_W397_SAMPLE_HI: usize = 1184;
 pub const ROM_SAMPLE_RATE: f32 = 44100.0;
 /// Pitch at which every built-in sample is rendered.
 const C4_HZ: f32 = 261.6256;
+/// Q of a colour filter whose bandwidth is the half-octave band spacing
+const COLOUR_Q: f32 = 2.87;
 pub const ROOT_C4_HZ: f32 = 261.62558;
 /// Root pitch encoded in 8-byte K015-FP sample header (`hdr[6..8]`):
 /// Calibrated to 0.00 cents against STMATE.SYS `0x1183EE..0x118414` + K018-FP additive voices:
@@ -358,7 +360,7 @@ fn cap_harmonics(desired: usize, mip_tier: u8) -> usize {
     scaled.min(limit).max(1)
 }
 
-/// Octave-band equaliser made of minimum-phase peaking filters, so attacks keep their onset.
+/// Half-octave equaliser made of minimum-phase peaking filters, so attacks keep their onset.
 fn colour_wave(buf: &mut [f32], gains_db: &[i8; COLOUR_BANDS.len()], looped: bool) {
     for (&freq, &db) in COLOUR_BANDS.iter().zip(gains_db) {
         if db == 0 {
@@ -366,7 +368,7 @@ fn colour_wave(buf: &mut [f32], gains_db: &[i8; COLOUR_BANDS.len()], looped: boo
         }
         let a = 10f32.powf(f32::from(db) / 40.0);
         let w = std::f32::consts::TAU * freq / ROM_SAMPLE_RATE;
-        let alpha = w.sin() / (2.0 * std::f32::consts::SQRT_2);
+        let alpha = w.sin() / (2.0 * COLOUR_Q);
         let (a0, a1, a2) = (1.0 + alpha / a, -2.0 * w.cos(), 1.0 - alpha / a);
         let (b0, b2) = (1.0 + alpha * a, 1.0 - alpha * a);
         let (mut z1, mut z2) = (0.0f32, 0.0f32);
@@ -396,7 +398,7 @@ fn fitted_harmonic_limit(mip_tier: u8) -> usize {
 
 /// Synthesise a looped wave from its fitted harmonic levels. Every tier shares one gain, so a
 /// harmonic keeps its level across the keyboard zones. The pad loops (#392..#398) are layered
-/// recordings on the hardware: three voices one loop cycle apart give them their slow chorus.
+/// recordings on the hardware: seven voices, each one loop cycle apart, and a little noise.
 fn generate_fitted_wave(
     idx: usize,
     levels: &[u8; FITTED_HARMONICS],
@@ -404,10 +406,13 @@ fn generate_fitted_wave(
     target_peak: f32,
     mip_tier: u8,
 ) -> Vec<i16> {
-    let (len, voices): (usize, &[(f64, f32)]) = if idx <= 397 {
-        (43_152, &[(255.0, 0.55), (256.0, 1.0), (257.0, 0.55)])
+    let texture = idx.checked_sub(391).and_then(|i| LOOP_NOISE.get(i));
+    let (len, voices): (usize, Vec<(f64, f32)>) = if texture.is_some() {
+        // One cycle more or less in the loop is 6.8 cents.
+        let gain = (1.605f32 / 7.0).sqrt();
+        (43_152, (253..=259).map(|c| (f64::from(c), gain)).collect())
     } else {
-        (5_394, &[(32.0, 1.0)])
+        (5_394, vec![(32.0, 1.0)])
     };
     let kept = fitted_harmonic_limit(mip_tier);
     let mut rng = Rng::new((idx as u64 + 1) * 0x517C_C1B7_2722_0A95);
@@ -416,7 +421,8 @@ fn generate_fitted_wave(
     let mut plain = vec![0.0f32; len / 16];
     let mut full = vec![0.0f32; len / 16];
     let mut buf = vec![0.0f32; len];
-    for &(cycles, gain) in voices {
+    let mut high = vec![0.0f32; if texture.is_some() { len } else { 0 }];
+    for (cycles, gain) in voices {
         for (h, &level) in (1usize..).zip(levels) {
             let phase = std::f64::consts::PI * f64::from(rng.next_f32());
             let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
@@ -425,15 +431,62 @@ fn generate_fitted_wave(
             add_sine(&mut plain, amp, 16.0 * omega, phase);
             add_sine(&mut full, coloured, 16.0 * omega, phase);
             if h <= kept {
-                add_sine(&mut buf, coloured, omega, phase);
+                let bright = texture.is_some() && h > 5;
+                let out = if bright { &mut high } else { &mut buf };
+                add_sine(out, coloured, omega, phase);
             }
         }
     }
     let peak = |x: &[f32]| x.iter().fold(1e-6f32, |pk, s| pk.max(s.abs()));
     let gain = (target_peak / peak(&plain)).min(0.95 / peak(&full)) * 32767.0;
+    if let Some(&(low_noise, high_noise)) = texture {
+        // Multiplying by slow noise fills the gaps between harmonics and follows their envelope.
+        for (part, amount, seed) in [(&mut buf, low_noise, 1u64), (&mut high, high_noise, 2)] {
+            let noise = looped_noise(len, idx as u64 * 7 + seed);
+            let dry = (1.0 / (1.0 + amount * amount)).sqrt();
+            for (s, n) in part.iter_mut().zip(noise) {
+                *s *= dry * (1.0 + amount * n);
+            }
+        }
+        for (s, h) in buf.iter_mut().zip(&high) {
+            *s += h;
+        }
+    }
     buf.iter()
         .map(|&s| (s * gain).clamp(-32767.0, 32767.0).round() as i16)
         .collect()
+}
+
+/// Noise modulation of the pad loops #392..#398, as (up to the 5th harmonic, above it). The amounts
+/// were chosen so that the level between the harmonics matches recordings of the factory presets.
+const LOOP_NOISE: [(f32, f32); 7] = [
+    (0.1, 0.5),
+    (0.3, 0.8),
+    (0.2, 0.3),
+    (0.2, 0.3),
+    (0.0, 0.0),
+    (0.1, 0.5),
+    (0.2, 0.3),
+];
+
+/// Unit-RMS noise up to about 130 Hz whose end continues into its start.
+fn looped_noise(len: usize, seed: u64) -> Vec<f32> {
+    let mut rng = Rng::new(seed.wrapping_mul(0x517C_C1B7_2722_0A95));
+    let white: Vec<f32> = (0..len).map(|_| rng.next_f32()).collect();
+    let mut out = white.clone();
+    let (mut a, mut b) = (0.0f32, 0.0f32);
+    for pass in 0..2 {
+        for (o, &w) in out.iter_mut().zip(&white) {
+            a += (w - a) * 0.0185;
+            b += (a - b) * 0.0185;
+            if pass == 1 {
+                *o = b;
+            }
+        }
+    }
+    let rms = (out.iter().map(|x| x * x).sum::<f32>() / len as f32).sqrt();
+    out.iter_mut().for_each(|x| *x /= rms);
+    out
 }
 
 /// Colour of a wave at one frequency, interpolated between the bands.
@@ -2303,6 +2356,17 @@ mod tests {
     }
 
     #[test]
+    fn loop_noise_has_unit_level_and_joins_its_ends() {
+        let noise = looped_noise(43_152, 5);
+        let power = noise.iter().map(|n| n * n).sum::<f32>() / noise.len() as f32;
+        assert!((power - 1.0).abs() < 0.01, "power {power}");
+        let steepest = noise
+            .windows(2)
+            .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!((noise[0] - noise[noise.len() - 1]).abs() <= steepest);
+    }
+
+    #[test]
     fn colour_raises_one_band_and_keeps_the_loop_seamless() {
         let cycles = 32;
         let len = 5_394;
@@ -2316,8 +2380,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut gains = [0i8; COLOUR_BANDS.len()];
-        gains[4] = 6; // 905 Hz
-        for (h, expected) in [(905.0 / 261.63, 6.0), (0.25, 0.0), (32.0, 0.0)] {
+        gains[8] = 6; // 896 Hz
+        for (h, expected) in [(896.0 / 261.63, 6.0), (0.25, 0.0), (32.0, 0.0)] {
             let h = (h * f64::from(cycles)).round() / f64::from(cycles);
             let mut buf = tone(h);
             colour_wave(&mut buf, &gains, true);
