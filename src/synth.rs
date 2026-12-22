@@ -35,9 +35,10 @@ const DCA_STEPS_PER_OCTAVE: f32 = 16.0;
 /// Q of one 2-pole DCF stage per 2-bit resonance code: Butterworth, then a factor `1 + sqrt(2)` per
 /// code. Isolated notes give 0.71 (static filters), 1.71 (A049, A052), ~4 (A023) and 10..12 (A054).
 const DCF_STAGE_Q: [f32; 4] = [0.707, 1.707, 4.121, 9.95];
-/// Gain in dB of one DCF stage per 2-bit level code. Loudness across 46 patches gives
-/// -2.2 +/- 1.2 dB per step; balance inside multi-source patches also prefers -2 dB.
-const DCF_STAGE_LEVEL_DB: [f32; 4] = [0.0, -2.0, -4.0, -6.0];
+/// Gain of one DCF stage per 2-bit level code: `1 - code / 4`. The OS spreads user levels 1..7 over
+/// the two stages as (1,0) (1,1) (2,1) (2,2) (3,1) (3,2) (3,3); for level 5 to be below level 4 the
+/// steps must grow in dB, and loudness across 46 patches gives -2.2 +/- 1.2 dB for the first ones.
+const DCF_STAGE_LEVEL: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 /// OS time base: reload timer 0 counts 5001 * 8 cycles of the 20 MHz peripheral clock (2.0004 ms).
 /// Envelope times and the matching hardware ramp rates are in these ticks.
 const OS_TICK_HZ: f32 = 20_000_000.0 / (5001.0 * 8.0);
@@ -135,8 +136,7 @@ impl IfftTables {
             t
         };
         let dcf_q = env_4("K5000_DCF_Q", DCF_STAGE_Q);
-        let dcf_level =
-            env_4("K5000_DCF_LEVEL", DCF_STAGE_LEVEL_DB).map(|db| 10.0f32.powf(db / 20.0));
+        let dcf_level = env_4("K5000_DCF_LEVEL", DCF_STAGE_LEVEL);
         let ff_band_per_st = env_f("K5000_FF_BPS", FF_BANDS_PER_SEMITONE);
         let ff_band_offset = env_f("K5000_FF_OFFSET", FF_BAND_OFFSET);
         let ff_flat = std::env::var_os("K5000_FF_FLAT").is_some();
@@ -881,7 +881,7 @@ impl AdditiveVoice {
     /// return; random: the CPU rewrites the D2 level live).
     fn sync_formant_regs(&mut self) {
         let r = &self.k018_regs;
-        self.ff_bias_base = f32::from(r[5] & 0x7FFF) * (1.0 / 256.0);
+        self.ff_bias_base = f32::from(r[5] as i16) * (1.0 / 256.0);
         self.ff_mod_depth = k018_signed7((r[4] >> 8) & 0x7F);
         for i in 0..4 {
             self.ff_env_l[i] = k018_signed7((r[6 + i] >> 8) & 0x7F);
@@ -1078,7 +1078,11 @@ impl AdditiveVoice {
 
             // Apply K018-FP 128-Band Formant Filter (1 band per semitone, precomputed log2 table!)
             let band_f = (ff_bias + HARM_SEMITONES[h]) * ifft.ff_band_per_st + ifft.ff_band_offset;
-            let ff_gain = if band_f <= 0.0 {
+            // Below band 0 the first band holds; above band 127 the harmonic is cut. Recordings of
+            // Power Bass and Plastic show the resulting fixed-frequency band limit.
+            let ff_gain = if band_f >= 128.0 {
+                0.0
+            } else if band_f <= 0.0 {
                 self.ff_table[0]
             } else if band_f >= 127.0 {
                 self.ff_table[127]
@@ -1801,6 +1805,36 @@ mod tests {
         assert!((peak - limit).abs() < 1e-6, "{peak}");
         let flat = voice.frame_curr.iter().filter(|s| s.abs() >= limit).count();
         assert!(flat > 4, "peaks are cut, not scaled: {flat}");
+    }
+
+    #[test]
+    fn k018_formant_position_is_signed_and_cuts_above_the_last_band() {
+        // 6 full-level harmonics (soft page) through an open formant filter
+        let mut ram = vec![0u8; 4096];
+        for h in 0..6 {
+            ram[h * 2] = 0xFE;
+        }
+        ram[0x100..0x180].fill(0xFE);
+        for h in 0..64 {
+            for (stage, word) in [(63u16 << 9) | 0x1FF, 63 << 9, 63 << 9, 1]
+                .into_iter()
+                .enumerate()
+            {
+                ram[0x200 + h * 8 + stage * 2..][..2].copy_from_slice(&word.to_be_bytes());
+            }
+        }
+        let audible = |reg5: u16| {
+            let mut synth = K5000Synth::new(44_100.0);
+            let voice = &mut synth.voices[0];
+            voice.freq_hz = 100.0;
+            voice.k018_regs[..6].copy_from_slice(&[0x0000, 0x3F00, 2, 1, 0x00FE, reg5]);
+            voice.load_k018_state(&ram, 44_100.0, &synth.ifft);
+            voice.dbg_shaped.iter().filter(|a| **a > 0.0).count()
+        };
+        // Crawlers, key 54: -21.1 bands -> below the table, where the first band holds
+        assert_eq!(audible(0xEAEC), 6);
+        // Fundamental in band 108: +12 and +19 fit the table, +24 semitones does not
+        assert_eq!(audible(108 << 8), 3);
     }
 
     #[test]
