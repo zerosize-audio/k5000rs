@@ -459,7 +459,7 @@ pub struct AdditiveVoice {
     pub ff_env_l: [f32; 4], // target levels (-1..+1) from regs[6..10]
     pub ff_env_r: [f32; 4], // linear slopes per second from regs[6..10]
 
-    // K015-FP AM Ring Modulation role (verified: keyon[0] bit 3 = Modulator 2k, bit 4 = Carrier 2k+1)
+    // K015-FP amplitude modulation role (verified: keyon[0] bit 3 = Modulator 2k, bit 4 = Carrier 2k+1)
     pub am_role: AmRole,
 
     // K015-FP external PCM Sample ROM playback state
@@ -1250,7 +1250,7 @@ impl K5000Synth {
         let is_additive = chip == 0 && (voice.k015_keyon[0] & 0x40) != 0;
         voice.is_additive = is_additive;
 
-        // K015-FP AM Ring Modulation flags (verified on STMATE.SYS):
+        // K015-FP amplitude modulation flags (verified on STMATE.SYS):
         //   bit 3 (0x08) on even voice 2k   = AM Modulator
         //   bit 4 (0x10) on odd voice  2k+1 = AM Carrier
         voice.am_role = if (voice.k015_keyon[0] & 0x08) != 0 && (v & 1) == 0 {
@@ -1445,7 +1445,7 @@ impl K5000Synth {
     }
 
     /// Render a block of `n` stereo samples using voice-outer / sample-inner L1-cache-friendly
-    /// sparse active-voice bitmask iteration, with hardware K015-FP AM ring modulation between
+    /// sparse active-voice bitmask iteration, with hardware K015-FP amplitude modulation between
     /// paired even/odd voices (`2k` Modulator -> `2k+1` Carrier).
     pub fn render_block(&mut self, out: &mut [(f32, f32)]) {
         let sr = self.sample_rate;
@@ -1499,14 +1499,16 @@ impl K5000Synth {
                 am &= am - 1;
 
                 // Hardware K015-FP AM modulator (even voice 2k) is ALWAYS muted from direct mix,
-                // even if its paired odd carrier (2k+1) decays before it!
+                // even if its paired odd carrier (2k+1) decays before it. The carrier stays audible:
+                // Nilfisk plays through a modulator at volume 0, and DaLead and FFBass keep the
+                // carrier's own spectrum and pan.
                 let is_am_mod_role = self.voices[v].am_role == AmRole::Modulator;
                 let is_am_mod_active = is_am_mod_role
                     && (v + 1) < NUM_VOICES
                     && (active_snapshot & (1u64 << (v + 1))) != 0
                     && self.voices[v + 1].am_role == AmRole::Carrier;
-                let is_am_car_role = self.voices[v].am_role == AmRole::Carrier;
-                let has_am_mod = is_am_car_role && am_mod_voice == v.wrapping_sub(1);
+                let has_am_mod =
+                    self.voices[v].am_role == AmRole::Carrier && am_mod_voice == v.wrapping_sub(1);
 
                 let voice = &mut self.voices[v];
                 let (buf_l, buf_r) = (&mut bus_l[voice.fx_bus], &mut bus_r[voice.fx_bus]);
@@ -1547,12 +1549,8 @@ impl K5000Synth {
                         }
 
                         let mut raw_sample = s_prev + (s_curr - s_prev) * xfade;
-                        if is_am_car_role {
-                            raw_sample = if has_am_mod {
-                                raw_sample * am_mod_buf[i] * 2.5
-                            } else {
-                                0.0
-                            };
+                        if has_am_mod {
+                            raw_sample *= 1.0 + am_mod_buf[i];
                         }
 
                         // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
@@ -1612,12 +1610,8 @@ impl K5000Synth {
                         };
                         pos += rate;
 
-                        if is_am_car_role {
-                            raw_sample = if has_am_mod {
-                                raw_sample * am_mod_buf[i] * 2.5
-                            } else {
-                                0.0
-                            };
+                        if has_am_mod {
+                            raw_sample *= 1.0 + am_mod_buf[i];
                         }
 
                         let filt = stage2.process(stage1.process(raw_sample));
@@ -1982,7 +1976,7 @@ mod tests {
             "AM modulator voice leaked raw signal after carrier ended: peak={peak}"
         );
 
-        // Mirror case: AM carrier voice (v=1) with inactive modulator (v=0) must stay silent, NOT burst!
+        // Mirror case: a carrier (v=1) whose modulator (v=0) has ended plays on unmodulated
         let mut synth3 = K5000Synth::new(44_100.0);
         synth3.enable_fx = false;
         synth3.voices[0].active = false; // modulator finished first!
@@ -2002,8 +1996,8 @@ mod tests {
             .iter()
             .fold(0.0f32, |acc, &(l, r)| acc.max(l.abs()).max(r.abs()));
         assert!(
-            peak3 < 1e-6,
-            "AM carrier voice burst unmodulated after modulator ended: peak={peak3}"
+            peak3 > 0.01,
+            "AM carrier went silent after its modulator ended: peak={peak3}"
         );
     }
 }

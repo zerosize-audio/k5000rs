@@ -1109,7 +1109,7 @@ impl Gui {
         if let Some(v) = cx.stepper(
             pos2(1118.0, 96.0),
             114.0,
-            "AM RING",
+            "AM",
             am,
             0,
             5,
