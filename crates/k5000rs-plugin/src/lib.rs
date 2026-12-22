@@ -204,7 +204,7 @@ fn pull_frame(engine: Option<&mut Engine>, shared: &Shared, offline: bool) -> (f
 
 impl Plugin for K5000Plugin {
     const NAME: &'static str = "k5000rs";
-    const VENDOR: &'static str = "k5000rs";
+    const VENDOR: &'static str = "Zerosize Audio";
     const URL: &'static str = "https://github.com/zerosize-audio/k5000rs";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");

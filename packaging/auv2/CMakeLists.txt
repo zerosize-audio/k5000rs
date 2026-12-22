@@ -41,7 +41,7 @@ target_add_auv2_wrapper(
     OUTPUT_NAME "k5000rs"
     BUNDLE_IDENTIFIER "audio.zerosize.k5000rs.auv2"
     BUNDLE_VERSION "${PROJECT_VERSION}"
-    MANUFACTURER_NAME "k5000rs"
+    MANUFACTURER_NAME "Zerosize Audio"
     MANUFACTURER_CODE "K500"
     SUBTYPE_CODE "K5kr"
     INSTRUMENT_TYPE "aumu"

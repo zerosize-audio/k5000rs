@@ -53,7 +53,7 @@ fn write_test_wav(path: &std::path::Path, freq_hz: f32, dur_sec: f32) {
 #[test]
 fn plugin_identity_and_resampler() {
     assert_eq!(K5000Plugin::NAME, "k5000rs");
-    assert_eq!(K5000Plugin::VENDOR, "k5000rs");
+    assert_eq!(K5000Plugin::VENDOR, "Zerosize Audio");
 
     // 44.1 kHz exact passthrough
     let mut r44 = StereoResampler::new(44_100.0);
