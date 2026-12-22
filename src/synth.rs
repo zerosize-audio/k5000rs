@@ -14,8 +14,10 @@ pub const VOICES_PER_CHIP: usize = 32;
 /// 20 MHz FR30 clock against the 44.1 kHz sample clock
 const CPU_CYCLES_PER_SAMPLE: f64 = 20_000_000.0 / 44_100.0;
 pub const NUM_HARMONICS: usize = 64;
-pub const IFFT_SIZE: usize = 256;
-pub const IFFT_HALF: usize = IFFT_SIZE / 2; // 128-point real-packed IFFT
+/// One waveform period. Harmonic 64 gets 8 points, which 4-point interpolation reads back within
+/// 0.1 dB; the chip sums its sines at every output sample.
+pub const IFFT_SIZE: usize = 512;
+pub const IFFT_HALF: usize = IFFT_SIZE / 2; // half-size real-packed IFFT
 pub const IFFT_MASK: usize = IFFT_SIZE - 1;
 /// Update K018-FP IFFT wavetable frames every 64 audio samples (~1.45 ms at 44.1 kHz)
 pub const IFFT_HOP: usize = 64;
@@ -65,9 +67,9 @@ const FF_BAND_OFFSET: f32 = 0.0;
 
 /// Precomputed 128-point real-packed Radix-2 IFFT tables + static hardware LUTs (zero runtime trig/powf).
 struct IfftTables {
-    bitrev128: [u8; IFFT_HALF],
-    tw128_re: [f32; IFFT_HALF / 2],
-    tw128_im: [f32; IFFT_HALF / 2],
+    bitrev: [u8; IFFT_HALF],
+    tw_re: [f32; IFFT_HALF / 2],
+    tw_im: [f32; IFFT_HALF / 2],
     pack_cos: [f32; IFFT_HALF],
     pack_sin: [f32; IFFT_HALF],
     /// Precomputed 512-entry K018-FP 9-bit rate -> per-hop smoothing coeff LUT
@@ -93,23 +95,22 @@ struct IfftTables {
 
 impl IfftTables {
     fn new(sample_rate: f32) -> Self {
-        let mut bitrev128 = [0u8; IFFT_HALF];
-        for (i, slot) in bitrev128.iter_mut().enumerate() {
+        let mut bitrev = [0u8; IFFT_HALF];
+        for (i, slot) in bitrev.iter_mut().enumerate() {
             let mut x = i as u8;
-            // 7-bit reversal for N/2 = 128
             let mut r = 0u8;
-            for _ in 0..7 {
+            for _ in 0..IFFT_HALF.trailing_zeros() {
                 r = (r << 1) | (x & 1);
                 x >>= 1;
             }
             *slot = r;
         }
-        let mut tw128_re = [0.0f32; IFFT_HALF / 2];
-        let mut tw128_im = [0.0f32; IFFT_HALF / 2];
+        let mut tw_re = [0.0f32; IFFT_HALF / 2];
+        let mut tw_im = [0.0f32; IFFT_HALF / 2];
         for k in 0..(IFFT_HALF / 2) {
             let ang = TAU * (k as f32) / (IFFT_HALF as f32);
-            tw128_re[k] = ang.cos();
-            tw128_im[k] = ang.sin();
+            tw_re[k] = ang.cos();
+            tw_im[k] = ang.sin();
         }
         let mut pack_cos = [0.0f32; IFFT_HALF];
         let mut pack_sin = [0.0f32; IFFT_HALF];
@@ -157,9 +158,9 @@ impl IfftTables {
             *slot = ((i as f32 - 127.0) / dca_steps).exp2();
         }
         Self {
-            bitrev128,
-            tw128_re,
-            tw128_im,
+            bitrev,
+            tw_re,
+            tw_im,
             pack_cos,
             pack_sin,
             rate9_lut,
@@ -177,9 +178,8 @@ impl IfftTables {
         }
     }
 
-    /// Compute real time-domain 256-sample wavetable from 64 sine harmonic amplitudes
-    /// `amps[0..64]` (`sum_{k=1..64} A_k * sin(2*pi*k*n/256)`) using an exact half-size
-    /// 128-point real-packed Radix-2 IFFT (>2x faster than a 256-pt complex IFFT, identical to <1e-6).
+    /// Compute one waveform period from 64 sine harmonic amplitudes, `sum A_k * sin(2*pi*k*n/N)`,
+    /// using an exact half-size real-packed Radix-2 IFFT.
     #[inline]
     fn synthesize_frame(
         &self,
@@ -191,36 +191,28 @@ impl IfftTables {
         let mut im = [0.0f32; IFFT_HALF];
 
         let lim = max_h.min(NUM_HARMONICS);
-        // Pack purely-imaginary conjugate-symmetric 256-pt spectrum into 128-pt complex Z[k]:
-        //   Z[k] = (X[k] + X[k+128]) + i * (X[k] - X[k+128]) * exp(+i * 2*pi*k/256)
-        // Only k in 1..=lim and k in (128-lim)..128 are non-zero!
+        // Pack the purely imaginary conjugate-symmetric N-point spectrum into H = N/2 complex Z[k]:
+        //   Z[k] = (X[k] + X[k+H]) + i * (X[k] - X[k+H]) * exp(+i * 2*pi*k/N)
+        // Only k in 1..=lim and k in (H-lim)..H are non-zero, and with H > 128 they never overlap.
         for k in 1..=lim {
             let a = amps[k - 1];
             if a <= 1e-6 {
                 continue;
             }
             let half = a * 0.5;
-            if k < 64 {
-                // Low bin k: u = -half, v = 0 -> u+v = -half, u-v = -half
-                let br_lo = self.bitrev128[k] as usize;
-                re[br_lo] = half * self.pack_cos[k];
-                im[br_lo] = -half + half * self.pack_sin[k];
+            // Low bin k: u = -half, v = 0 -> u+v = -half, u-v = -half
+            let br_lo = self.bitrev[k] as usize;
+            re[br_lo] = half * self.pack_cos[k];
+            im[br_lo] = -half + half * self.pack_sin[k];
 
-                // Mirror bin k2 = 128 - k: u = 0, v = +half -> u+v = +half, u-v = -half
-                let k2 = IFFT_HALF - k;
-                let br_hi = self.bitrev128[k2] as usize;
-                re[br_hi] = half * self.pack_cos[k2];
-                im[br_hi] = half + half * self.pack_sin[k2];
-            } else {
-                // k == 64: u = -half, v = +half -> u+v = 0, u-v = -2*half = -a
-                // cos(pi/2)=0, sin(pi/2)=1 -> Re(Z[64]) = 0, Im(Z[64]) = +a
-                let br = self.bitrev128[64] as usize;
-                re[br] = 0.0;
-                im[br] = a;
-            }
+            // Mirror bin k2 = H - k: u = 0, v = +half -> u+v = +half, u-v = -half
+            let k2 = IFFT_HALF - k;
+            let br_hi = self.bitrev[k2] as usize;
+            re[br_hi] = half * self.pack_cos[k2];
+            im[br_hi] = half + half * self.pack_sin[k2];
         }
 
-        // In-place 128-point Radix-2 Cooley-Tukey IFFT (7 stages, 64 butterflies/stage)
+        // In-place Radix-2 Cooley-Tukey IFFT
         let mut step = 2usize;
         let mut half_step = 1usize;
         let mut tw_stride = IFFT_HALF / 2;
@@ -231,8 +223,8 @@ impl IfftTables {
                 for j in 0..half_step {
                     let i0 = base + j;
                     let i1 = i0 + half_step;
-                    let wr = self.tw128_re[tw_idx];
-                    let wi = self.tw128_im[tw_idx];
+                    let wr = self.tw_re[tw_idx];
+                    let wi = self.tw_im[tw_idx];
                     tw_idx += tw_stride;
 
                     let xr = re[i1];
@@ -252,12 +244,24 @@ impl IfftTables {
             tw_stride >>= 1;
         }
 
-        // Unpack z[m] = y[2m] + i*y[2m+1] into 256 real samples
+        // Unpack z[m] = y[2m] + i*y[2m+1] into the real samples
         for m in 0..IFFT_HALF {
             out[m * 2] = re[m];
             out[m * 2 + 1] = im[m];
         }
     }
+}
+
+/// 4-point Catmull-Rom weights for the points at -1, 0, 1 and 2, read at `t` in 0..1.
+#[inline(always)]
+fn hermite4(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    [
+        0.5 * (2.0 * t2 - t3 - t),
+        0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+        0.5 * (4.0 * t2 - 3.0 * t3 + t),
+        0.5 * (t3 - t2),
+    ]
 }
 
 /// Precomputed `12.0 * log2(h + 1)` for h = 0..63 (eliminates runtime `log2()` in K018 Formant Filter).
@@ -1603,14 +1607,14 @@ impl K5000Synth {
                         let xfade = (voice.hop_pos as f32) * inv_hop;
                         voice.hop_pos += 1;
 
-                        let i0 = (phase as usize) & IFFT_MASK;
-                        let i1 = (i0 + 1) & IFFT_MASK;
-                        let frac = (phase - (i0 as f64)) as f32;
-
-                        let s_prev = voice.frame_prev[i0]
-                            + (voice.frame_prev[i1] - voice.frame_prev[i0]) * frac;
-                        let s_curr = voice.frame_curr[i0]
-                            + (voice.frame_curr[i1] - voice.frame_curr[i0]) * frac;
+                        let i0 = phase as usize;
+                        let taps = hermite4((phase - (i0 as f64)) as f32);
+                        let (mut s_prev, mut s_curr) = (0.0f32, 0.0f32);
+                        for (j, w) in taps.into_iter().enumerate() {
+                            let k = (i0 + j).wrapping_sub(1) & IFFT_MASK;
+                            s_prev += w * voice.frame_prev[k];
+                            s_curr += w * voice.frame_curr[k];
+                        }
 
                         phase += phase_inc;
                         if phase >= IFFT_SIZE as f64 {
@@ -1753,7 +1757,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn real_packed_128pt_ifft_matches_direct_sine_sum() {
+    fn real_packed_ifft_matches_direct_sine_sum() {
         let ifft = IfftTables::new(44_100.0);
         let mut amps = [0.0f32; NUM_HARMONICS];
         for (h, slot) in amps.iter_mut().enumerate() {
@@ -1780,8 +1784,31 @@ mod tests {
         }
         assert!(
             max_err < 1e-4,
-            "128-pt real-packed IFFT diverged from direct sine sum: max_err={max_err}"
+            "real-packed IFFT diverged from direct sine sum: max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn interpolation_keeps_the_top_harmonic_level() {
+        let table: Vec<f32> = (0..IFFT_SIZE)
+            .map(|n| (TAU * 64.0 * n as f32 / IFFT_SIZE as f32).sin())
+            .collect();
+        // Project the read-back wave onto the ideal one at an incommensurate step
+        let (mut dot, mut norm) = (0.0f32, 0.0f32);
+        for i in 0..4096 {
+            let p = (i as f32 * 5.377) % IFFT_SIZE as f32;
+            let k = p as usize;
+            let y: f32 = hermite4(p - k as f32)
+                .iter()
+                .enumerate()
+                .map(|(j, w)| w * table[(k + IFFT_SIZE + j - 1) & IFFT_MASK])
+                .sum();
+            let ideal = (TAU * 64.0 * p / IFFT_SIZE as f32).sin();
+            dot += y * ideal;
+            norm += ideal * ideal;
+        }
+        let db = 20.0 * (dot / norm).log10();
+        assert!(db.abs() < 0.2, "harmonic 64 reads back at {db} dB");
     }
 
     #[test]
