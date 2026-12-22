@@ -113,17 +113,18 @@ impl WaveCategory {
         !matches!(self, WaveCategory::TonalAttack | WaveCategory::PercAttack)
     }
 
-    /// Target peak level in `pcm_rom` so PCM voices sit naturally alongside K018-FP additive voices.
+    /// Target peak level in `pcm_rom`. 1.0 is one voice at digital full scale, the level at which
+    /// the K018 saturates an additive voice.
     fn target_peak(self) -> f32 {
         match self {
-            WaveCategory::SpectralModalLoop => 0.34,
-            WaveCategory::BreathAirLoop => 0.36,
-            WaveCategory::FxNoiseLoop => 0.35,
-            WaveCategory::VocalPad => 0.48,
-            WaveCategory::PercAttack => 0.50,
-            WaveCategory::TonalAttack => 0.54,
-            WaveCategory::TextureStrings | WaveCategory::BeefLoop => 0.52,
-            _ => 0.56,
+            WaveCategory::SpectralModalLoop => 0.61,
+            WaveCategory::BreathAirLoop => 0.64,
+            WaveCategory::FxNoiseLoop => 0.62,
+            WaveCategory::VocalPad => 0.86,
+            WaveCategory::PercAttack => 0.89,
+            WaveCategory::TonalAttack => 0.96,
+            WaveCategory::TextureStrings | WaveCategory::BeefLoop => 0.93,
+            _ => 1.0,
         }
     }
 }

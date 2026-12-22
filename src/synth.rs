@@ -18,7 +18,13 @@ pub const IFFT_MASK: usize = IFFT_SIZE - 1;
 /// Update K018-FP IFFT wavetable frames every 64 audio samples (~1.45 ms at 44.1 kHz)
 pub const IFFT_HOP: usize = 64;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
-const K018_SUM_SCALE: f32 = 0.30;
+const K018_SUM_SCALE: f32 = 1.0 / K018_CLIP_LEVEL;
+/// Digital full scale of one voice. The K018 output and both DCF stages saturate here (measured:
+/// limits of 0.6 and 2.0 both fit the resonant factory patches worse).
+const FULL_SCALE: f32 = 1.0;
+/// K015 voice at volume code 127 -> effects bus, as a fraction of digital full scale: headroom for
+/// 32 voices. The Overdrive patch Squared fits worse from twice this level on.
+const BUS_GAIN: f32 = 0.15;
 
 /// The K018 saturates the harmonic sum at this multiple of one full-level harmonic, before the
 /// filter: patches with many harmonics at level 127 show the spectrum of a clipped waveform.
@@ -67,6 +73,8 @@ struct IfftTables {
     ff_mod_bands: f32,
     /// Saturation level of the summed waveform, in units of one full-level harmonic
     clip_level: f32,
+    bus_gain: f32,
+    sum_scale: f32,
     /// Precomputed 256-entry K015-FP DCF cutoff LUT (Hz)
     dcf_cutoff_lut: [f32; 256],
     /// Precomputed 128-entry K015-FP DCA gain LUT
@@ -154,6 +162,8 @@ impl IfftTables {
             pack_sin,
             rate9_lut,
             ff_mod_bands,
+            bus_gain: env_f("K5000_BUS", BUS_GAIN),
+            sum_scale: env_f("K5000_SUM", K018_SUM_SCALE),
             clip_level: env_f("K5000_CLIP", K018_CLIP_LEVEL),
             dcf_cutoff_lut,
             dca_gain_lut,
@@ -654,15 +664,17 @@ impl DcfStage {
         }
         let x = x * self.gain;
         let v3 = x - self.ic2;
-        let v1 = self.a1 * self.ic1 + self.a2 * v3;
-        let v2 = self.ic2 + self.a2 * self.ic1 + self.a3 * v3;
+        // The chip's band and low registers saturate at full scale, so resonance peaks clip.
+        let v1 = (self.a1 * self.ic1 + self.a2 * v3).clamp(-FULL_SCALE, FULL_SCALE);
+        let v2 = (self.ic2 + self.a2 * self.ic1 + self.a3 * v3).clamp(-FULL_SCALE, FULL_SCALE);
         self.ic1 = 2.0 * v1 - self.ic1;
         self.ic2 = 2.0 * v2 - self.ic2;
-        if self.highpass {
+        let y = if self.highpass {
             x - v1 / self.q - v2
         } else {
             v2
-        }
+        };
+        y.clamp(-FULL_SCALE, FULL_SCALE)
     }
 }
 
@@ -1002,7 +1014,7 @@ impl AdditiveVoice {
         self.max_active_harm = max_h;
         // No per-voice loudness normalisation: the hardware sums harmonics at their absolute
         // levels, so sparse spectra are quieter than dense ones and source balance is kept.
-        self.harm_norm_scale = K018_SUM_SCALE;
+        self.harm_norm_scale = ifft.sum_scale;
         self.last_ff_bias = -999.0;
         self.env_settled = false;
 
@@ -1650,31 +1662,17 @@ impl K5000Synth {
                 }
             }
 
-            // 3. Hardware-calibrated 32-voice mix bus headroom + Effects + transparent soft-knee safety limiter
-            const MIX_HEADROOM: f32 = 0.36;
-            #[inline(always)]
-            fn soft_clip_clean(x: f32) -> f32 {
-                // 100% linear below ±0.75 (zero harmonic distortion), smooth asymptotic knee up to ±0.92
-                let ax = x.abs();
-                if ax <= 0.75 {
-                    x
-                } else {
-                    let excess = ax - 0.75;
-                    let shaped = 0.75 + 0.17 * (excess / (excess + 0.17));
-                    shaped.copysign(x)
-                }
-            }
-
+            // 3. Mix buses into the effects DSPs, which saturate at digital full scale
+            let bus_gain = self.ifft.bus_gain;
             for (i, slot) in chunk.iter_mut().enumerate() {
-                let frame = std::array::from_fn(|b| {
-                    (bus_l[b][i] * MIX_HEADROOM, bus_r[b][i] * MIX_HEADROOM)
-                });
+                let frame =
+                    std::array::from_fn(|b| (bus_l[b][i] * bus_gain, bus_r[b][i] * bus_gain));
                 let (l, r) = if self.enable_fx {
                     self.fx.process(frame)
                 } else {
                     frame.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1))
                 };
-                *slot = (soft_clip_clean(l), soft_clip_clean(r));
+                *slot = (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0));
             }
         }
     }
@@ -1805,6 +1803,24 @@ mod tests {
         assert!((peak - limit).abs() < 1e-6, "{peak}");
         let flat = voice.frame_curr.iter().filter(|s| s.abs() >= limit).count();
         assert!(flat > 4, "peaks are cut, not scaled: {flat}");
+    }
+
+    #[test]
+    fn dcf_resonance_peak_saturates_at_full_scale() {
+        // Both stages at maximum resonance, full-scale sine right at the cutoff
+        let tables = IfftTables::new(44_100.0);
+        let mut stages = [DcfStage::from_register(3, &tables); 2];
+        let step = std::f32::consts::PI * 1000.0 / 44_100.0;
+        let mut peak = 0.0f32;
+        for n in 0..4410 {
+            let mut x = (2.0 * step * n as f32).sin();
+            for stage in &mut stages {
+                stage.set_cutoff(step.tan());
+                x = stage.process(x);
+            }
+            peak = peak.max(x.abs());
+        }
+        assert_eq!(peak, FULL_SCALE);
     }
 
     #[test]
