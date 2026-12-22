@@ -19,6 +19,7 @@
 //! License of generated waveforms: **CC0 1.0 Universal (Public Domain)** — built from scratch
 //! with zero copyrighted Kawai sample data.
 
+use crate::cc0_spectra::{COLOUR_BANDS, FITTED_HARMONICS, FITTED_SPECTRA, WAVE_COLOUR};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{PI, TAU};
 use std::fs;
@@ -38,6 +39,8 @@ pub const FLASH_W397_SAMPLE_LO: usize = 1183;
 pub const FLASH_W397_SAMPLE_HI: usize = 1184;
 
 pub const ROM_SAMPLE_RATE: f32 = 44100.0;
+/// Pitch at which every built-in sample is rendered.
+const C4_HZ: f32 = 261.6256;
 pub const ROOT_C4_HZ: f32 = 261.62558;
 /// Root pitch encoded in 8-byte K015-FP sample header (`hdr[6..8]`):
 /// Calibrated to 0.00 cents against STMATE.SYS `0x1183EE..0x118414` + K018-FP additive voices:
@@ -355,10 +358,111 @@ fn cap_harmonics(desired: usize, mip_tier: u8) -> usize {
     scaled.min(limit).max(1)
 }
 
+/// Octave-band equaliser made of minimum-phase peaking filters, so attacks keep their onset.
+fn colour_wave(buf: &mut [f32], gains_db: &[i8; COLOUR_BANDS.len()], looped: bool) {
+    for (&freq, &db) in COLOUR_BANDS.iter().zip(gains_db) {
+        if db == 0 {
+            continue;
+        }
+        let a = 10f32.powf(f32::from(db) / 40.0);
+        let w = std::f32::consts::TAU * freq / ROM_SAMPLE_RATE;
+        let alpha = w.sin() / (2.0 * std::f32::consts::SQRT_2);
+        let (a0, a1, a2) = (1.0 + alpha / a, -2.0 * w.cos(), 1.0 - alpha / a);
+        let (b0, b2) = (1.0 + alpha * a, 1.0 - alpha * a);
+        let (mut z1, mut z2) = (0.0f32, 0.0f32);
+        // A loop is filtered twice so that its start continues from its end.
+        for pass in 0..=u8::from(looped) {
+            for s in buf.iter_mut() {
+                let x = *s;
+                let y = (b0 * x + z1) / a0;
+                z1 = a1 * (x - y) + z2;
+                z2 = b2 * x - a2 * y;
+                if pass == u8::from(looped) {
+                    *s = y;
+                }
+            }
+        }
+    }
+}
+
+/// Harmonics a fitted wave keeps in a tier (single-zone waves cover the whole keyboard).
+fn fitted_harmonic_limit(mip_tier: u8) -> usize {
+    cap_harmonics(FITTED_HARMONICS, mip_tier).min(if mip_tier == TIER_SINGLE {
+        28
+    } else {
+        FITTED_HARMONICS
+    })
+}
+
+/// Synthesise a looped wave from its fitted harmonic levels. Every tier shares one gain, so a
+/// harmonic keeps its level across the keyboard zones. The pad loops (#392..#398) are layered
+/// recordings on the hardware: three voices one loop cycle apart give them their slow chorus.
+fn generate_fitted_wave(
+    idx: usize,
+    levels: &[u8; FITTED_HARMONICS],
+    colour: &[i8; COLOUR_BANDS.len()],
+    target_peak: f32,
+    mip_tier: u8,
+) -> Vec<i16> {
+    let (len, voices): (usize, &[(f64, f32)]) = if idx <= 397 {
+        (43_152, &[(255.0, 0.55), (256.0, 1.0), (257.0, 0.55)])
+    } else {
+        (5_394, &[(32.0, 1.0)])
+    };
+    let kept = fitted_harmonic_limit(mip_tier);
+    let mut rng = Rng::new((idx as u64 + 1) * 0x517C_C1B7_2722_0A95);
+    // The gain comes from the whole uncoloured wave, so the colour also sets the wave's level.
+    // Every 16th sample is enough to find the peaks.
+    let mut plain = vec![0.0f32; len / 16];
+    let mut full = vec![0.0f32; len / 16];
+    let mut buf = vec![0.0f32; len];
+    for &(cycles, gain) in voices {
+        for (h, &level) in (1usize..).zip(levels) {
+            let phase = std::f64::consts::PI * f64::from(rng.next_f32());
+            let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
+            let amp = gain * 10f32.powf(-f32::from(level) / 20.0);
+            let coloured = amp * 10f32.powf(colour_at(colour, h as f32 * C4_HZ) / 20.0);
+            add_sine(&mut plain, amp, 16.0 * omega, phase);
+            add_sine(&mut full, coloured, 16.0 * omega, phase);
+            if h <= kept {
+                add_sine(&mut buf, coloured, omega, phase);
+            }
+        }
+    }
+    let peak = |x: &[f32]| x.iter().fold(1e-6f32, |pk, s| pk.max(s.abs()));
+    let gain = (target_peak / peak(&plain)).min(0.95 / peak(&full)) * 32767.0;
+    buf.iter()
+        .map(|&s| (s * gain).clamp(-32767.0, 32767.0).round() as i16)
+        .collect()
+}
+
+/// Colour of a wave at one frequency, interpolated between the bands.
+fn colour_at(gains_db: &[i8; COLOUR_BANDS.len()], freq: f32) -> f32 {
+    let last = COLOUR_BANDS.len() - 1;
+    let above = COLOUR_BANDS.partition_point(|&band| band <= freq);
+    if above == 0 || above > last {
+        return f32::from(gains_db[above.min(last)]);
+    }
+    let (lo, hi) = (COLOUR_BANDS[above - 1], COLOUR_BANDS[above]);
+    let t = (freq / lo).ln() / (hi / lo).ln();
+    f32::from(gains_db[above - 1]) * (1.0 - t) + f32::from(gains_db[above]) * t
+}
+
 /// Synthesize a 100% original CC0 bandlimited PCM waveform (`samples`, `is_looped`) for slot `idx`
 /// and mip-map tier `mip_tier` (`0` = low/mid, `1` = C5, `2` = C6+).
 /// Looped waveforms use an exact integer number of C4 cycles (zero click at loop boundary!).
 fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, bool) {
+    let colour = WAVE_COLOUR
+        .binary_search_by_key(&idx, |&(wave, _)| wave)
+        .map_or([0; COLOUR_BANDS.len()], |row| WAVE_COLOUR[row].1);
+    if let Ok(row) = FITTED_SPECTRA.binary_search_by_key(&idx, |&(wave, _)| wave) {
+        let levels = &FITTED_SPECTRA[row].1;
+        return (
+            generate_fitted_wave(idx, levels, &colour, cat.target_peak(), mip_tier),
+            true,
+        );
+    }
+
     let mut rng = Rng::new(((idx as u64 + 1) * 0x517C_C1B7_2722_0A95) ^ (mip_tier as u64));
     let variant = (idx % 8) as f32;
 
@@ -1413,7 +1517,12 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
         pk = pk.max(s.abs());
     }
     let target_pk = cat.target_peak();
-    let gain = if pk > 1e-6 { target_pk / pk } else { 1.0 };
+    let mut gain = if pk > 1e-6 { target_pk / pk } else { 1.0 };
+    if colour != [0; COLOUR_BANDS.len()] {
+        colour_wave(&mut buf, &colour, looped);
+        let peak = buf.iter().fold(1e-6f32, |pk, s| pk.max(s.abs()));
+        gain = gain.min(0.99 / peak);
+    }
     let pcm: Vec<i16> = buf
         .drain(..)
         .map(|s| (s * gain * 32767.0).clamp(-32767.0, 32767.0).round() as i16)
@@ -2144,5 +2253,72 @@ pub fn build_cc0_rom_with_slots(
         custom_wav_count,
         total_samples: pcm_samples.len(),
         warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Level of harmonic `h` in a loop of `cycles` cycles.
+    fn harmonic(pcm: &[i16], cycles: usize, h: usize) -> f64 {
+        let w = std::f64::consts::TAU * (cycles * h) as f64 / pcm.len() as f64;
+        let (re, im) = pcm
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (n, &s)| {
+                let (sin, cos) = (w * n as f64).sin_cos();
+                (re + f64::from(s) * cos, im + f64::from(s) * sin)
+            });
+        2.0 * re.hypot(im) / pcm.len() as f64
+    }
+
+    #[test]
+    fn tables_are_sorted_by_wave() {
+        assert!(FITTED_SPECTRA.is_sorted_by_key(|&(wave, _)| wave));
+        assert!(WAVE_COLOUR.is_sorted_by_key(|&(wave, _)| wave));
+    }
+
+    #[test]
+    fn fitted_wave_has_its_table_levels_in_every_tier() {
+        let mut levels = [90u8; FITTED_HARMONICS];
+        (levels[0], levels[1], levels[4]) = (0, 6, 12);
+        let colour = [0; COLOUR_BANDS.len()];
+        let tiers = [TIER_LOW, TIER_BASE, TIER_C5, TIER_C6, TIER_C7]
+            .map(|tier| generate_fitted_wave(410, &levels, &colour, 0.5, tier));
+        for pcm in &tiers {
+            let first = harmonic(pcm, 32, 1);
+            assert!((first / harmonic(&tiers[0], 32, 1) - 1.0).abs() < 0.01);
+            for (h, db) in [(2, 6.0), (5, 12.0)] {
+                let measured = 20.0 * (first / harmonic(pcm, 32, h)).log10();
+                assert!((measured - db).abs() < 0.1, "harmonic {h}: {measured} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn colour_raises_one_band_and_keeps_the_loop_seamless() {
+        let cycles = 32;
+        let len = 5_394;
+        let tone = |h: f64| {
+            (0..len)
+                .map(move |n| {
+                    (std::f64::consts::TAU * f64::from(cycles) * h * n as f64 / len as f64).sin()
+                        as f32
+                        * 0.1
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut gains = [0i8; COLOUR_BANDS.len()];
+        gains[4] = 6; // 905 Hz
+        for (h, expected) in [(905.0 / 261.63, 6.0), (0.25, 0.0), (32.0, 0.0)] {
+            let h = (h * f64::from(cycles)).round() / f64::from(cycles);
+            let mut buf = tone(h);
+            colour_wave(&mut buf, &gains, true);
+            let peak = buf.iter().fold(0.0f32, |pk, s| pk.max(s.abs()));
+            let db = 20.0 * (peak / 0.1).log10();
+            assert!((db - expected).abs() < 0.3, "{h}: {db} dB");
+            assert!((buf[0] - buf[len - 1]).abs() < 0.1);
+        }
     }
 }
