@@ -2123,6 +2123,26 @@ mod tests {
         efx_name, reverb_name, AM_NAMES, ASSIGN_SRC_NAMES, EFFECT_PATH_NAMES, HARM_LOOP_NAMES,
         MACRO_PARAM_NAMES, MOD_DEST_NAMES, PAN_TYPE_NAMES, POLY_MODE_NAMES, VELO_SW_NAMES,
     };
+    use nih_plug_egui::next_repaint;
+
+    #[test]
+    fn idle_background_keeps_painting_on_fast_displays() {
+        // Each frame runs a pass that asks for a repaint in 33 ms, however short the frame is.
+        for frame_ms in [4, 7, 15, 16] {
+            let start = Instant::now();
+            let (mut due, mut painted) = (Some(start), 0);
+            for ms in (0..2000).step_by(frame_ms) {
+                let now = start + Duration::from_millis(ms);
+                let paint = due.is_some_and(|t| now >= t);
+                painted += i32::from(paint);
+                due = next_repaint(due, paint, now, Duration::from_millis(33));
+            }
+            assert!(
+                (40..=61).contains(&painted),
+                "{painted} in 2 s at {frame_ms} ms"
+            );
+        }
+    }
 
     #[test]
     fn every_label_parses_back_to_its_first_value() {
