@@ -1195,6 +1195,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             let mut out = vec![0.0f32; n];
             let mut lp = 0.0f32;
             let mut hp = 0.0f32;
+            let mut hammer = [0.0f32; 2];
             let f0 = ROOT_C4_HZ;
             for (i, sample) in out.iter_mut().enumerate() {
                 let t = (i as f32) / ROM_SAMPLE_RATE;
@@ -1219,7 +1220,16 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                             1.0
                         };
                         let thump = (TAU * f0 * t).sin() * (-t * 55.0).exp() * 0.35;
-                        ((lp - hp) * 1.4 * env * mod_z) + thump
+                        // The piano hammer has almost no treble: in the Fantapol recording it is
+                        // 27 dB below plain filtered noise from 7 kHz up.
+                        let noise = if idx == 341 {
+                            hammer[0] += (lp - hp - hammer[0]) * 0.35;
+                            hammer[1] += (hammer[0] - hammer[1]) * 0.35;
+                            hammer[1]
+                        } else {
+                            lp - hp
+                        };
+                        (noise * 1.4 * env * mod_z) + thump
                     }
                     // 366: Org Key Click — ultra-short 18 ms Hammond percussion click!
                     366 => {
