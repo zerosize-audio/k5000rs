@@ -338,8 +338,9 @@ fn k018_level_byte(raw: u8) -> f32 {
 }
 
 /// Formant band byte (`0x00` = cut, `0xFE` = pass) -> amplitude, as 3-bit exponent + 4-bit
-/// mantissa (~0.38 dB per step). The mantissa width is inferred from recordings: Squared's notch
-/// (level 70) measures -14..-27 dB there, ruling out the harmonic levels' law (-43 dB).
+/// mantissa (~0.38 dB per step). The mantissa width is inferred from recordings: rendering 34
+/// factory patches with steeper laws, this one and 1.3 times its dB per step fit equally well,
+/// while the harmonic levels' law (twice the dB per step) is worse.
 #[inline]
 fn k018_formant_band_to_amp(raw: u8) -> f32 {
     const FULL: f32 = k018_float(127, 4) as f32;
