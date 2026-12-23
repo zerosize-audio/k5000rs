@@ -37,9 +37,6 @@ const K018_CLIP_LEVEL: f32 = 1.4;
 /// additive patches fit best at 4.95 (4.4: +0.17 dB, 5.4: +0.21 dB, best exponential law: +0.05 dB),
 /// i.e. 20 kHz for code 255.
 const DCF_HZ_PER_UNIT: f32 = 4.95;
-/// Volume codes per doubling of amplitude: the OS linearises envelopes, velocity and volume
-/// through table 0x179B01, which is `127 + 16 * log2(x / 127)`.
-const DCA_STEPS_PER_OCTAVE: f32 = 16.0;
 /// Q of one 2-pole DCF stage per 2-bit resonance code: Butterworth, then a factor `1 + sqrt(2)` per
 /// code. Isolated notes give 0.71 (static filters), 1.71 (A049, A052), ~4 (A023) and 10..12 (A054).
 const DCF_STAGE_Q: [f32; 4] = [0.707, 1.707, 4.121, 9.95];
@@ -151,12 +148,7 @@ impl IfftTables {
         let ff_band_per_st = env_f("K5000_FF_BPS", FF_BANDS_PER_SEMITONE);
         let ff_band_offset = env_f("K5000_FF_OFFSET", FF_BAND_OFFSET);
         let ff_flat = std::env::var_os("K5000_FF_FLAT").is_some();
-        let mut dca_gain_lut = [0.0f32; 128];
-        dca_gain_lut[0] = 0.0;
-        let dca_steps = env_f("K5000_DCA_STEPS", DCA_STEPS_PER_OCTAVE);
-        for (i, slot) in dca_gain_lut.iter_mut().enumerate().skip(1) {
-            *slot = ((i as f32 - 127.0) / dca_steps).exp2();
-        }
+        let dca_gain_lut = std::array::from_fn(k015_volume_to_amp);
         Self {
             bitrev,
             tw_re,
@@ -316,6 +308,15 @@ fn k018_signed7(code: u16) -> f32 {
         -(k018_float((exp << 3) + 8 - step, 3) as f32)
     };
     mag * (1.0 / 960.0)
+}
+
+/// K015 volume code -> linear amplitude. The same 7-bit float as the K018 levels, so 8 codes double
+/// the amplitude (0.75 dB per code). The OS moves the code linearly in time: the final fades of
+/// 20 factory patches fall by a median 0.6..0.85 dB per code from code 112 to 32, and the lone first
+/// note of Moover (D038) follows this curve within 4 dB through its 50 dB attack. The 16 codes per
+/// octave of OS table 0x179B01 (velocity, volume and attack) therefore square the value.
+fn k015_volume_to_amp(code: usize) -> f32 {
+    k018_level7_to_amp(code as f32)
 }
 
 /// 7-bit harmonic / formant-band level -> linear amplitude (4-bit exponent, 3-bit mantissa).
@@ -1894,6 +1895,16 @@ mod tests {
         }
         assert_eq!(k018_signed7(0x77), 1.0);
         assert_eq!(k018_signed7(0x79), -1.0);
+    }
+
+    #[test]
+    fn k015_volume_doubles_every_eight_codes() {
+        assert_eq!(k015_volume_to_amp(0), 0.0);
+        assert_eq!(k015_volume_to_amp(127), 1.0);
+        for code in 16..=119 {
+            let ratio = k015_volume_to_amp(code + 8) / k015_volume_to_amp(code);
+            assert!((ratio - 2.0).abs() < 1e-5, "code {code}: {ratio}");
+        }
     }
 
     #[test]
