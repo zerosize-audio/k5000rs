@@ -54,8 +54,10 @@ const OS_TICK_HZ: f32 = 20_000_000.0 / (5001.0 * 8.0);
 /// Harmonic envelope speed: approach coefficient per chip frame = `float(rate) / 2^this`.
 /// Measured on isolated notes of A056 and A066: 17.0 +/- 0.15.
 const HARM_ENV_LOG2_SCALE: f32 = 17.0;
-/// Formant shift in bands for full envelope level at full depth.
-const FF_MOD_BANDS: f32 = 64.0;
+/// Formant shift in bands for full envelope level at full depth: level and depth are 10-bit
+/// factors of at most 960, so the product of two full codes is 0.9375^2 of 128 bands. The LFO
+/// sweeps of A060 and D038 measure 112 +/- 4 in hardware recordings.
+const FF_MOD_BANDS: f32 = 112.5;
 
 /// K018 formant filter band mapping (see `IfftTables::ff_band_per_st`).
 const FF_BANDS_PER_SEMITONE: f32 = 1.0;
