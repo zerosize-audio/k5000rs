@@ -19,7 +19,7 @@
 //! License of generated waveforms: **CC0 1.0 Universal (Public Domain)** — built from scratch
 //! with zero copyrighted Kawai sample data.
 
-use crate::cc0_spectra::{COLOUR_BANDS, FITTED_HARMONICS, FITTED_SPECTRA, WAVE_COLOUR};
+use crate::cc0_spectra::{COLOUR_BANDS, FITTED_HARMONICS, FITTED_SPECTRA, WAVE_COLOUR, WAVE_GAIN};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{PI, TAU};
 use std::fs;
@@ -427,7 +427,8 @@ fn generate_fitted_wave(
             let phase = std::f64::consts::PI * f64::from(rng.next_f32());
             let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
             let amp = gain * 10f32.powf(-f32::from(level) / 20.0);
-            let coloured = amp * 10f32.powf(colour_at(colour, h as f32 * C4_HZ) / 20.0);
+            let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
+            let coloured = amp * 10f32.powf(shape / 20.0);
             add_sine(&mut plain, amp, 16.0 * omega, phase);
             add_sine(&mut full, coloured, 16.0 * omega, phase);
             if h <= kept {
@@ -501,10 +502,39 @@ fn colour_at(gains_db: &[i8; COLOUR_BANDS.len()], freq: f32) -> f32 {
     f32::from(gains_db[above - 1]) * (1.0 - t) + f32::from(gains_db[above]) * t
 }
 
+/// Gain in dB of harmonic `h` in one tier of a fitted wave, on top of its fitted spectrum. The
+/// samples of #396 for C6 and above have a weak fundamental: the top voice of PowerK5K (A001),
+/// two octaves above the keys, has almost none in the recording.
+fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
+    match (idx, mip_tier, h) {
+        (396, TIER_C6 | TIER_C7, 1) => -12.0,
+        (396, TIER_C6 | TIER_C7, 4..) => -4.0,
+        _ => 0.0,
+    }
+}
+
+/// Apply the wave's level correction, as far as its peak leaves room for it.
+fn apply_wave_gain(idx: usize, pcm: &mut [i16]) {
+    let Ok(row) = WAVE_GAIN.binary_search_by_key(&idx, |&(wave, _)| wave) else {
+        return;
+    };
+    let peak = pcm.iter().fold(1.0f32, |pk, &s| pk.max(f32::from(s).abs()));
+    let gain = 10f32.powf(WAVE_GAIN[row].1 / 20.0).min(32767.0 / peak);
+    for s in pcm {
+        *s = (f32::from(*s) * gain) as i16;
+    }
+}
+
 /// Synthesize a 100% original CC0 bandlimited PCM waveform (`samples`, `is_looped`) for slot `idx`
 /// and mip-map tier `mip_tier` (`0` = low/mid, `1` = C5, `2` = C6+).
 /// Looped waveforms use an exact integer number of C4 cycles (zero click at loop boundary!).
 fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, bool) {
+    let (mut pcm, looped) = synthesize_wave(idx, cat, mip_tier);
+    apply_wave_gain(idx, &mut pcm);
+    (pcm, looped)
+}
+
+fn synthesize_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, bool) {
     let colour = WAVE_COLOUR
         .binary_search_by_key(&idx, |&(wave, _)| wave)
         .map_or([0; COLOUR_BANDS.len()], |row| WAVE_COLOUR[row].1);
@@ -2336,6 +2366,7 @@ mod tests {
     fn tables_are_sorted_by_wave() {
         assert!(FITTED_SPECTRA.is_sorted_by_key(|&(wave, _)| wave));
         assert!(WAVE_COLOUR.is_sorted_by_key(|&(wave, _)| wave));
+        assert!(WAVE_GAIN.is_sorted_by_key(|&(wave, _)| wave));
     }
 
     #[test]
@@ -2353,6 +2384,16 @@ mod tests {
                 assert!((measured - db).abs() < 0.1, "harmonic {h}: {measured} dB");
             }
         }
+    }
+
+    #[test]
+    fn wave_gain_stops_at_full_scale() {
+        let &(wave, db) = WAVE_GAIN.iter().find(|&&(_, db)| db > 3.0).unwrap();
+        let (mut quiet, mut loud) = ([1000i16, -1000], [16_384i16, -32_000]);
+        apply_wave_gain(wave, &mut quiet);
+        apply_wave_gain(wave, &mut loud);
+        assert_eq!(quiet[0], (1000.0 * 10f32.powf(db / 20.0)) as i16);
+        assert!(loud[1] <= -32_766 && loud[0] < 17_000, "{loud:?}");
     }
 
     #[test]
