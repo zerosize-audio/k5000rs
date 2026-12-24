@@ -744,7 +744,7 @@ impl Gui {
         }
 
         // Top Band: Per-Source LFO
-        let lfo_w = self.patch.sources[s].get(src_idx::LFO_WAVE).min(2) as usize;
+        let lfo_w = self.patch.sources[s].get(src_idx::LFO_WAVE).min(4) as usize;
         cx.text(
             pos2(360.0, 94.0),
             Align2::LEFT_CENTER,

@@ -62,7 +62,8 @@ pub const EFX_NAMES: [&str; 37] = [
     "Distortion & Dly", // 47
 ];
 
-pub const LFO_WAVE_NAMES: [&str; 3] = ["Triangle", "Sawtooth", "Random"];
+/// Patch values 0..=4, as the OS translates them to the K015 wave codes 1, 3, 4, 5 and 0.
+pub const LFO_WAVE_NAMES: [&str; 5] = ["Triangle", "Square", "Sawtooth", "Sine", "Random"];
 pub const POLY_MODE_NAMES: [&str; 3] = ["Poly", "Solo 1", "Solo 2"];
 pub const AM_NAMES: [&str; 6] = ["Off", "1 + 2", "2 + 3", "3 + 4", "4 + 5", "5 + 6"];
 pub const PAN_TYPE_NAMES: [&str; 4] = ["Normal", "Random", "Key Scale", "Neg KS"];

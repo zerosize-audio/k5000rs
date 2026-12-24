@@ -2121,7 +2121,8 @@ mod tests {
     use super::*;
     use crate::patch::{
         efx_name, reverb_name, AM_NAMES, ASSIGN_SRC_NAMES, EFFECT_PATH_NAMES, HARM_LOOP_NAMES,
-        MACRO_PARAM_NAMES, MOD_DEST_NAMES, PAN_TYPE_NAMES, POLY_MODE_NAMES, VELO_SW_NAMES,
+        LFO_WAVE_NAMES, MACRO_PARAM_NAMES, MOD_DEST_NAMES, PAN_TYPE_NAMES, POLY_MODE_NAMES,
+        VELO_SW_NAMES,
     };
     use nih_plug_egui::next_repaint;
 
@@ -2161,6 +2162,7 @@ mod tests {
         check_list(&VELO_SW_NAMES);
         check_list(&EFFECT_PATH_NAMES);
         check_list(&POLY_MODE_NAMES);
+        check_list(&LFO_WAVE_NAMES);
         check_list(&HARM_LOOP_NAMES);
         check_list(&ASSIGN_SRC_NAMES);
         check_list(&MOD_DEST_NAMES);
