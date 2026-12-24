@@ -24,9 +24,10 @@ const K018_SUM_SCALE: f32 = 1.0 / K018_CLIP_LEVEL;
 /// Digital full scale of one voice. The K018 output and both DCF stages saturate here (measured:
 /// limits of 0.6 and 2.0 both fit the resonant factory patches worse).
 const FULL_SCALE: f32 = 1.0;
-/// K015 voice at volume code 127 -> effects bus, as a fraction of digital full scale: headroom for
-/// 32 voices. The Overdrive patch Squared fits worse from twice this level on.
-const BUS_GAIN: f32 = 0.15;
+/// K015 voice at volume code 127 -> effects bus, as a fraction of digital full scale. Only effects
+/// that react to level show it: the two factory patches with Overdrive (Squared and Plexus) fit the
+/// recordings best at 0.4 to 0.55, and 134 of the 140 patches do not change.
+const BUS_GAIN: f32 = 0.45;
 
 /// The K018 saturates the harmonic sum at this multiple of one full-level harmonic, before the
 /// filter: patches with many harmonics at level 127 show the spectrum of a clipped waveform.
