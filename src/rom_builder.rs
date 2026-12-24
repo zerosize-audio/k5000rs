@@ -332,11 +332,16 @@ const TIER_C6: u8 = 2; // zone 5 (C6..B6): <= 10
 const TIER_C7: u8 = 3; // zone 6 (C7+):    <= 5
 const TIER_LOW: u8 = 4; // zones 0..2 (..B3): <= 80
 const TIER_SINGLE: u8 = 5; // single-zone (non mip-mapped) waves: legacy 28-harmonic compromise
+/// Low sample of #398 MMBass, which serves every key up to the OS's own zone split.
+const TIER_MMBASS: u8 = 6;
+/// Harmonics in that sample. An isolated Taurus C2 of a K5000W has them up to the 75th, level with
+/// the 41st, and nothing beyond but the interpolation images of a C4 root sampled at 44.1 kHz.
+const MMBASS_HARMONICS: usize = 75;
 
 /// Whether `mip_tier` is one of the full-bandwidth low tiers (gets one-off layers such as breath air).
 #[inline]
 fn is_low_tier(mip_tier: u8) -> bool {
-    matches!(mip_tier, TIER_BASE | TIER_LOW | TIER_SINGLE)
+    matches!(mip_tier, TIER_BASE | TIER_LOW | TIER_SINGLE | TIER_MMBASS)
 }
 
 /// Harmonic count for a tier. `desired` is the brightness each generator was voiced with at the
@@ -350,6 +355,7 @@ fn cap_harmonics(desired: usize, mip_tier: u8) -> usize {
         TIER_C6 => 10,
         TIER_C7 => 5,
         TIER_LOW => 80,
+        TIER_MMBASS => MMBASS_HARMONICS,
         _ => 28,
     };
     let scaled = if mip_tier == TIER_SINGLE {
@@ -2070,7 +2076,9 @@ pub fn build_cc0_rom_with_slots(
             && (BOOT_ROM_BASE..SAMPLE_HDR_TABLE_VA).contains(&desc_va)
             && slot_space.get(&desc_va).copied().unwrap_or(14) >= 92
             && ((desc_va - BOOT_ROM_BASE) as usize) + 92 <= BOOT_ROM_SIZE;
-        let base_tier = if desc_mip_capable && cat.supports_mipmaps() || w == 397 {
+        let base_tier = if w == 397 {
+            TIER_MMBASS
+        } else if desc_mip_capable && cat.supports_mipmaps() {
             TIER_BASE
         } else {
             TIER_SINGLE
