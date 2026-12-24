@@ -10,7 +10,7 @@
 //! - The EQ is an LC7527 after the main DAC.
 
 use crate::bus::Mn19412DspState;
-use crate::mn19412::{Mn19412, StereoPorts};
+use crate::mn19412::{DelayMap, Mn19412, StereoPorts};
 use std::f32::consts::TAU;
 
 pub const ACTIVE_PATCH_RAM_OFFSET: usize = 0x0005_24BC; // 0x003524BC - 0x00300000
@@ -266,7 +266,13 @@ impl K5000EffectsRack {
         Self {
             cfg,
             sr,
-            chips: std::array::from_fn(|_| Mn19412::default()),
+            chips: std::array::from_fn(|chip| {
+                Mn19412::new(if chip == CHIP_REVERB {
+                    DelayMap::Pairs
+                } else {
+                    DelayMap::Banks
+                })
+            }),
             running: [false; 3],
             chain: (0, 0),
             sends: [(0, 0); 2],

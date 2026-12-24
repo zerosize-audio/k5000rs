@@ -23,13 +23,25 @@
 const PROGRAM_WORDS: usize = 512;
 const COEFS: usize = 256;
 const DATA_WORDS: usize = 256;
-/// Two DRAMs of 64K words. The upper half of the coefficient RAM addresses the second: both effect slots of a chip get
-/// the same delay addresses from the OS, and one slot alone can fill a whole DRAM.
+/// Each chip has two MSM514256B DRAMs: 128K words of 16 bits.
 const DELAY_WORDS: usize = 2 << 16;
 /// Cycles from an external read request until its data can be taken.
 const EXT_READ_LATENCY: u32 = 9;
 const MAX_CYCLES: u32 = 1024;
 const CALL_DEPTH: usize = 8;
+
+/// How the 16-bit cells of the coefficient RAM reach the 128K words of delay memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DelayMap {
+    /// One word per cell; the upper half of the coefficient RAM addresses the second 64K. Both effect slots of a chip
+    /// get the same delay addresses from the OS, and one slot alone can fill 64K.
+    #[default]
+    Banks,
+    /// Two words per cell, so a cell is two samples of delay. The reverb program lays its lines out over all 64K
+    /// cells at 22 cells per millisecond of pre-delay, and its decay times come out right only this way. What
+    /// switches the chip to it is not known.
+    Pairs,
+}
 
 /// Accumulator values are Q38 (Q23 data times Q15 coefficient).
 const ACC_ONE: i64 = 1 << 38;
@@ -322,7 +334,8 @@ impl Regs {
 struct Memory {
     data: [i32; DATA_WORDS],
     delay: Vec<i16>,
-    base: u16,
+    base: u32,
+    delay_map: DelayMap,
     /// External reads under way: ready cycle and value, a ring from `ext_first` to `ext_next`
     ext: [(u32, i16); 16],
     ext_first: usize,
@@ -380,7 +393,13 @@ impl Memory {
     }
 
     fn external_address(&self, coef: u8, cell: i16) -> usize {
-        usize::from(coef >> 7) << 16 | usize::from(self.base.wrapping_add(cell as u16))
+        let cell = cell as u16;
+        match self.delay_map {
+            DelayMap::Banks => {
+                usize::from(coef >> 7) << 16 | usize::from((self.base as u16).wrapping_add(cell))
+            }
+            DelayMap::Pairs => self.base.wrapping_add(u32::from(cell) << 1) as usize % DELAY_WORDS,
+        }
     }
 
     #[inline(never)]
@@ -415,6 +434,7 @@ impl Default for Mn19412 {
                 data: [0; DATA_WORDS],
                 delay: vec![0; DELAY_WORDS],
                 base: 0,
+                delay_map: DelayMap::default(),
                 ext: [(0, 0); 16],
                 ext_first: 0,
                 ext_next: 0,
@@ -435,6 +455,12 @@ fn note(unknown: &mut Vec<u16>, pc: usize) {
 }
 
 impl Mn19412 {
+    pub fn new(delay_map: DelayMap) -> Self {
+        let mut chip = Self::default();
+        chip.mem.delay_map = delay_map;
+        chip
+    }
+
     pub const fn read(&self, a: u8) -> i32 {
         self.mem.read(a)
     }
@@ -658,6 +684,31 @@ mod tests {
         words.extend([0x0000_0010, 0x0070_0011, 0x1070_0180]);
         run(&mut chip, &words, [(0, 0); 2]);
         assert_eq!((chip.read(0x10), chip.read(0x11)), (77 << 8, 0));
+    }
+
+    #[test]
+    fn a_cell_is_one_sample_of_delay_in_banks_and_two_in_pairs() {
+        for (map, samples) in [(DelayMap::Banks, 100), (DelayMap::Pairs, 200)] {
+            let mut chip = Mn19412::new(map);
+            // Across the end of the address range
+            (chip.cram[1], chip.cram[2]) = (40, -60);
+            let mut words = vec![
+                5,
+                alu(0x80, 1, KEEP),
+                alu(0xE6, 2, KEEP),
+                alu(0xE7, 0, KEEP),
+            ];
+            words.extend([0x00E3_0F80; 7]);
+            words.extend([0x0000_0010, 0x1070_0180]);
+            let heard = (0..300).find(|&n| {
+                chip.write(5, if n == 0 { 77 << 8 } else { 0 });
+                run(&mut chip, &words, [(0, 0); 2]);
+                let out = chip.read(0x10);
+                chip.next_sample();
+                out != 0
+            });
+            assert_eq!(heard, Some(samples), "{map:?}");
+        }
     }
 
     #[test]
