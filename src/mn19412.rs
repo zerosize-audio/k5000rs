@@ -20,6 +20,10 @@
 //! Data and delay RAM are circular; the base moves up by one every sample, so what is at `a` now is at `a - 1` in the
 //! next sample.
 
+mod trace;
+
+use trace::Trace;
+
 const PROGRAM_WORDS: usize = 512;
 const COEFS: usize = 256;
 const DATA_WORDS: usize = 256;
@@ -29,6 +33,8 @@ const DELAY_WORDS: usize = 2 << 16;
 const EXT_READ_LATENCY: u32 = 9;
 const MAX_CYCLES: u32 = 1024;
 const CALL_DEPTH: usize = 8;
+/// Samples a new program is interpreted for before it is worth translating: the OS sends programs piece by piece.
+const SETTLE_SAMPLES: u8 = 64;
 
 /// How the 16-bit cells of the coefficient RAM reach the 128K words of delay memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -280,6 +286,14 @@ impl Word {
     }
 }
 
+const fn shift_by(product: i64, by: i8) -> i64 {
+    if by >= 0 {
+        product << by
+    } else {
+        product >> -by
+    }
+}
+
 const fn sign_extend_6(v: i32) -> i8 {
     ((v << 26) >> 26) as i8
 }
@@ -309,23 +323,116 @@ impl Regs {
         (self.latch >> 23) as i16
     }
 
+    const fn latch_wrapped(&self) -> i64 {
+        ((self.latch >> 15) << 40) >> 40
+    }
+
+    /// The sign is that of the wrapped data word.
+    const fn is_negative(&self) -> bool {
+        (self.acc >> 38) & 1 != 0
+    }
+
+    /// Coefficient that does not come from the coefficient RAM.
+    #[inline(always)]
+    fn special_coef(&self, coef: Coef, operand: i64) -> Option<i64> {
+        Some(match coef {
+            Coef::HalfWithSign if operand < 0 => -0x4000,
+            Coef::HalfWithSign | Coef::Half => 0x4000,
+            Coef::Latch => i64::from(self.latch_coef()),
+            Coef::LatchWrapped => i64::from(self.latch_coef_wrapped()),
+            Coef::Operand => operand >> 8,
+            Coef::Ram | Coef::Unknown => return None,
+        })
+    }
+
+    #[inline(always)]
+    fn stored_coef(&self, what: StoreCoef) -> i16 {
+        match what {
+            StoreCoef::Immediate(v) => v,
+            StoreCoef::Latch => self.latch_coef(),
+            StoreCoef::LatchLow => ((self.latch >> 8) & 0x7FFF) as i16,
+            StoreCoef::LatchWrapped => self.latch_coef_wrapped(),
+        }
+    }
+
     /// Feeds one product into the pipeline and takes the one that arrives into the accumulator.
     #[inline(always)]
     fn step(&mut self, w: &Word, issued: i64) {
         self.products = [self.products[1], self.products[2], issued];
         let mut product = self.products[0] << w.shift;
         if w.variable {
-            product = match self.var_shift {
-                by @ 0.. => product << by,
-                by => product >> -by,
-            };
+            product = shift_by(self.products[0], self.var_shift);
         }
         let acc = (self.acc & i64::from(w.accumulate)) >> w.descend;
         let negate = i64::from(w.negate);
-        let sum = acc + ((product ^ negate) - negate);
+        // A large variable shift can push a product out of range
+        let sum = acc.wrapping_add((product ^ negate).wrapping_sub(negate));
         let next = if w.max { acc.max(product) } else { sum };
         self.acc = next.clamp(-(ACC_ONE << 8), ACC_ONE << 8);
         self.latch = if w.latch { self.acc } else { self.latch };
+    }
+}
+
+/// Where the program is and where it will go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Flow {
+    pc: usize,
+    /// Target of a jump: one word after it still runs
+    pending: Option<usize>,
+    stack: [usize; CALL_DEPTH],
+    depth: usize,
+    /// First word of the block being repeated and how often it is still to run again
+    repeat: Option<(usize, u8)>,
+}
+
+impl Flow {
+    const fn new(pc: usize) -> Self {
+        Self {
+            pc,
+            pending: None,
+            stack: [0; CALL_DEPTH],
+            depth: 0,
+            repeat: None,
+        }
+    }
+
+    /// Moves on from `w`; false at the end of the sample.
+    #[inline(always)]
+    fn advance(&mut self, w: &Word, negative: bool, stop: usize) -> bool {
+        let next = self.pending.take();
+        match w.kind {
+            Kind::Jump(condition) if condition == Condition::Always || negative => {
+                self.pending = Some(usize::from(w.target));
+            }
+            Kind::Call => {
+                self.stack[self.depth % CALL_DEPTH] = self.pc + 2;
+                self.depth += 1;
+                self.pending = Some(usize::from(w.target));
+            }
+            Kind::Loop(times) => self.repeat = Some((self.pc + 1, times)),
+            _ => {}
+        }
+        // There is no delay word after a return
+        if w.ends_block {
+            if let Some((first, left)) = self.repeat {
+                self.pc = if left == 0 { self.pc + 1 } else { first };
+                self.repeat = left.checked_sub(1).map(|left| (first, left));
+                return true;
+            }
+            if self.depth == 0 {
+                return false;
+            }
+            self.depth -= 1;
+            self.pc = self.stack[self.depth % CALL_DEPTH];
+        } else if let Some(next) = next {
+            if next == stop {
+                return false;
+            }
+            self.pc = next;
+        } else {
+            self.pc += 1;
+        }
+        true
     }
 }
 
@@ -365,7 +472,7 @@ impl Memory {
                 v
             }
             Bus::StoreWrapped => {
-                let v = ((r.latch >> 15) << 40) >> 40;
+                let v = r.latch_wrapped();
                 self.write(r.addr, v as i32);
                 v
             }
@@ -423,6 +530,9 @@ pub struct Mn19412 {
     regs: Regs,
     /// Program addresses of words that were run but not understood
     pub unknown: Vec<u16>,
+    /// `None` when only the interpreter can run the program
+    trace: Option<Trace>,
+    settling: u8,
 }
 
 impl Default for Mn19412 {
@@ -442,6 +552,8 @@ impl Default for Mn19412 {
             },
             regs: Regs::default(),
             unknown: Vec::new(),
+            trace: Some(Trace::default()),
+            settling: SETTLE_SAMPLES,
         }
     }
 }
@@ -476,6 +588,8 @@ impl Mn19412 {
     pub fn load_program(&mut self, words: &[u32; PROGRAM_WORDS]) {
         self.code = words.map(Word::decode);
         self.unknown.clear();
+        self.trace = Some(Trace::default());
+        self.settling = SETTLE_SAMPLES;
     }
 
     /// Clears the data and delay memories.
@@ -487,63 +601,54 @@ impl Mn19412 {
     }
 
     /// Runs one sample from `start`, until the program returns from its outermost level or jumps back to `stop`.
+    /// Both have to stay the same for as long as the program does.
     pub fn run(&mut self, start: usize, stop: usize, ports: &mut StereoPorts) {
-        const NO_JUMP: usize = usize::MAX - 1;
+        if self.settling > 0 {
+            self.settling -= 1;
+        } else if let Some(trace) = &mut self.trace {
+            if let Some(first) = trace.entry(&self.code, start, stop, &self.regs) {
+                trace.run(first, &mut self.cram, &mut self.mem, &mut self.regs, ports);
+                return;
+            }
+            self.trace = None;
+        }
+        self.interpret(start, stop, ports);
+    }
+
+    /// The reference for what a program does, one word at a time.
+    fn interpret(&mut self, start: usize, stop: usize, ports: &mut StereoPorts) {
         let Self {
             code,
             cram,
             mem,
             regs,
             unknown,
+            ..
         } = self;
         // In a local the registers can stay in machine registers
         let mut r = *regs;
-        let mut pc = start;
-        let mut pending = NO_JUMP;
-        let mut stack = [0usize; CALL_DEPTH];
-        let mut depth = 0;
-        let mut repeat: Option<(usize, u8)> = None;
+        let mut flow = Flow::new(start);
         (mem.ext_first, mem.ext_next) = (0, 0);
         for cycle in 0..=MAX_CYCLES {
             if cycle == MAX_CYCLES {
-                note(unknown, pc);
+                note(unknown, flow.pc);
                 break;
             }
-            pc %= PROGRAM_WORDS;
-            let w = &code[pc];
-            let next = std::mem::replace(&mut pending, NO_JUMP);
+            flow.pc %= PROGRAM_WORDS;
+            let w = &code[flow.pc];
             let operand = mem.bus_phase(&r, w.bus, cycle, ports);
             match w.kind {
                 Kind::Alu => {
                     let coef = match w.coef {
                         Coef::Ram => i64::from(cram[usize::from(r.last_coef)]),
-                        Coef::HalfWithSign => {
-                            if operand < 0 {
-                                -0x4000
-                            } else {
-                                0x4000
-                            }
-                        }
-                        Coef::Latch => i64::from(r.latch_coef()),
-                        Coef::LatchWrapped => i64::from(r.latch_coef_wrapped()),
-                        Coef::Half => 0x4000,
-                        Coef::Operand => operand >> 8,
-                        Coef::Unknown => {
-                            note(unknown, pc);
+                        special => r.special_coef(special, operand).unwrap_or_else(|| {
+                            note(unknown, flow.pc);
                             0
-                        }
+                        }),
                     };
                     r.step(w, operand * coef);
                 }
-                Kind::Plain => {}
-                Kind::StoreCoef(what) => {
-                    cram[usize::from(r.last_coef)] = match what {
-                        StoreCoef::Immediate(v) => v,
-                        StoreCoef::Latch => r.latch_coef(),
-                        StoreCoef::LatchLow => ((r.latch >> 8) & 0x7FFF) as i16,
-                        StoreCoef::LatchWrapped => r.latch_coef_wrapped(),
-                    };
-                }
+                Kind::StoreCoef(what) => cram[usize::from(r.last_coef)] = r.stored_coef(what),
                 Kind::SetShift(by) => r.var_shift = by,
                 Kind::ShiftFromCoef => {
                     r.var_shift = sign_extend_6(i32::from(cram[usize::from(r.last_coef)]))
@@ -556,46 +661,13 @@ impl Mn19412 {
                     let at = mem.external_address(r.last_coef, cram[usize::from(r.last_coef)]);
                     mem.external_write(at, r.addr);
                 }
-                // One word after a jump still runs
-                Kind::Jump(condition) => {
-                    // The sign is that of the wrapped data word
-                    let negative = (r.acc >> 38) & 1 != 0;
-                    let taken = match condition {
-                        Condition::Always => true,
-                        Condition::Negative => negative,
-                    };
-                    if taken {
-                        pending = usize::from(w.target);
-                    }
-                }
-                Kind::Call => {
-                    stack[depth % CALL_DEPTH] = pc + 2;
-                    depth += 1;
-                    pending = usize::from(w.target);
-                }
-                Kind::Loop(times) => repeat = Some((pc + 1, times)),
-                Kind::Unknown => note(unknown, pc),
+                Kind::Plain | Kind::Jump(_) | Kind::Call | Kind::Loop(_) => {}
+                Kind::Unknown => note(unknown, flow.pc),
             }
             r.last_coef = w.next_coef.apply(r.last_coef);
             r.addr = w.next_addr.apply(r.addr);
-            // There is no delay word after a return
-            if w.ends_block {
-                if let Some((first, left)) = repeat {
-                    pc = if left == 0 { pc + 1 } else { first };
-                    repeat = left.checked_sub(1).map(|left| (first, left));
-                    continue;
-                }
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                pc = stack[depth % CALL_DEPTH];
-            } else if next == NO_JUMP {
-                pc += 1;
-            } else if next == stop {
+            if !flow.advance(w, r.is_negative(), stop) {
                 break;
-            } else {
-                pc = next;
             }
         }
         *regs = r;
@@ -744,5 +816,94 @@ mod tests {
                 assert_eq!(chip.read(7), result, "{op:x} with {value}");
             }
         }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.next() as usize % from.len()]
+        }
+
+        /// A word that means something; jumps go forward to `label`.
+        fn word(&mut self, label: u32) -> u32 {
+            // Few addresses, so that words get in each other's way
+            let addr = self.pick(&[KEEP, 0x101, 0x13F, 0, 1, 2, 3, 250]);
+            let coef = match self.next() % 4 {
+                0 => 1 << 17 | self.pick(&[0u32, 1, 0x80, 0x82, 0x84, 0x86, 0x87]) << 9,
+                _ => (self.next() % 6) << 9,
+            };
+            let bus = self.pick(&[0u32, 0, 0, 0, 0x9, 0x9, 0xB, 0x7, 0x8, 0xE, 3, 5]) << 20;
+            let port = self.pick(&[4u32, 5, 6]) << 20 | 1 << 19;
+            match self.next() % 24 {
+                0 => 0xE700_0000 | (self.next() % 6) << 9 | addr,
+                1 => 0xE600_0000 | (self.next() % 6) << 9 | addr,
+                2 => 0xE040_0000 | self.next() & 0xFFFF,
+                3 => 0xE0E2_0000 | self.pick(&[0x84u32, 0x85, 0x86]) << 9,
+                4 => 0xE400_0000 | self.next() & 0x3F,
+                5 => 0xE402_0000,
+                6 => 0xC200_0000 | label << 9,
+                7 => 0xC000_0000 | label << 9,
+                8 | 9 => bus | coef | addr,
+                10 => port | addr,
+                _ => {
+                    let op = self.pick(&[0x40u32, 0x80]) | self.next() & 0x2F;
+                    let op = if self.next().is_multiple_of(8) {
+                        op & 0x2F | 0x20
+                    } else {
+                        op
+                    };
+                    op << 24 | bus | coef | addr
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn translated_programs_do_exactly_what_the_interpreter_does() {
+        let mut random = Random(1);
+        let mut translated = 0;
+        for program in 0..400 {
+            let mut code = [RETURN; PROGRAM_WORDS];
+            for i in 0..150u32 {
+                let label = i + 2 + random.next() % 12;
+                code[i as usize] = random.word(label);
+            }
+            code[60] = 0xE200_0000 | (random.next() % 4);
+            let map = random.pick(&[DelayMap::Banks, DelayMap::Pairs]);
+            let mut fast = Mn19412::new(map);
+            fast.load_program(&code);
+            for c in &mut fast.cram {
+                *c = random.next() as i16;
+            }
+            let mut slow = fast.clone();
+            for sample in 0..300 {
+                let mut input = || (random.next() << 8) as i32 >> 8;
+                let inputs = [(input(), input()), (input(), input())];
+                let (mut a, mut b) = (StereoPorts::new(inputs), StereoPorts::new(inputs));
+                fast.run(0, 511, &mut a);
+                slow.interpret(0, 511, &mut b);
+                let at = format!("program {program}, sample {sample}");
+                assert_eq!(a.outputs(), b.outputs(), "{at}");
+                assert_eq!(fast.cram, slow.cram, "{at}");
+                assert_eq!(fast.mem.data, slow.mem.data, "{at}");
+                assert_eq!(fast.mem.ext_data, slow.mem.ext_data, "{at}");
+                let state = |r: &Regs| (r.acc, r.latch, r.products[1], r.products[2], r.var_shift);
+                assert_eq!(state(&fast.regs), state(&slow.regs), "{at}");
+                fast.next_sample();
+                slow.next_sample();
+            }
+            assert_eq!(fast.mem.delay, slow.mem.delay, "program {program}");
+            translated += usize::from(fast.trace.is_some());
+        }
+        assert!(translated > 200, "only {translated} were translated");
     }
 }

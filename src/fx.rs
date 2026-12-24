@@ -229,6 +229,7 @@ impl<const N: usize> Resampler<N> {
     }
 }
 
+#[derive(Clone)]
 pub struct K5000EffectsRack {
     pub cfg: K5000FxConfig,
     sr: f32,
@@ -238,6 +239,11 @@ pub struct K5000EffectsRack {
     chain: (i32, i32),
     /// Effect chips' outputs into the reverb chip.
     sends: [(i32, i32); 2],
+    /// Buses at the DSP rate that are still to go through the chips, and what came out
+    waiting: Vec<[(i32, i32); FX_BUSES]>,
+    done: Vec<[f32; 2]>,
+    /// When resampling: how many of them belong to each host frame and those before it
+    due: Vec<usize>,
     geq: [GeqBand; 7],
     to_dsp: Resampler<{ 2 * FX_BUSES }>,
     from_dsp: Resampler<2>,
@@ -276,6 +282,9 @@ impl K5000EffectsRack {
             running: [false; 3],
             chain: (0, 0),
             sends: [(0, 0); 2],
+            waiting: Vec::new(),
+            done: Vec::new(),
+            due: Vec::new(),
             geq: [GeqBand::default(); 7],
             to_dsp: Resampler::new(f64::from(sr), DSP_RATE),
             from_dsp: Resampler::new(DSP_RATE, f64::from(sr)),
@@ -336,57 +345,94 @@ impl K5000EffectsRack {
         ports.outputs()
     }
 
-    /// One sample at the DSP rate.
-    fn tick(&mut self, bus: BusFrame) -> [f32; 2] {
-        let q = bus.map(|(l, r)| (to_q23(l), to_q23(r)));
-        let main = self.run_chip(CHIP_REVERB, self.sends)[0];
-        let first = self.run_chip(CHIP_EFX12, [q[0], q[1]]);
-        let limit = |a: i32, b: i32| (a + b).clamp(-8_388_608, 8_388_607);
-        let third = (limit(q[2].0, self.chain.0), limit(q[2].1, self.chain.1));
-        let second = self.run_chip(CHIP_EFX34, [third, q[3]]);
-        self.chain = first[1];
-        self.sends = [first[0], second[1]];
-        let individual = second[2];
-        let mut out = [
-            (from_q23(main.0) + from_q23(individual.0)) * DAC_ALIGN,
-            (from_q23(main.1) + from_q23(individual.1)) * DAC_ALIGN,
-        ];
-        let rate = (std::f64::consts::TAU * COUPLING_HZ / DSP_RATE) as f32;
-        for (x, offset) in out.iter_mut().zip(&mut self.offset) {
-            *offset += rate * (*x - *offset);
-            *x -= *offset;
+    /// Runs the chips for all waiting samples. A chip hears another one only a sample later, so each can go through them
+    /// in one stretch, which is much faster than taking turns.
+    fn run_chips(&mut self) {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        for q in &mut waiting {
+            let first = self.run_chip(CHIP_EFX12, [q[0], q[1]]);
+            let limit = |a: i32, b: i32| (a + b).clamp(-8_388_608, 8_388_607);
+            let third = (limit(q[2].0, self.chain.0), limit(q[2].1, self.chain.1));
+            self.chain = first[1];
+            // The buses make room for what the other chips need
+            (q[0], q[2]) = (first[0], third);
         }
-        out
+        for q in &mut waiting {
+            let second = self.run_chip(CHIP_EFX34, [q[2], q[3]]);
+            (q[1], q[2]) = (second[1], second[2]);
+        }
+        let rate = (std::f64::consts::TAU * COUPLING_HZ / DSP_RATE) as f32;
+        self.done.clear();
+        for q in &waiting {
+            let main = self.run_chip(CHIP_REVERB, self.sends)[0];
+            self.sends = [q[0], q[1]];
+            let individual = q[2];
+            let mut out = [
+                (from_q23(main.0) + from_q23(individual.0)) * DAC_ALIGN,
+                (from_q23(main.1) + from_q23(individual.1)) * DAC_ALIGN,
+            ];
+            for (x, offset) in out.iter_mut().zip(&mut self.offset) {
+                *offset += rate * (*x - *offset);
+                *x -= *offset;
+            }
+            self.done.push(out);
+        }
+        waiting.clear();
+        self.waiting = waiting;
     }
 
     /// Processes one host-rate frame of the send buses.
     pub fn process(&mut self, bus: BusFrame) -> (f32, f32) {
-        let mut out = if self.resample {
-            self.to_dsp.push(std::array::from_fn(|i| {
-                let (l, r) = bus[i / 2];
-                if i % 2 == 0 {
-                    l
-                } else {
-                    r
+        let mut out = [(0.0, 0.0)];
+        self.process_block(&[bus], &mut out);
+        out[0]
+    }
+
+    /// Processes host-rate frames of the send buses.
+    pub fn process_block(&mut self, buses: &[BusFrame], out: &mut [(f32, f32)]) {
+        let to_chips = |bus: BusFrame| bus.map(|(l, r)| (to_q23(l), to_q23(r)));
+        if self.resample {
+            for bus in buses {
+                self.to_dsp.push(std::array::from_fn(|i| {
+                    let (l, r) = bus[i / 2];
+                    if i % 2 == 0 {
+                        l
+                    } else {
+                        r
+                    }
+                }));
+                while let Some(x) = self.to_dsp.pull() {
+                    let bus = std::array::from_fn(|b| (x[2 * b], x[2 * b + 1]));
+                    self.waiting.push(to_chips(bus));
                 }
-            }));
-            while let Some(x) = self.to_dsp.pull() {
-                let y = self.tick(std::array::from_fn(|b| (x[2 * b], x[2 * b + 1])));
-                self.from_dsp.push(y);
+                self.due.push(self.waiting.len());
             }
-            if let Some(y) = self.from_dsp.pull() {
-                self.last = y;
-            }
-            self.last
         } else {
-            self.tick(bus)
-        };
-        if self.enable_geq {
-            for band in &mut self.geq {
-                out = band.process(out);
-            }
+            self.waiting.extend(buses.iter().copied().map(to_chips));
         }
-        (out[0], out[1])
+        self.run_chips();
+        let mut taken = 0;
+        for (i, slot) in out.iter_mut().enumerate().take(buses.len()) {
+            let mut y = if self.resample {
+                for &x in &self.done[taken..self.due[i]] {
+                    self.from_dsp.push(x);
+                }
+                taken = self.due[i];
+                if let Some(y) = self.from_dsp.pull() {
+                    self.last = y;
+                }
+                self.last
+            } else {
+                self.done[i]
+            };
+            if self.enable_geq {
+                for band in &mut self.geq {
+                    y = band.process(y);
+                }
+            }
+            *slot = y.into();
+        }
+        self.due.clear();
     }
 }
 
@@ -439,6 +485,54 @@ mod tests {
                 "{sr} Hz: {}",
                 e_out / e_in
             );
+        }
+    }
+
+    #[test]
+    fn frames_sound_the_same_one_by_one_and_in_blocks() {
+        for sr in [32_000.0f32, 44_100.0, 48_000.0, 96_000.0] {
+            let mut alone = K5000EffectsRack::new(sr);
+            alone.running = [true; 3];
+            for (chip, start) in alone.chips.iter_mut().zip(LOOP_START) {
+                // Both inputs come in, are stored and go out one sample late
+                let mut code = [0x10E3_0F80u32; 512];
+                let loop_code = [
+                    0x0000_0000,
+                    0x0030_0001,
+                    0x0030_0002,
+                    0x0050_0003,
+                    0x0050_0000,
+                    0x40E3_0F80,
+                    0x6800_0001,
+                    0x6800_0002,
+                    0x6800_0003,
+                    0x2048_0000,
+                    0x2048_0000,
+                    0x2058_0000,
+                    0x2058_0000,
+                    0x2068_0000,
+                    0x2068_0000,
+                ];
+                code[start..][..loop_code.len()].copy_from_slice(&loop_code);
+                chip.load_program(&code);
+                chip.cram[0] = 0x3000;
+            }
+            let mut blocks = alone.clone();
+            let frames: Vec<BusFrame> = (0..4000)
+                .map(|n| {
+                    std::array::from_fn(|b| ((n as f32 * 0.03 * (b + 1) as f32).sin() * 0.3, 0.1))
+                })
+                .collect();
+            let mut one = vec![(0.0, 0.0); frames.len()];
+            let mut many = one.clone();
+            for (&frame, out) in frames.iter().zip(&mut one) {
+                *out = alone.process(frame);
+            }
+            for (frame, out) in frames.chunks(37).zip(many.chunks_mut(37)) {
+                blocks.process_block(frame, out);
+            }
+            assert_eq!(one, many, "{sr} Hz");
+            assert!(one.iter().any(|x| x.0.abs() > 0.01), "{sr} Hz: silent");
         }
     }
 }

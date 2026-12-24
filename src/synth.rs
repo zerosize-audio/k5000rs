@@ -1792,15 +1792,20 @@ impl K5000Synth {
 
             // 3. Mix buses into the effects DSPs, which saturate at digital full scale
             let bus_gain = self.ifft.bus_gain;
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                let frame =
-                    std::array::from_fn(|b| (bus_l[b][i] * bus_gain, bus_r[b][i] * bus_gain));
-                let (l, r) = if self.enable_fx {
-                    self.fx.process(frame)
-                } else {
-                    frame.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1))
-                };
-                *slot = (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0));
+            let mut frames = [[(0.0f32, 0.0f32); FX_BUSES]; 64];
+            let frames = &mut frames[..n];
+            for (i, frame) in frames.iter_mut().enumerate() {
+                *frame = std::array::from_fn(|b| (bus_l[b][i] * bus_gain, bus_r[b][i] * bus_gain));
+            }
+            if self.enable_fx {
+                self.fx.process_block(frames, chunk);
+            } else {
+                for (slot, frame) in chunk.iter_mut().zip(frames) {
+                    *slot = frame.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1));
+                }
+            }
+            for slot in chunk {
+                *slot = (slot.0.clamp(-1.0, 1.0), slot.1.clamp(-1.0, 1.0));
             }
         }
     }
