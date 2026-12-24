@@ -518,11 +518,15 @@ fn colour_at(gains_db: &[i8; COLOUR_BANDS.len()], freq: f32) -> f32 {
 
 /// Gain in dB of harmonic `h` in one tier of a fitted wave, on top of its fitted spectrum. The
 /// samples of #396 for C6 and above have a weak fundamental: the top voice of PowerK5K (A001),
-/// two octaves above the keys, has almost none in the recording. Derived from that preset alone.
+/// two octaves above the keys, has almost none in the recording. Derived from that preset, and
+/// checked on the ten other factory presets that use the wave: eight come closer to their
+/// recordings, one gets further away.
 fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
     match (idx, mip_tier, h) {
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
-        (396, TIER_C6 | TIER_C7, 4..) => -4.0,
+        (396, TIER_C6 | TIER_C7, 4..) => -6.0,
+        (396, TIER_BASE | TIER_C5, 1) => -4.0,
+        (396, ..) => -3.0,
         _ => 0.0,
     }
 }
@@ -1170,14 +1174,18 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     0.08,
                     0.34,
                 ),
-                // #359 Tabla Spect. Noise Loop: warm resonant tabla body + silky skin air (PowerK5K!)
+                // #359 Tabla Spect. Noise Loop: resonant tabla body + skin air (PowerK5K!). The recording
+                // of PowerK5K has little of its fundamental and more above the fourth harmonic.
                 358 => (
                     &[
-                        (128.0, 0.85),
-                        (256.0, 0.45),
+                        (128.0, 0.40),
+                        (256.0, 0.30),
                         (384.0, 0.32),
                         (306.0, 0.22),
-                        (512.0, 0.16),
+                        (512.0, 0.25),
+                        (640.0, 0.15),
+                        (768.0, 0.10),
+                        (1024.0, 0.05),
                     ],
                     0.14,
                     0.04,
