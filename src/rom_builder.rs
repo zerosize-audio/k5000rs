@@ -393,6 +393,14 @@ fn colour_wave(buf: &mut [f32], gains_db: &[i8; COLOUR_BANDS.len()], looped: boo
     }
 }
 
+/// Whether `idx` is a single-zone General MIDI wave with a fitted spectrum.
+fn is_fitted_gm_wave(idx: usize) -> bool {
+    idx < 341
+        && FITTED_SPECTRA
+            .binary_search_by_key(&idx, |&(wave, _)| wave)
+            .is_ok()
+}
+
 /// Harmonics a fitted wave keeps in a tier (single-zone waves cover the whole keyboard).
 fn fitted_harmonic_limit(mip_tier: u8) -> usize {
     cap_harmonics(FITTED_HARMONICS, mip_tier).min(if mip_tier == TIER_SINGLE {
@@ -2078,7 +2086,7 @@ pub fn build_cc0_rom_with_slots(
             && ((desc_va - BOOT_ROM_BASE) as usize) + 92 <= BOOT_ROM_SIZE;
         let base_tier = if w == 397 {
             TIER_MMBASS
-        } else if desc_mip_capable && cat.supports_mipmaps() {
+        } else if desc_mip_capable && cat.supports_mipmaps() || is_fitted_gm_wave(w) {
             TIER_BASE
         } else {
             TIER_SINGLE
