@@ -429,7 +429,7 @@ fn generate_fitted_wave(
         (5_394, vec![(32.0, 1.0)])
     };
     let kept = fitted_harmonic_limit(mip_tier);
-    let mut rng = Rng::new((idx as u64 + 1) * 0x517C_C1B7_2722_0A95);
+    let mut rng = Rng::new((idx as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
     // The gain comes from the whole uncoloured wave, so the colour also sets the wave's level.
     // Every 16th sample is enough to find the peaks.
     let mut plain = vec![0.0f32; len / 16];
