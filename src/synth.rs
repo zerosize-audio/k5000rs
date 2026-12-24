@@ -1338,17 +1338,11 @@ impl K5000Synth {
 
         if is_off {
             self.keyoff_count += 1;
-            if voice.active {
-                voice.tail_l += voice.last_l;
-                voice.tail_r += voice.last_r;
-                voice.last_l = 0.0;
-                voice.last_r = 0.0;
-                self.tail_mask |= 1u64 << v;
-            }
+            // The voice fades out through the smoothed volume. When the OS takes over a sounding voice
+            // it writes volume 0, triggers this, and waits 3 to 4 ms before the new key-on.
             voice.gate = false;
-            voice.active = false;
-            voice.am_role = AmRole::None;
-            self.active_mask &= !(1u64 << v);
+            voice.dca_ramp = DcaRamp::Off;
+            voice.dca_target = 0.0;
             if self.trace {
                 println!(
                     "[K015 ch{} v{:02}] HARD OFF ctrl0={:02x}",
@@ -1876,6 +1870,25 @@ mod tests {
         }
         let db = 20.0 * (dot / norm).log10();
         assert!(db.abs() < 0.2, "harmonic 64 reads back at {db} dB");
+    }
+
+    #[test]
+    fn a_voice_taken_over_by_the_os_fades_out_instead_of_being_cut() {
+        let mut synth = K5000Synth::new(44_100.0);
+        synth.voices[0].is_additive = true;
+        synth.voices[0].active = true;
+        synth.voices[0].gate = true;
+        synth.voices[0].dca_gain = 0.5;
+        synth.voices[0].dca_target = 0.5;
+        synth.active_mask = 1;
+        synth.on_k015_trigger(0, 0, 0x80, &[0; 0x100], &[]);
+        // The OS waits 3 to 4 ms before it keys the voice on again.
+        synth.render_block(&mut [(0.0, 0.0); 64]);
+        assert!(synth.voices[0].active);
+        assert!((0.15..0.25).contains(&synth.voices[0].dca_gain));
+        synth.render_block(&mut [(0.0, 0.0); 1024]);
+        assert!(!synth.voices[0].active);
+        assert_eq!(synth.active_mask, 0);
     }
 
     #[test]
