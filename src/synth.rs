@@ -745,9 +745,35 @@ pub fn k015_lfo_hz(speed: u8) -> f32 {
     k018_float(u32::from(speed & 0x7F), 4) as f32 * (K015_CLOCK_HZ / (1u32 << 22) as f32)
 }
 
-/// Cents of vibrato per unit of the K015-FP LFO pitch-depth byte: 3 steps of the 1/256-semitone
-/// pitch register (measured 1.177 +/- 0.02 on hardware recordings).
-const LFO_CENTS_PER_UNIT: f32 = 300.0 / 256.0;
+/// K015-FP LFO pitch-depth byte -> peak swing in cents, as measured on hardware recordings.
+///
+/// Small depths are linear at 3 steps of the 1/256-semitone pitch register (24 factory presets,
+/// codes 7..18). Larger ones grow much faster: the Creaturz patch swings about 205 cents at code
+/// 60 and 610 at code 107, and code 127 is one octave (its sawtooth climbs 1060 cents/s at speed
+/// 37). Code 24 is a weaker reading, from Raphael. Between points the swing is interpolated on a
+/// log scale; how the chip derives it is not known.
+const LFO_CENTS: [(f32, f32); 5] = [
+    (16.0, 18.75),
+    (24.0, 43.0),
+    (60.0, 205.0),
+    (107.0, 610.0),
+    (127.0, 1200.0),
+];
+
+fn k015_lfo_cents(depth: u8) -> f32 {
+    let d = f32::from(depth.min(127));
+    let (d0, c0) = LFO_CENTS[0];
+    if d <= d0 {
+        return d * c0 / d0;
+    }
+    LFO_CENTS
+        .windows(2)
+        .find(|w| d <= w[1].0)
+        .map_or(LFO_CENTS[4].1, |w| {
+            let ((d0, c0), (d1, c1)) = (w[0], w[1]);
+            c0 * (c1 / c0).powf((d - d0) / (d1 - d0))
+        })
+}
 
 impl AdditiveVoice {
     /// Load both filter stages and the cutoff ramp from the key-on bytes.
@@ -862,7 +888,7 @@ impl AdditiveVoice {
         const UNIT_SECONDS: f32 = 2048.0 / K015_CLOCK_HZ;
         let wave = self.k015_keyon[0x15];
         let speed = self.k015_voice[4] & 0x7F;
-        let pitch_dep = f32::from(self.k015_voice[2]);
+        let pitch_dep = self.k015_voice[2];
         let dca_raw = self.k015_voice[6];
         let dcf_dep = f32::from(self.k015_keyon[0x10] & 0x7F);
         // Key-on bytes 0xF6..0xF8: bit 7 enables, bits 0..6 are the value
@@ -870,7 +896,7 @@ impl AdditiveVoice {
             [0x16, 0x17, 0x18].map(|i: usize| f32::from(self.k015_keyon[i] & 0x7F));
         self.lfo_time += dt;
         let t = self.lfo_time - delay * UNIT_SECONDS;
-        if t <= 0.0 || (pitch_dep == 0.0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0) {
+        if t <= 0.0 || (pitch_dep == 0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0) {
             self.lfo_pitch_mul = 1.0;
             self.lfo_cut_steps = 0.0;
             self.lfo_dca_mul = 1.0;
@@ -888,15 +914,12 @@ impl AdditiveVoice {
         let ph = self.lfo_phase;
         let l = match wave {
             1 => 1.0 - 4.0 * ((ph + 0.25).fract() - 0.5).abs(), // triangle
-            3 => {
-                if ph < 0.5 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            } // square
-            4 => 1.0 - 2.0 * ph,                                // sawtooth
-            5 => (ph * std::f32::consts::TAU).sin(),            // sine
+            // Square: Modula flips by one octave at full depth, half the travel of the sawtooth.
+            // Whether the played pitch is the lower end, the upper or the middle is not known;
+            // the lower end is assumed.
+            3 => f32::from(u8::from(ph < 0.5)),
+            4 => 2.0 * ph - 1.0,                     // sawtooth, rising
+            5 => (ph * std::f32::consts::TAU).sin(), // sine
             _ => {
                 // Random: one value per cycle, the first drawn at key-on. In the Meltonin
                 // recording notes start off their semitone and hold that pitch for a cycle.
@@ -910,7 +933,7 @@ impl AdditiveVoice {
             }
         };
         let lg = l * fade_in;
-        self.lfo_pitch_mul = f64::from(pitch_dep * LFO_CENTS_PER_UNIT * lg / 1200.0).exp2();
+        self.lfo_pitch_mul = f64::from(k015_lfo_cents(pitch_dep) * lg / 1200.0).exp2();
         // DCF depth in cutoff-byte steps (32 steps per octave).
         self.lfo_cut_steps = dcf_dep * lg;
         let dca_dep = f32::from(dca_raw & 0x3F) / 32.0;
@@ -2157,6 +2180,16 @@ mod tests {
     }
 
     #[test]
+    fn k015_lfo_depth_curve_hits_the_measured_points() {
+        for (depth, cents) in LFO_CENTS {
+            assert!((k015_lfo_cents(depth as u8) - cents).abs() < 0.01);
+        }
+        assert_eq!(k015_lfo_cents(0), 0.0);
+        assert!((1..=127).all(|d| k015_lfo_cents(d) > k015_lfo_cents(d - 1)));
+        assert_eq!(k015_lfo_cents(255), 1200.0);
+    }
+
+    #[test]
     fn live_k015_lfo_depth_write_drives_vibrato_not_resonance_and_am_mod_never_leaks() {
         let mut synth = K5000Synth::new(44_100.0);
         // Voice byte 2 is the hardware LFO pitch depth (decoded from STMATE.SYS), not resonance.
@@ -2173,7 +2206,7 @@ mod tests {
         }
         let cents = 1200.0 * peak.log2();
         assert!(
-            (cents - 40.0 * LFO_CENTS_PER_UNIT as f64).abs() < 2.0,
+            (cents - f64::from(k015_lfo_cents(40))).abs() < 2.0,
             "peak {cents} c"
         );
 
