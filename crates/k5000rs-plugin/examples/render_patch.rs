@@ -20,7 +20,8 @@
 //! Environment: `K5000_DRY=1` renders without FX, `K5000_NO_GEQ=1` without the
 //! graphic EQ (the synthmania recordings do not have it), `K5000_BASE=<n>` picks the Bank A slot an
 //! imported patch is applied over (default 0), `K5000_SHOW_DIFF=1` lists parameters the OS did
-//! not take, and `K5000_SNAPSHOT=<sec>` prints each active voice's DCF/DCA state and K018 pages.
+//! not take, `K5000_LEAD=<sec>` sets how long the machine runs before the first event (default 1; it
+//! also sets where the free-running effect sweeps stand), and `K5000_SNAPSHOT=<sec>` prints each active voice's DCF/DCA state and K018 pages.
 
 use std::env;
 use std::fs;
@@ -143,7 +144,15 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let events = parse_events(&fs::read_to_string(&args[5]).expect("read events"));
+    // The effect DSPs only run while audio is rendered, so their fade-in and sweeps need a lead-in.
+    let lead = env::var("K5000_LEAD")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let mut events = parse_events(&fs::read_to_string(&args[5]).expect("read events"));
+    for (t, _) in &mut events {
+        *t += lead;
+    }
     let tail: f64 = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(3.0);
 
     let catalog = parse_bank_a_catalog(&fw);
@@ -260,7 +269,7 @@ fn main() {
             k5000_rs::fx::K5000FxConfig::from_work_ram(&*bus.work_ram)
         );
     }
-    let end = events.last().map(|e| e.0).unwrap_or(0.0) + tail;
+    let end = events.last().map(|e| e.0).unwrap_or(lead) + tail;
     let total = (end * SR as f64).round() as usize;
     let mut out = vec![(0.0f32, 0.0f32); total];
     let cps = CPU_HZ / SR as f64;
@@ -270,7 +279,7 @@ fn main() {
     let snap_at = env::var("K5000_SNAPSHOT")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
-        .map(|t| (t * SR as f64) as usize);
+        .map(|t| ((t + lead) * SR as f64) as usize);
     while done < total {
         if snap_at.is_some_and(|t| t >= done && t < done + 32) {
             for (i, v) in bus
@@ -330,7 +339,8 @@ fn main() {
         bus.synth.render_block(&mut out[done..done + n]);
         done += n;
     }
-    write_wav(&args[6], &out).expect("write wav");
+    let skip = ((lead * SR as f64).round() as usize).min(total);
+    write_wav(&args[6], &out[skip..]).expect("write wav");
     if env::var_os("K5000_TALLY").is_some() {
         let mut t = String::new();
         for (k, (n, vals)) in &bus.chip_tally {
@@ -353,5 +363,5 @@ fn main() {
             writeln!(f, "{a:08x} {v:02x}").unwrap();
         }
     }
-    println!("{} -> {} ({:.1}s)", name, args[6], end);
+    println!("{} -> {} ({:.1}s)", name, args[6], end - lead);
 }
