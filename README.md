@@ -2,12 +2,14 @@
 
 An emulator of the Kawai K5000W Advanced Additive Synthesizer, written in Rust, and **k5000rs**, an instrument plugin (VST3, CLAP) built on it.
 
-It emulates the hardware, not a modelled substitute. Kawai's own OS v4.03 firmware (`STMATE.SYS`) runs unmodified on emulated silicon:
+Kawai's own OS v4.03 firmware (`STMATE.SYS`) runs unmodified on emulated hardware:
 
 - the **Fujitsu MB91101 (FR30)** 32-bit RISC CPU that runs the OS, MIDI, SysEx, envelopes and patch management;
 - the **Kawai K018-FP** additive ASIC (128 KiB RAM, 256-point Radix-2 IFFT, 64 harmonics × 4-stage envelopes, hardware Morph Mode, 128-band Formant Filter);
 - the **Kawai K015-FP (×2)** 32-voice tone generator, two-stage resonant 24 dB/oct DCF, DCA and 16-bit PCM sample ROM reader;
 - the **Panasonic MN19412A (×3)** effects DSPs, which run the microcode the OS uploads over I2C (four effect slots and the reverb), followed by the 7-band LC7527 graphic EQ (bypassable for dry K018/K015 silicon output).
+
+**The K015 and K018 are approximations.** Kawai never published documentation for these two custom chips, and we have not measured a real unit. What the OS writes to their registers was worked out from the firmware; how the chips turn that into sound (filter, volume, LFO, envelope and formant curves) was approximated by comparing the emulator by hand with recordings of K5000 patches found on the internet. Expect it to be close to the hardware, not identical.
 
 Every edit in the plugin sends real Kawai K5000 SysEx (`F0 40 00 10 00 0A … F7`) into the running FR30 OS. One instance runs at around 16–20× real time on a single Apple Silicon core.
 
