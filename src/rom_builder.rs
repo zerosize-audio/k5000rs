@@ -485,10 +485,46 @@ fn generate_fitted_wave(
         for (s, h) in buf.iter_mut().zip(&high) {
             *s += h;
         }
+        ease_loop_peaks(&mut buf);
     }
     buf.iter()
         .map(|&s| (s * gain).clamp(-32767.0, 32767.0).round() as i16)
         .collect()
+}
+
+/// Turns the rare tall peaks of a loop down to about `LOOP_CREST` times its RMS, which stays the
+/// same, with a gain that changes over about 12 ms and runs on across the loop point. The detuned voices of the pad loops
+/// add up to such peaks a few times per loop; a resonant patch (EvhaWatr, A008) then drives the
+/// K015 filter into saturation there, which crackles once per loop. Recordings do not.
+fn ease_loop_peaks(buf: &mut [f32]) {
+    const LOOP_CREST: f32 = 2.7;
+    const HALF: usize = 264; // samples to either side
+    const WIDTH: usize = 2 * HALF + 1;
+    let len = buf.len();
+    let rms = |x: &[f32]| (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt();
+    let level = rms(buf);
+    let limit = LOOP_CREST * level;
+    // Every peak holds its gain down over the whole window that the smoothing below averages.
+    let mut held = vec![1.0f32; len];
+    for (i, s) in buf.iter().enumerate().filter(|(_, s)| s.abs() > limit) {
+        let gain = limit / s.abs();
+        for j in 0..WIDTH {
+            let slot = &mut held[(i + len + j - HALF) % len];
+            *slot = slot.min(gain);
+        }
+    }
+    let window: Vec<f32> = (1..=WIDTH)
+        .map(|j| 0.5 - 0.5 * (std::f32::consts::TAU * j as f32 / (WIDTH + 1) as f32).cos())
+        .collect();
+    let sum: f32 = window.iter().sum();
+    for (i, s) in buf.iter_mut().enumerate() {
+        let cut: f32 = (0..WIDTH)
+            .map(|j| (1.0 - held[(i + len + j - HALF) % len]) * window[j])
+            .sum();
+        *s *= 1.0 - cut / sum;
+    }
+    let restore = level / rms(buf);
+    buf.iter_mut().for_each(|s| *s *= restore);
 }
 
 /// Noise modulation of the pad loops #392..#398, as (up to the 5th harmonic, above it). The amounts
@@ -2382,6 +2418,22 @@ mod tests {
                 (re + f64::from(s) * cos, im + f64::from(s) * sin)
             });
         2.0 * re.hypot(im) / pcm.len() as f64
+    }
+
+    #[test]
+    fn pad_loops_have_no_tall_peaks() {
+        for (idx, levels) in FITTED_SPECTRA.iter().filter(|w| (391..=397).contains(&w.0)) {
+            let flat = [0; COLOUR_BANDS.len()];
+            let wave = generate_fitted_wave(*idx, levels, &flat, 0.5, TIER_BASE);
+            let peak = wave.iter().map(|&s| f32::from(s).abs()).fold(0.0, f32::max);
+            let power: f32 = wave.iter().map(|&s| f32::from(s).powi(2)).sum();
+            let crest = peak / (power / wave.len() as f32).sqrt();
+            assert!(crest < 3.3, "wave {idx}: crest {crest}");
+            // The loop point must be as smooth as the rest.
+            let step = |a: i16, b: i16| (i32::from(a) - i32::from(b)).abs();
+            let steepest = wave.windows(2).map(|w| step(w[0], w[1])).max().unwrap();
+            assert!(step(wave[0], *wave.last().unwrap()) <= steepest);
+        }
     }
 
     #[test]
