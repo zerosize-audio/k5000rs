@@ -939,7 +939,16 @@ impl AdditiveVoice {
         self.lfo_cut_steps = dcf_dep * lg;
         let dca_dep = f32::from(dca_raw & 0x3F) / 32.0;
         let dca_l = if (dca_raw & 0x80) != 0 { -lg } else { lg };
-        self.lfo_dca_mul = 1.0 - dca_dep.min(1.0) * 0.5 * (1.0 - dca_l);
+        // Only the falling half of the wave moves the volume. In the Lumino recording a held note
+        // stays within 0.4 dB of the volume codes the OS writes for 3.6 s after the delay ends,
+        // while its sine LFO rises at depth 30 of 32. The lowest point, silence at full depth, is
+        // assumed: no recording at hand holds a deep tremolo through its trough.
+        let dip = if wave == 3 {
+            0.5 * (fade_in - dca_l) // the square swings between 0 and 1
+        } else {
+            -dca_l
+        };
+        self.lfo_dca_mul = 1.0 - dca_dep.min(1.0) * dip.clamp(0.0, 1.0);
     }
 
     fn restart_lfo(&mut self) {
@@ -2206,6 +2215,34 @@ mod tests {
         assert_eq!(k015_lfo_cents(0), 0.0);
         assert!((1..=127).all(|d| k015_lfo_cents(d) > k015_lfo_cents(d - 1)));
         assert_eq!(k015_lfo_cents(255), 1200.0);
+    }
+
+    #[test]
+    fn tremolo_only_lowers_the_volume_and_starts_without_a_jump() {
+        for wave in [0, 1, 3, 4, 5] {
+            let mut synth = K5000Synth::new(44_100.0);
+            let voice = &mut synth.voices[0];
+            voice.active = true;
+            voice.k015_keyon[0x15] = wave;
+            voice.k015_keyon[0x16] = 0x80 | 20; // delay, 0.93 s
+            voice.k015_keyon[0x17] = 0x80 | 15; // fade-in, 0.70 s
+            voice.k015_voice[4] = 60;
+            voice.k015_voice[6] = 32; // full depth
+            let (mut last, mut lowest) = (1.0f32, 1.0f32);
+            for i in 0..4000 {
+                voice.tick_lfo(0.001);
+                let gain = voice.lfo_dca_mul;
+                assert!((0.0..=1.0).contains(&gain), "wave {wave}: gain {gain}");
+                if i < 1000 {
+                    assert!((gain - last).abs() < 0.11, "wave {wave}: jump at {i} ms");
+                }
+                last = gain;
+                lowest = lowest.min(gain);
+            }
+            if wave != 0 {
+                assert!(lowest < 0.51, "wave {wave}: lowest {lowest}");
+            }
+        }
     }
 
     #[test]
