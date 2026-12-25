@@ -38,6 +38,11 @@ const K018_CLIP_LEVEL: f32 = 1.4;
 /// additive patches fit best at 4.95 (4.4: +0.17 dB, 5.4: +0.21 dB, best exponential law: +0.05 dB),
 /// i.e. 20 kHz for code 255.
 const DCF_HZ_PER_UNIT: f32 = 4.95;
+/// Per-sample smoothing of the K015 volume when it rises, or when the OS takes the voice over.
+const DCA_SLEW: f32 = 0.015;
+/// Per-sample smoothing when the volume code drops. Measured: over 258 note ends in the recordings of the
+/// factory presets, the fastest 2 % take 13.9 ms to fall from -6 to -26 dB; this gives 14.9 ms.
+const DCA_FALL: f32 = 1.0 / 256.0;
 /// Q of one 2-pole DCF stage per 2-bit resonance code: Butterworth, then a factor `1 + sqrt(2)` per
 /// code. Isolated notes give 0.71 (static filters), 1.71 (A049, A052), ~4 (A023) and 10..12 (A054).
 const DCF_STAGE_Q: [f32; 4] = [0.707, 1.707, 4.121, 9.95];
@@ -442,6 +447,8 @@ pub struct AdditiveVoice {
     pub dcf_highpass: bool,
     /// The two cascaded filter stages (key-on bytes 9 and 10).
     pub dcf_stage: [DcfStage; 2],
+    /// Smoothing of a falling volume; a voice the OS takes over fades faster.
+    dca_fall: f32,
     pub pan_l: f32,
     pub pan_r: f32,
 
@@ -547,6 +554,7 @@ impl Default for AdditiveVoice {
             lfo_pitch_mul: 1.0,
             lfo_cut_steps: 0.0,
             lfo_dca_mul: 1.0,
+            dca_fall: DCA_FALL,
             pan_l: 0.707,
             pan_r: 0.707,
             harm_raw: [0.0; NUM_HARMONICS],
@@ -988,12 +996,13 @@ impl AdditiveVoice {
     }
 
     /// Decode true K015-FP hardware stereo pan from `k015_keyon[0x1A]` (`0x00` = L, `0x7D..0x7F` = C, `0xFE` = R).
+    /// The code shares out the power linearly: off-centre voices in 16 recorded presets sit 1.8 dB rms from
+    /// this law and 3.5 dB from a sine/cosine one.
     #[inline]
     fn sync_pan_from_k015(&mut self) {
         let pan_norm = (self.k015_keyon[0x1A] as f32 * (1.0 / 254.0)).clamp(0.0, 1.0);
-        let ang = pan_norm * (PI * 0.5);
-        self.pan_l = ang.cos();
-        self.pan_r = ang.sin();
+        self.pan_l = (1.0 - pan_norm).sqrt();
+        self.pan_r = pan_norm.sqrt();
     }
 
     /// Decode the formant registers. LFO shapes need no special case: the OS programs them as
@@ -1350,6 +1359,7 @@ impl K5000Synth {
             // The voice fades out through the smoothed volume. When the OS takes over a sounding voice
             // it writes volume 0, triggers this, and waits 3 to 4 ms before the new key-on.
             voice.gate = false;
+            voice.dca_fall = DCA_SLEW;
             voice.dca_ramp = DcaRamp::Off;
             voice.dca_target = 0.0;
             if self.trace {
@@ -1363,6 +1373,7 @@ impl K5000Synth {
 
         self.keyon_count += 1;
         self.new_keyons |= 1u64 << v;
+        voice.dca_fall = DCA_FALL;
         voice.start_delay = 0;
         voice.k015_keyon.copy_from_slice(&k015_ram[0xE0..0x100]);
         voice.fx_bus = usize::from(voice.k015_keyon[0] & 3);
@@ -1660,6 +1671,7 @@ impl K5000Synth {
                 let [mut stage1, mut stage2] = voice.dcf_stage;
                 let mut dca = voice.dca_gain;
                 let dca_tgt = voice.advance_dca(n, sr, &self.ifft) * voice.lfo_dca_mul;
+                let dca_fall = voice.dca_fall;
                 let pan_l = voice.pan_l;
                 let pan_r = voice.pan_r;
                 let mut last_l = voice.last_l;
@@ -1700,7 +1712,7 @@ impl K5000Synth {
                         let filt = stage2.process(stage1.process(raw_sample));
 
                         // K015-FP DCA & stereo pan (or AM modulator tap)
-                        dca += (dca_tgt - dca) * 0.015;
+                        dca += (dca_tgt - dca) * if dca_tgt < dca { dca_fall } else { DCA_SLEW };
                         let s = filt * dca;
                         if is_am_mod_role {
                             if is_am_mod_active {
@@ -1759,7 +1771,7 @@ impl K5000Synth {
 
                         let filt = stage2.process(stage1.process(raw_sample));
 
-                        dca += (dca_tgt - dca) * 0.015;
+                        dca += (dca_tgt - dca) * if dca_tgt < dca { dca_fall } else { DCA_SLEW };
                         let s = filt * dca;
                         if is_am_mod_role {
                             if is_am_mod_active {
@@ -1903,6 +1915,35 @@ mod tests {
         synth.render_block(&mut [(0.0, 0.0); 1024]);
         assert!(!synth.voices[0].active);
         assert_eq!(synth.active_mask, 0);
+    }
+
+    #[test]
+    fn a_released_volume_falls_with_the_measured_time_constant() {
+        let mut synth = K5000Synth::new(44_100.0);
+        let voice = &mut synth.voices[0];
+        voice.is_additive = true;
+        voice.active = true;
+        voice.gate = true;
+        voice.dca_gain = 0.5;
+        voice.dca_target = 0.0;
+        synth.active_mask = 1;
+        for _ in 0..4 {
+            synth.render_block(&mut [(0.0, 0.0); 64]);
+        }
+        let gain = synth.voices[0].dca_gain;
+        assert!((gain - 0.5 * (-1.0f32).exp()).abs() < 0.002, "{gain}");
+    }
+
+    #[test]
+    fn pan_shares_out_power_linearly() {
+        let mut synth = K5000Synth::new(44_100.0);
+        let voice = &mut synth.voices[0];
+        for (code, left, right) in [(0, 1.0, 0.0), (127, 0.5, 0.5), (254, 0.0, 1.0)] {
+            voice.k015_keyon[0x1A] = code;
+            voice.sync_pan_from_k015();
+            assert!((voice.pan_l.powi(2) - left).abs() < 1e-6);
+            assert!((voice.pan_r.powi(2) - right).abs() < 1e-6);
+        }
     }
 
     #[test]
