@@ -34,6 +34,12 @@ const GEQ_Q: f32 = 1.05;
 const CHIP_REVERB: usize = 0;
 const CHIP_EFX34: usize = 1;
 const CHIP_EFX12: usize = 2;
+/// The OS fades the effects out, then sends a new program and its coefficients in pages about 60 samples apart, with the
+/// chip running. Halfway through, old and new code together can put out anything up to full scale, so a chip is held
+/// silent until this long after the last page.
+const LOADING_SAMPLES: u32 = 441;
+/// Coefficients in one page of such a transfer; single changes while playing are shorter
+const COEFFICIENT_PAGE: usize = 8;
 /// First word of the per-sample loop in each chip's program.
 const LOOP_START: [usize; 3] = [0, 14, 14];
 
@@ -235,6 +241,8 @@ pub struct K5000EffectsRack {
     sr: f32,
     chips: [Mn19412; 3],
     running: [bool; 3],
+    /// Samples for which a chip stays silent, because the OS is still replacing its program
+    loading: [u32; 3],
     /// First effect chip's return into bus 2.
     chain: (i32, i32),
     /// Effect chips' outputs into the reverb chip.
@@ -280,6 +288,7 @@ impl K5000EffectsRack {
                 })
             }),
             running: [false; 3],
+            loading: [0; 3],
             chain: (0, 0),
             sends: [(0, 0); 2],
             waiting: Vec::new(),
@@ -312,9 +321,13 @@ impl K5000EffectsRack {
 
     /// Takes over what the OS has sent to the DSPs since the last call.
     pub fn sync_chips(&mut self, sent: &mut [Mn19412DspState; 3]) {
-        for ((chip, running), state) in self.chips.iter_mut().zip(&mut self.running).zip(sent) {
+        let flags = self.running.iter_mut().zip(&mut self.loading);
+        for ((chip, (running, loading)), state) in self.chips.iter_mut().zip(flags).zip(sent) {
             if std::mem::take(&mut state.pram_dirty) {
                 chip.load_program(&state.pram);
+                *loading = LOADING_SAMPLES;
+            } else if *loading > 0 && state.cram_dirty.len() >= COEFFICIENT_PAGE {
+                *loading = LOADING_SAMPLES;
             }
             for i in state.cram_dirty.drain(..) {
                 chip.cram[usize::from(i)] = state.cram[usize::from(i)] as i16;
@@ -342,6 +355,10 @@ impl K5000EffectsRack {
         let mut ports = StereoPorts::new(inputs);
         self.chips[chip].run(LOOP_START[chip], LOOP_START[chip], &mut ports);
         self.chips[chip].next_sample();
+        if self.loading[chip] > 0 {
+            self.loading[chip] -= 1;
+            return [(0, 0); 3];
+        }
         ports.outputs()
     }
 
@@ -486,6 +503,35 @@ mod tests {
                 e_out / e_in
             );
         }
+    }
+
+    #[test]
+    fn a_chip_is_silent_while_its_program_is_replaced() {
+        let mut rack = K5000EffectsRack::new(DSP_RATE as f32);
+        let mut sent: [Mn19412DspState; 3] = std::array::from_fn(|_| Mn19412DspState::default());
+        for state in &mut sent {
+            state.running = true;
+        }
+        rack.sync_chips(&mut sent);
+        assert_eq!(rack.loading, [LOADING_SAMPLES; 3]);
+        rack.process_block(&[[(0.0, 0.0); FX_BUSES]; 100], &mut [(0.0, 0.0); 100]);
+        assert_eq!(rack.loading, [LOADING_SAMPLES - 100; 3]);
+
+        // A page of coefficients prolongs the silence, a single one does not
+        sent[0].cram_dirty.extend(0x20..0x28);
+        sent[1].cram_dirty.push(0x20);
+        rack.sync_chips(&mut sent);
+        let left = LOADING_SAMPLES - 100;
+        assert_eq!(rack.loading, [LOADING_SAMPLES, left, left]);
+
+        // Once it is over, coefficients do not start it again
+        rack.process_block(
+            &[[(0.0, 0.0); FX_BUSES]; LOADING_SAMPLES as usize],
+            &mut [(0.0, 0.0); LOADING_SAMPLES as usize],
+        );
+        sent[0].cram_dirty.extend(0x20..0x28);
+        rack.sync_chips(&mut sent);
+        assert_eq!(rack.loading, [0; 3]);
     }
 
     #[test]
