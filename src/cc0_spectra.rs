@@ -54,6 +54,14 @@ pub const COLOUR_BANDS: [f32; 17] = [
     5068.5, 7168.0, 10137.1, 14336.0,
 ];
 
+/// Power in each 250 Hz band of noise wave #358 (Enhancer Noise Loop) at C4, in -dB. GasLeak plays it
+/// 43 semitones down, where a recording shows the interpolation images of the whole band up to
+/// 22 kHz; this is their average, with the fall-off of linear interpolation taken out.
+#[rustfmt::skip]
+pub const ENHANCER_NOISE_BANDS: [u8; 88] = [
+    0, 1, 0, 9, 11, 13, 18, 22, 22, 18, 26, 28, 27, 27, 28, 28, 20, 18, 33, 32, 14, 15, 33, 17, 15, 24, 33, 34, 36, 36, 18, 13, 13, 16, 39, 35, 37, 24, 21, 21, 25, 38, 19, 15, 16, 19, 32, 34, 33, 41, 41, 42, 41, 24, 24, 22, 24, 27, 46, 49, 49, 46, 47, 46, 38, 39, 35, 36, 36, 42, 52, 51, 51, 52, 52, 51, 52, 52, 51, 50, 52, 51, 52, 50, 51, 51, 53, 52,
+];
+
 /// Level and colour corrections in dB, `(wave index, gains)`, sorted by wave index: interpolated
 /// between the bands for the fitted spectra above, filter gains for all other waves. Estimated by
 /// minimising the spectral distance between renders and recordings of the factory presets.
@@ -65,7 +73,7 @@ pub const WAVE_COLOUR: &[(usize, [i8; 17])] = &[
     (352, [7, 0, -1, -5, -11, -8, -10, -7, -8, -5, -3, -2, 3, -1, 2, -4, -8]),
     (353, [-3, -2, -2, -2, -3, -2, -3, -2, -3, -3, -8, -5, -7, -4, -8, -4, -10]),
     (355, [-8, -6, -6, -6, -5, -7, -9, -9, -18, -11, -17, -11, -17, -11, -18, -12, -23]),
-    (357, [16, 9, 14, 10, 16, 5, -4, 0, -1, 0, -1, 0, -1, 0, -2, 0, -4]),
+    (357, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
     (358, [-7, -6, -6, -6, -3, -3, -3, -3, -3, -3, -3, -3, -3, -3, -4, -4, -5]),
     (359, [-30, -12, -13, -12, -15, -13, -20, -12, -12, -8, -3, -3, 3, -2, 3, -4, 2]),
     (366, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -3, -1, -3]),

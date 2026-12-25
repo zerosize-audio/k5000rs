@@ -19,7 +19,9 @@
 //! License of generated waveforms: **CC0 1.0 Universal (Public Domain)** — built from scratch
 //! with zero copyrighted Kawai sample data.
 
-use crate::cc0_spectra::{COLOUR_BANDS, FITTED_HARMONICS, FITTED_SPECTRA, WAVE_COLOUR};
+use crate::cc0_spectra::{
+    COLOUR_BANDS, ENHANCER_NOISE_BANDS, FITTED_HARMONICS, FITTED_SPECTRA, WAVE_COLOUR,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{PI, TAU};
 use std::fs;
@@ -319,6 +321,23 @@ fn add_sine(out: &mut [f32], amp: f32, omega: f64, phase: f64) {
         let ns = s * dc + c * ds;
         c = c * dc - s * ds;
         s = ns;
+    }
+}
+
+/// Loops noise with the given power (-dB) in each band of `width` Hz: random partials, all of which
+/// fit the loop a whole number of times.
+fn add_shaped_noise(out: &mut [f32], bands: &[u8], width: f64, rng: &mut Rng) {
+    const PARTIALS: usize = 30;
+    let line = f64::from(ROM_SAMPLE_RATE) / out.len() as f64;
+    for (band, &level) in bands.iter().enumerate() {
+        let amp = 10f32.powf(-f32::from(level) / 20.0);
+        for i in 0..PARTIALS {
+            let place = (i as f64 + 0.5 + 0.5 * f64::from(rng.next_f32())) / PARTIALS as f64;
+            let cycles = ((band as f64 + place) * width / line).round().max(1.0);
+            let phase = std::f64::consts::PI * f64::from(rng.next_f32());
+            let omega = std::f64::consts::TAU * cycles / out.len() as f64;
+            add_sine(out, amp, omega, phase);
+        }
     }
 }
 
@@ -1166,56 +1185,53 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             // 128-cycle (0.49s) with 1024-sample crossfade -> zero loop flutter, zero harsh ringing!
             let n = loop_len_128;
             let mut out = vec![0.0f32; n];
-            let (modes, a_lp, a_hp, air_gain): (&[(f64, f32)], f32, f32, f32) = match idx {
-                // #358 Enhancer Noise Loop: airy harmonic shimmer (Space 01, IceDust, CM1_Sara, GasLeak)
-                357 => (
-                    &[(128.0, 0.55), (256.0, 0.38), (384.0, 0.28), (512.0, 0.20)],
-                    0.22,
-                    0.08,
-                    0.34,
-                ),
-                // #359 Tabla Spect. Noise Loop: resonant tabla body + skin air (PowerK5K!). The recording
-                // of PowerK5K has little of its fundamental and more above the fourth harmonic.
-                358 => (
-                    &[
-                        (128.0, 0.40),
-                        (256.0, 0.30),
-                        (384.0, 0.32),
-                        (306.0, 0.22),
-                        (512.0, 0.25),
-                        (640.0, 0.15),
-                        (768.0, 0.10),
-                        (1024.0, 0.05),
-                    ],
-                    0.14,
-                    0.04,
-                    0.24,
-                ),
-                // #360 Cave Spect. Noise Loop: noise only. The Frogs recording has a noise floor under
-                // its notes but no steady tone.
-                _ => (&[], 0.10, 0.025, 0.32),
-            };
-            for &(cyc, a) in modes {
-                let w = std::f64::consts::TAU * cyc / (n as f64);
-                let ph = (rng.next_f32() as f64) * std::f64::consts::PI;
-                add_sine(&mut out, a, w, ph);
-            }
-            let xfade = 1024usize;
-            let mut air = vec![0.0f32; n + xfade];
-            let (mut lp1, mut lp2, mut hp) = (0.0f32, 0.0f32, 0.0f32);
-            for x in &mut air {
-                let r = rng.next_f32();
-                lp1 += (r - lp1) * a_lp;
-                lp2 += (lp1 - lp2) * a_lp;
-                hp += (lp2 - hp) * a_hp;
-                *x = (lp2 - hp) * air_gain;
-            }
-            for i in 0..n {
-                out[i] += air[i];
-            }
-            for i in 0..xfade {
-                let f = (i as f32) / (xfade as f32);
-                out[i] += (air[n + i] - air[i]) * (1.0 - f);
+            if idx == 357 {
+                add_shaped_noise(&mut out, &ENHANCER_NOISE_BANDS, 250.0, &mut rng);
+            } else {
+                let (modes, a_lp, a_hp, air_gain): (&[(f64, f32)], f32, f32, f32) = match idx {
+                    // #359 Tabla Spect. Noise Loop: resonant tabla body + skin air (PowerK5K!). The recording
+                    // of PowerK5K has little of its fundamental and more above the fourth harmonic.
+                    358 => (
+                        &[
+                            (128.0, 0.40),
+                            (256.0, 0.30),
+                            (384.0, 0.32),
+                            (306.0, 0.22),
+                            (512.0, 0.25),
+                            (640.0, 0.15),
+                            (768.0, 0.10),
+                            (1024.0, 0.05),
+                        ],
+                        0.14,
+                        0.04,
+                        0.24,
+                    ),
+                    // #360 Cave Spect. Noise Loop: noise only. The Frogs recording has a noise floor under
+                    // its notes but no steady tone.
+                    _ => (&[], 0.10, 0.025, 0.32),
+                };
+                for &(cyc, a) in modes {
+                    let w = std::f64::consts::TAU * cyc / (n as f64);
+                    let ph = (rng.next_f32() as f64) * std::f64::consts::PI;
+                    add_sine(&mut out, a, w, ph);
+                }
+                let xfade = 1024usize;
+                let mut air = vec![0.0f32; n + xfade];
+                let (mut lp1, mut lp2, mut hp) = (0.0f32, 0.0f32, 0.0f32);
+                for x in &mut air {
+                    let r = rng.next_f32();
+                    lp1 += (r - lp1) * a_lp;
+                    lp2 += (lp1 - lp2) * a_lp;
+                    hp += (lp2 - hp) * a_hp;
+                    *x = (lp2 - hp) * air_gain;
+                }
+                for i in 0..n {
+                    out[i] += air[i];
+                }
+                for i in 0..xfade {
+                    let f = (i as f32) / (xfade as f32);
+                    out[i] += (air[n + i] - air[i]) * (1.0 - f);
+                }
             }
             (out, true)
         }
