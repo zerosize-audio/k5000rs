@@ -2,7 +2,9 @@ mod renderer;
 mod translate;
 mod window;
 
-pub use window::{next_repaint, EguiWindow, KeyboardBridge, Queue};
+pub use window::{
+    next_repaint, restated_pointer, EguiWindow, KeyboardBridge, PointerHold, Queue,
+};
 
 pub use egui;
 #[cfg(feature = "opengl")]

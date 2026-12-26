@@ -144,7 +144,14 @@ where
     viewport_id: egui::ViewportId,
     start_time: Instant,
     egui_input: egui::RawInput,
-    pointer_pos_in_points: Option<egui::Pos2>,
+    /// The pointer in native points (before any zoom), or `None` outside the window. Kept unzoomed:
+    /// egui holds the position it was given, which goes stale when the zoom changes, so it is
+    /// given again at the new zoom (see `on_frame`).
+    pointer_pos_logical: Option<Pos2>,
+    /// The zoom the pointer position last given to egui was expressed in.
+    pointer_zoom: f32,
+    /// Held buttons, so a drag keeps its pointer outside the window.
+    pointer_hold: PointerHold,
     current_cursor_icon: baseview::MouseCursor,
 
     renderer: Renderer,
@@ -248,7 +255,9 @@ where
             viewport_id,
             start_time,
             egui_input,
-            pointer_pos_in_points: None,
+            pointer_pos_logical: None,
+            pointer_zoom: 1.0,
+            pointer_hold: PointerHold::default(),
             current_cursor_icon: baseview::MouseCursor::Default,
 
             renderer,
@@ -369,6 +378,13 @@ where
         self.egui_ctx.zoom_factor()
     }
 
+    /// The pointer in egui points at the current zoom, or `None` outside the window.
+    fn pointer_in_points(&mut self) -> Option<Pos2> {
+        let native = self.pointer_pos_logical?;
+        self.pointer_zoom = self.zoom();
+        Some(native / self.pointer_zoom)
+    }
+
     /// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
     fn update_modifiers(&mut self, modifiers: &Modifiers) {
         self.egui_input.modifiers.alt = !(*modifiers & Modifiers::ALT).is_empty();
@@ -405,10 +421,18 @@ where
                 self.repaint_after = Some(Instant::now());
             }
         }
+        // A pointer held still while the zoom changed (the resize grip) is given again in this
+        // pass's points. egui would read the old position at the new zoom, and the window would
+        // grow on every frame.
+        let zoom = self.egui_ctx.zoom_factor();
+        if let Some(pos) = restated_pointer(self.pointer_pos_logical, self.pointer_zoom, zoom) {
+            self.pointer_zoom = zoom;
+            self.egui_input.events.push(egui::Event::PointerMoved(pos));
+        }
         // In zoomed points: egui lays out at native pixels per point times its zoom factor.
         self.egui_input.screen_rect = Some(calculate_screen_rect(
             self.physical_size,
-            self.points_per_pixel / self.egui_ctx.zoom_factor(),
+            self.points_per_pixel / zoom,
         ));
 
         self.egui_ctx.begin_pass(self.egui_input.take());
@@ -544,12 +568,14 @@ where
                 } => {
                     self.update_modifiers(modifiers);
 
-                    let pos = pos2(position.x as f32, position.y as f32) / self.zoom();
-                    self.pointer_pos_in_points = Some(pos);
-                    self.egui_input.events.push(egui::Event::PointerMoved(pos));
+                    self.pointer_pos_logical = Some(pos2(position.x as f32, position.y as f32));
+                    if let Some(pos) = self.pointer_in_points() {
+                        self.egui_input.events.push(egui::Event::PointerMoved(pos));
+                    }
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
+                    self.pointer_hold.pressed();
 
                     // Ensure our embedded NSView reclaims firstResponder on click in macOS DAWs
                     // (e.g. REAPER FX chain), so text fields receive keyDown and show their caret.
@@ -564,7 +590,7 @@ where
                             .push(egui::Event::WindowFocused(true));
                     }
 
-                    if let Some(pos) = self.pointer_pos_in_points {
+                    if let Some(pos) = self.pointer_in_points() {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
                             self.egui_input.events.push(egui::Event::PointerButton {
                                 pos,
@@ -578,7 +604,7 @@ where
                 baseview::MouseEvent::ButtonReleased { button, modifiers } => {
                     self.update_modifiers(modifiers);
 
-                    if let Some(pos) = self.pointer_pos_in_points {
+                    if let Some(pos) = self.pointer_in_points() {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
                             self.egui_input.events.push(egui::Event::PointerButton {
                                 pos,
@@ -587,6 +613,10 @@ where
                                 modifiers: self.egui_input.modifiers,
                             });
                         }
+                    }
+                    if self.pointer_hold.released() {
+                        self.pointer_pos_logical = None;
+                        self.egui_input.events.push(egui::Event::PointerGone);
                     }
                 }
                 baseview::MouseEvent::WheelScrolled {
@@ -621,9 +651,12 @@ where
                         modifiers: self.egui_input.modifiers,
                     });
                 }
+                baseview::MouseEvent::CursorEntered => self.pointer_hold.entered(),
                 baseview::MouseEvent::CursorLeft => {
-                    self.pointer_pos_in_points = None;
-                    self.egui_input.events.push(egui::Event::PointerGone);
+                    if self.pointer_hold.cursor_left() {
+                        self.pointer_pos_logical = None;
+                        self.egui_input.events.push(egui::Event::PointerGone);
+                    }
                 }
                 _ => {}
             },
@@ -764,6 +797,52 @@ where
 
         EventStatus::Captured
     }
+}
+
+/// Keeps the pointer while a drag leaves the window (from VXT). macOS reports the cursor leaving
+/// even while a button is held, and egui takes `PointerGone` as the end of the pointer, so a resize
+/// grip pulled outward stopped at once and a button released outside stayed down in egui. While
+/// buttons are held the pointer is kept; it goes when the last one is released outside the window.
+#[derive(Debug, Default)]
+pub struct PointerHold {
+    /// Mouse buttons down now.
+    buttons: u8,
+    /// The cursor left the window during the current hold and has not come back.
+    left: bool,
+}
+
+impl PointerHold {
+    pub fn pressed(&mut self) {
+        self.buttons = self.buttons.saturating_add(1);
+    }
+
+    /// A button was released; `true` when the pointer is gone now (the last one came up outside).
+    pub fn released(&mut self) -> bool {
+        self.buttons = self.buttons.saturating_sub(1);
+        let gone = self.buttons == 0 && self.left;
+        if self.buttons == 0 {
+            self.left = false;
+        }
+        gone
+    }
+
+    /// The cursor left the window; `true` when the pointer is gone now (no button held).
+    pub fn cursor_left(&mut self) -> bool {
+        self.left = self.buttons > 0;
+        !self.left
+    }
+
+    pub fn entered(&mut self) {
+        self.left = false;
+    }
+}
+
+/// The `native` pointer position in points at `zoom`, when egui has to be given it again: it was
+/// last given at another zoom, `reported_zoom`.
+pub fn restated_pointer(native: Option<Pos2>, reported_zoom: f32, zoom: f32) -> Option<Pos2> {
+    native
+        .filter(|_| (reported_zoom - zoom).abs() > 1e-6)
+        .map(|pos| pos / zoom)
 }
 
 /// When the next repaint is due, given the one already `pending` and the `delay` this pass asked

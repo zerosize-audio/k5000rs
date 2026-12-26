@@ -28,10 +28,13 @@ set(CLAP_WRAPPER_DOWNLOAD_DEPENDENCIES ON CACHE BOOL "" FORCE)
 set(CLAP_WRAPPER_BUILD_AUV2 ON CACHE BOOL "" FORCE)
 set(CLAP_WRAPPER_DONT_ADD_TARGETS ON CACHE BOOL "" FORCE)
 
+# 0.18.0, the version VXT ships. 0.9.1 answered every resize request from the editor with false
+# (`gui_request_resize`), so nih-plug dropped it and the corner grip did nothing in the AU. This
+# one resizes the AU's view, which the host's window follows, and answers true.
 include(FetchContent)
 FetchContent_Declare(clap-wrapper
     GIT_REPOSITORY https://github.com/free-audio/clap-wrapper.git
-    GIT_TAG v0.9.1
+    GIT_TAG v0.18.0
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(clap-wrapper)
 
@@ -46,6 +49,9 @@ target_add_auv2_wrapper(
     SUBTYPE_CODE "K5kr"
     INSTRUMENT_TYPE "aumu"
     MACOS_EMBEDDED_CLAP_LOCATION "${K5000RS_CLAP}"
+    # Take the component's identity from the lines above, as 0.9.1 did; with an embedded CLAP,
+    # newer wrappers otherwise load that CLAP at build time and read it from there.
+    PREFER_CMAKE_AUV2_CONFIGURATION TRUE
 )
 
 # On non-Xcode generators (Unix Makefiles / Ninja), CMake's MACOSX_BUNDLE step writes a generic
