@@ -51,7 +51,7 @@ use crate::params::K5000Params;
 use crate::patch::{
     add_idx, note_name, src_idx, sysex_add_common, sysex_common, sysex_efx, sysex_formant,
     sysex_fx_alg, sysex_geq, sysex_harm_env, sysex_loud_harm, sysex_reverb, sysex_soft_harm,
-    sysex_source, sysex_source_wave, SinglePatch,
+    sysex_source, sysex_source_wave, SinglePatch, COMMON_SR_ONLY,
 };
 use crate::scale;
 
@@ -443,8 +443,10 @@ impl Gui {
         let v = val & 0x7F;
         if idx < self.patch.common.raw.len() && self.patch.common.raw[idx] != v {
             self.patch.common.raw[idx] = v;
-            self.shared
-                .push_control(Control::SendSysex(sysex_common(idx as u8, v).to_vec()));
+            if !COMMON_SR_ONLY.contains(&idx) {
+                self.shared
+                    .push_control(Control::SendSysex(sysex_common(idx as u8, v).to_vec()));
+            }
             self.persist_patch();
         }
     }
@@ -2120,8 +2122,8 @@ pub mod snapshot {
 mod tests {
     use super::*;
     use crate::patch::{
-        efx_name, reverb_name, AM_NAMES, ASSIGN_SRC_NAMES, EFFECT_PATH_NAMES, HARM_LOOP_NAMES,
-        LFO_WAVE_NAMES, MACRO_PARAM_NAMES, MOD_DEST_NAMES, PAN_TYPE_NAMES, POLY_MODE_NAMES,
+        efx_name, reverb_name, AM_NAMES, ASSIGN_SRC_NAMES, EFFECT_PATH_NAMES, FX_CTRL_DEST_NAMES,
+        HARM_LOOP_NAMES, LFO_WAVE_NAMES, MOD_DEST_NAMES, PAN_TYPE_NAMES, POLY_MODE_NAMES,
         VELO_SW_NAMES,
     };
     use nih_plug_egui::next_repaint;
@@ -2166,7 +2168,7 @@ mod tests {
         check_list(&HARM_LOOP_NAMES);
         check_list(&ASSIGN_SRC_NAMES);
         check_list(&MOD_DEST_NAMES);
-        check_list(&MACRO_PARAM_NAMES);
+        check_list(&FX_CTRL_DEST_NAMES);
 
         // EFX 11..47 & Reverb 0..10
         let efx_fmt = |v: i32| format!("{:02}  {}", v, efx_name(v as u8).to_uppercase());

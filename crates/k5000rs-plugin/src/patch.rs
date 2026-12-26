@@ -74,51 +74,47 @@ pub const HARM_LOOP_NAMES: [&str; 3] = ["Off", "Loop 1", "Loop 2"];
 pub const VELO_SW_NAMES: [&str; 3] = ["Off", "Loud", "Soft"];
 pub const EFFECT_PATH_NAMES: [&str; 4] = ["Path 1", "Path 2", "Path 3", "Path 4"];
 
-pub const MOD_DEST_NAMES: [&str; 14] = [
+/// "Control source 1&2" list of Kawai's K5000 MIDI implementation, 0..13.
+pub const ASSIGN_SRC_NAMES: [&str; 14] = [
+    "Pitch Bend",
+    "Aftertouch",
+    "Mod Wheel",
+    "Expression",
+    "Volume",
+    "Panpot",
+    "General 1",
+    "General 2",
+    "General 3",
+    "General 4",
+    "General 5",
+    "General 6",
+    "General 7",
+    "General 8",
+];
+
+/// Modulation destinations 0..19 in Kawai's K5000 MIDI implementation. The controllers of a source
+/// use the same list as the K5000S/R macros.
+pub const MOD_DEST_NAMES: [&str; 20] = [
     "Pitch",
-    "DCF Cutoff",
+    "Cutoff",
     "Level",
-    "Vib Depth",
-    "Growl Depth",
-    "Trem Depth",
+    "Vibrato Dep",
+    "Growl Dep",
+    "Tremolo Dep",
     "LFO Speed",
     "Attack",
     "Decay 1",
     "Release",
-    "Resonance",
-    "Harm Lo",
-    "Harm Hi",
-    "FF Bias",
-];
-
-pub const ASSIGN_SRC_NAMES: [&str; 8] = [
-    "Pitch Bend",
-    "Mod Wheel",
-    "Aftertouch",
-    "Expression",
     "Velocity",
-    "Key Scale",
-    "Breath",
-    "Foot Ctrl",
-];
-
-pub const MACRO_PARAM_NAMES: [&str; 16] = [
-    "Off",
-    "Cutoff",
     "Resonance",
-    "DCF Env",
-    "Attack",
-    "Decay",
-    "Release",
+    "Pan",
     "FF Bias",
-    "FF LFO Dep",
-    "FF LFO Spd",
-    "LFO Depth",
-    "LFO Speed",
+    "FF Dep",
+    "FF Speed",
     "Harm Lo",
     "Harm Hi",
-    "Porta Spd",
-    "Volume",
+    "Harm Even",
+    "Harm Odd",
 ];
 
 pub const GEQ_BAND_LABELS: [&str; 7] = ["100", "200", "450", "1K", "2K", "4K", "8K"];
@@ -193,6 +189,14 @@ impl Default for FxSection {
         }
     }
 }
+
+/// Common bytes of the K5000S/R User 1..4 macros (targets, depths) and SW/F.SW assignments.
+///
+/// The K5000W has none of these: its OS copies the bytes with a patch but never reads them, and
+/// its SysEx handler drops Single Common parameter changes above 0x15 (`STMATE.SYS` 0x13168E;
+/// Kawai's MIDI implementation: "Sub5=16h - 29h are ignored in K5000W"). They are kept in the
+/// patch for `.syx` export and never sent to the OS.
+pub const COMMON_SR_ONLY: std::ops::Range<usize> = 0x16..0x2A;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommonSection {
@@ -1056,7 +1060,7 @@ impl SinglePatch {
             }
         }
         for i in 0..42 {
-            if self.common.raw[i] != prev.common.raw[i] {
+            if !COMMON_SR_ONLY.contains(&i) && self.common.raw[i] != prev.common.raw[i] {
                 out.extend_from_slice(&sysex_common(i as u8, self.common.raw[i]));
             }
         }
@@ -1157,7 +1161,7 @@ impl SinglePatch {
             out.extend_from_slice(&sysex_geq(b as u8, gb));
         }
         // Common
-        for (i, &cb) in self.common.raw.iter().enumerate() {
+        for (i, &cb) in self.common.raw[..COMMON_SR_ONLY.start].iter().enumerate() {
             out.extend_from_slice(&sysex_common(i as u8, cb));
         }
         // Sources + Additive Kits
@@ -1401,13 +1405,19 @@ pub struct ImportedBank {
 }
 
 /// Result of importing a K5000 patch or bank file (`.kaa`, `.ka1`, `.syx`, or `.zip`).
-/// Unique 21-item label formatter for K5000 Effect Control 1/2 target (`0..=20`).
-pub fn fx_ctrl_target_name(v: i32) -> String {
-    match v {
-        0..=19 => format!("EFX{} P{}", (v / 5) + 1, (v % 5) + 1),
-        _ => "REV P1".to_string(),
-    }
-}
+/// "Effect destination list" of Kawai's K5000 MIDI implementation, 0..9.
+pub const FX_CTRL_DEST_NAMES: [&str; 10] = [
+    "EFX1 Dry/Wet",
+    "EFX1 Para",
+    "EFX2 Dry/Wet",
+    "EFX2 Para",
+    "EFX3 Dry/Wet",
+    "EFX3 Para",
+    "EFX4 Dry/Wet",
+    "EFX4 Para",
+    "REV Dry/Wet 1",
+    "REV Dry/Wet 2",
+];
 
 /// Choose a keyzone-aware MIDI note for the header `AUDITION` button:
 /// uses middle C (`60`) if any active enabled source covers it, otherwise the midpoint
@@ -1752,19 +1762,6 @@ mod tests {
             }
             _ => panic!("expected Bank for .kaa"),
         }
-    }
-
-    #[test]
-    fn fx_ctrl_target_names_are_all_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for v in 0..=20 {
-            let lbl = fx_ctrl_target_name(v);
-            assert!(seen.insert(lbl.clone()), "Duplicate FX target label: {lbl}");
-        }
-        assert_eq!(seen.len(), 21);
-        assert_eq!(fx_ctrl_target_name(0), "EFX1 P1");
-        assert_eq!(fx_ctrl_target_name(19), "EFX4 P5");
-        assert_eq!(fx_ctrl_target_name(20), "REV P1");
     }
 
     #[test]

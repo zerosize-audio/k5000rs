@@ -9,8 +9,8 @@ use super::{
     line_ink, parse_label_range, st, Cx, Gui, ACCENT, BUTTON_H, INK, INK2, MUTED, TAB_BAR_Y, W,
 };
 use crate::patch::{
-    efx_name, reverb_name, src_idx, ASSIGN_SRC_NAMES, DCF_MODE_NAMES, GEQ_BAND_LABELS,
-    LFO_WAVE_NAMES, MACRO_PARAM_NAMES, MOD_DEST_NAMES,
+    efx_name, reverb_name, src_idx, ASSIGN_SRC_NAMES, DCF_MODE_NAMES, FX_CTRL_DEST_NAMES,
+    GEQ_BAND_LABELS, LFO_WAVE_NAMES, MOD_DEST_NAMES,
 };
 
 impl Gui {
@@ -922,10 +922,11 @@ impl Gui {
 
         cx.hline(638.0);
 
-        // Bottom Band: K5000 Common Macro Controllers 1..4 (each has 2 target params + 2 depths)
+        // Bottom Band: K5000S/R macro controllers 1..4 (each has 2 target params + 2 depths).
+        // The K5000W OS ignores them (see `COMMON_SR_ONLY`): they only matter for exported patches.
         cx.caption(
             pos2(48.0, 658.0),
-            "K5000 MACRO CONTROLLERS 1–4 (COMMON)",
+            "K5000S/R MACRO CONTROLLERS 1–4 (SAVED IN THE PATCH, NO EFFECT IN THE K5000W OS)",
             MUTED,
         );
         for m in 0..4 {
@@ -935,14 +936,14 @@ impl Gui {
             let d1_idx = 30 + m * 2;
             let d2_idx = 31 + m * 2;
 
-            let p1 = (self.patch.common.raw[p1_idx] as i32).min(15);
-            let p2 = (self.patch.common.raw[p2_idx] as i32).min(15);
+            let p1 = (self.patch.common.raw[p1_idx] as i32).min(19);
+            let p2 = (self.patch.common.raw[p2_idx] as i32).min(19);
             let d1 = self.patch.common.raw[d1_idx] as i32;
             let d2 = self.patch.common.raw[d2_idx] as i32;
-            let ref_p1 = (self.reference.common.raw[p1_idx] as i32).min(15);
-            let ref_p2 = (self.reference.common.raw[p2_idx] as i32).min(15);
-            let ref_d1 = (self.reference.common.raw[d1_idx] as i32).clamp(1, 127);
-            let ref_d2 = (self.reference.common.raw[d2_idx] as i32).clamp(1, 127);
+            let ref_p1 = (self.reference.common.raw[p1_idx] as i32).min(19);
+            let ref_p2 = (self.reference.common.raw[p2_idx] as i32).min(19);
+            let ref_d1 = (self.reference.common.raw[d1_idx] as i32).clamp(33, 95);
+            let ref_d2 = (self.reference.common.raw[d2_idx] as i32).clamp(33, 95);
 
             cx.text(
                 pos2(mx, 694.0),
@@ -959,9 +960,9 @@ impl Gui {
                 "TARGET A",
                 p1,
                 0,
-                15,
+                19,
                 ref_p1,
-                |v| MACRO_PARAM_NAMES[v as usize].to_string(),
+                |v| MOD_DEST_NAMES[v as usize].to_string(),
                 &format!("mac-p1-{m}"),
             ) {
                 self.set_common(p1_idx, v as u8);
@@ -971,8 +972,8 @@ impl Gui {
                 108.0,
                 "DEPTH",
                 d1,
-                1,
-                127,
+                33,
+                95,
                 ref_d1,
                 |v| format!("{:+}", v - 64),
                 &format!("mac-d1-{m}"),
@@ -985,9 +986,9 @@ impl Gui {
                 "TARGET B",
                 p2,
                 0,
-                15,
+                19,
                 ref_p2,
-                |v| MACRO_PARAM_NAMES[v as usize].to_string(),
+                |v| MOD_DEST_NAMES[v as usize].to_string(),
                 &format!("mac-p2-{m}"),
             ) {
                 self.set_common(p2_idx, v as u8);
@@ -997,8 +998,8 @@ impl Gui {
                 108.0,
                 "DEPTH",
                 d2,
-                1,
-                127,
+                33,
+                95,
                 ref_d2,
                 |v| format!("{:+}", v - 64),
                 &format!("mac-d2-{m}"),
@@ -1367,10 +1368,11 @@ impl Gui {
             let base = 14 + c * 3;
             let s_hi = (ASSIGN_SRC_NAMES.len() - 1) as i32;
             let src_v = (self.patch.common.raw[base] as i32).min(s_hi);
-            let dst_v = self.patch.common.raw[base + 1] as i32;
+            let t_hi = (FX_CTRL_DEST_NAMES.len() - 1) as i32;
+            let dst_v = (self.patch.common.raw[base + 1] as i32).min(t_hi);
             let dep_v = self.patch.common.raw[base + 2] as i32;
             let ref_src = (self.reference.common.raw[base] as i32).min(s_hi);
-            let ref_dst = (self.reference.common.raw[base + 1] as i32).clamp(0, 20);
+            let ref_dst = (self.reference.common.raw[base + 1] as i32).min(t_hi);
             let ref_dep = (self.reference.common.raw[base + 2] as i32).clamp(1, 127);
 
             cx.text(
@@ -1401,9 +1403,9 @@ impl Gui {
                 "TARGET",
                 dst_v,
                 0,
-                20,
+                t_hi,
                 ref_dst,
-                crate::patch::fx_ctrl_target_name,
+                |v| FX_CTRL_DEST_NAMES[v as usize].to_string(),
                 &format!("ec-t-{c}"),
             ) {
                 self.set_common(base + 1, v as u8);

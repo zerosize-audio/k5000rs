@@ -6,9 +6,17 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use k5000rs_plugin::engine::{Control, Engine, EngineStatus, MidiEvent, Shared};
+use k5000_rs::bus::K5000Bus;
+use k5000_rs::fr30::Fr30;
+use k5000rs_plugin::engine::{
+    apply_full_patch_to_machine, send_sysex_drained_paced, Control, Engine, EngineStatus,
+    MidiEvent, Shared,
+};
 use k5000rs_plugin::os_files::{PluginSettings, RomMode};
-use k5000rs_plugin::patch::{src_idx, sysex_formant, sysex_reverb, sysex_soft_harm, SinglePatch};
+use k5000rs_plugin::patch::{
+    src_idx, sysex_common, sysex_formant, sysex_reverb, sysex_soft_harm, SinglePatch,
+    ACTIVE_COMMON_WRAM_OFF, COMMON_SR_ONLY,
+};
 use k5000rs_plugin::resampler::StereoResampler;
 use k5000rs_plugin::K5000Plugin;
 use nih_plug::prelude::Plugin;
@@ -337,4 +345,69 @@ fn apply_full_patch_switches_5src_to_2src_pcm_zero_drop() {
         }
         cur = next.clone();
     }
+}
+
+/// A patch with every K5000S/R macro and switch assigned.
+fn patch_with_macros() -> SinglePatch {
+    let mut p = SinglePatch::init_patch();
+    p.set_name("MacroTst");
+    p.common.raw[8] = 101;
+    p.common.raw[21] = 77;
+    p.common.raw[22..30].copy_from_slice(&[1, 19, 11, 6, 13, 16, 9, 7]);
+    p.common.raw[30..38].copy_from_slice(&[95, 33, 70, 50, 90, 40, 80, 60]);
+    p.common.raw[38..42].copy_from_slice(&[1, 6, 12, 15]);
+    p
+}
+
+#[test]
+fn macro_assignments_stay_in_the_patch_and_are_not_sent() {
+    let p = patch_with_macros();
+    let back = SinglePatch::from_sysex_dump(&p.to_sysex_dump()).expect("parse syx");
+    assert_eq!(back.common.raw, p.common.raw);
+
+    let is_sr_only =
+        |m: &[u8]| m[6..10] == [1, 0, 0, 0] && COMMON_SR_ONLY.contains(&(m[10] as usize));
+    for stream in [
+        p.diff_sysex_stream(&SinglePatch::init_patch()),
+        p.to_param_sysex_stream(),
+    ] {
+        assert!(!stream.is_empty());
+        assert!(!stream.chunks(14).any(is_sr_only));
+    }
+}
+
+/// The K5000W OS drops Single Common parameter changes 0x16..=0x29 (K5000S/R macros and
+/// switches) and takes the other Common parameters of an imported patch.
+#[test]
+fn k5000w_os_ignores_macro_assignments_and_takes_the_other_common_parameters() {
+    let Some(fw) = fw_path() else {
+        eprintln!("Skipping live firmware test (set K5000_FW_PATH to run)");
+        return;
+    };
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(std::fs::read(fw).expect("read firmware"), 44_100.0);
+    cpu.reset(0x0010_0410, 0x000F_FD00, 0x0037_FF00);
+    let boot_end = cpu.cycles + 25_000_000;
+    while cpu.cycles < boot_end {
+        let batch = bus.max_safe_batch_cycles(4096);
+        let elapsed = cpu.run_batch(&mut bus, batch);
+        bus.tick_peripherals(&mut cpu, elapsed);
+    }
+    let common = |bus: &K5000Bus| -> Vec<u8> {
+        bus.work_ram[ACTIVE_COMMON_WRAM_OFF..ACTIVE_COMMON_WRAM_OFF + 42].to_vec()
+    };
+
+    let before = common(&bus);
+    for idx in COMMON_SR_ONLY {
+        let val = if before[idx] == 5 { 6 } else { 5 };
+        let msg = sysex_common(idx as u8, val);
+        send_sysex_drained_paced(&mut cpu, &mut bus, &msg, 200_000);
+    }
+    assert_eq!(common(&bus), before, "the OS took a K5000S/R parameter");
+
+    let next = patch_with_macros();
+    apply_full_patch_to_machine(&mut cpu, &mut bus, &SinglePatch::init_patch(), &next);
+    let live = common(&bus);
+    assert_eq!(live[..COMMON_SR_ONLY.start], next.common.raw[..22]);
+    assert_eq!(live[COMMON_SR_ONLY], before[COMMON_SR_ONLY]);
 }
