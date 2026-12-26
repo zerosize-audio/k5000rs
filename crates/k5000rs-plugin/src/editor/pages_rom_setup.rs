@@ -663,7 +663,7 @@ impl Gui {
         cx.text(
             pos2(rx, 712.0),
             Align2::LEFT_TOP,
-            "All built-in waveforms are CC0 1.0 Public Domain\n(synthesized from scratch in Rust) and compiled\ninto authentic K5000W 7-zone hardware keymaps\nread natively by FR30 OS + K015-FP silicon.",
+            "All built-in waveforms are CC0 1.0 Public Domain,\nsynthesized from scratch in Rust. They are our\nguesses at Kawai's waves, not copies. The K015\nand K018 chip emulation is a best guess too.",
             11.5,
             MUTED,
             false,
