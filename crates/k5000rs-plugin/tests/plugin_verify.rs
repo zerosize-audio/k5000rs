@@ -411,3 +411,176 @@ fn k5000w_os_ignores_macro_assignments_and_takes_the_other_common_parameters() {
     assert_eq!(live[..COMMON_SR_ONLY.start], next.common.raw[..22]);
     assert_eq!(live[COMMON_SR_ONLY], before[COMMON_SR_ONLY]);
 }
+
+/// Loading a patch as SysEx (User Bank, Undo, Init, Revert) must recentre the performance CCs, as
+/// a Program Change does: the OS adds them to every patch's own values. Needs no firmware: a
+/// machine with blank memory never reads its MIDI port, so the bytes sent stay in the queue.
+#[test]
+fn full_patch_load_recentres_the_performance_ccs() {
+    let mut cpu = Fr30::new();
+    let mut bus = K5000Bus::new(vec![0; 1 << 20], 44_100.0);
+    let mut live = SinglePatch::default();
+    live.sync_from_work_ram(&*bus.work_ram);
+    apply_full_patch_to_machine(&mut cpu, &mut bus, &live, &live);
+    let sent: Vec<u8> = bus.midi_rx_queue.iter().copied().collect();
+    for cc in [74, 71, 73, 75, 72] {
+        assert!(
+            sent.chunks(3).any(|m| m == [0xB0, cc, 64]),
+            "CC {cc} keeps the previous patch's offset (sent {sent:02X?})"
+        );
+    }
+}
+
+/// Play C4 on the live engine and return how long it stays above -30 dB after its Note Off, in ms.
+fn audible_release_ms(engine: &mut Engine, shared: &Shared) -> f32 {
+    const WINDOW: usize = 640;
+    let mut windows = |midi: Option<[u8; 3]>, count: usize| -> Vec<f32> {
+        if let Some(data) = midi {
+            let stamp = shared.consumed.load(Ordering::Relaxed);
+            let ev = MidiEvent {
+                stamp,
+                data,
+                len: 3,
+            };
+            engine.midi.push(ev).expect("push midi");
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut energy = vec![0.0f32; count];
+        let mut n = 0;
+        while n < count * WINDOW {
+            if let Ok((l, r)) = engine.audio.pop() {
+                shared.consumed.fetch_add(1, Ordering::Relaxed);
+                energy[n / WINDOW] += l * l + r * r;
+                n += 1;
+            } else {
+                assert!(Instant::now() < deadline, "Timed out pulling audio");
+                engine.wake();
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        energy
+    };
+    windows(Some([0xB0, 123, 0]), 8);
+    let held = windows(Some([0x90, 60, 100]), 35);
+    let level = held[25..].iter().sum::<f32>() / 10.0;
+    assert!(level > 0.0, "the held note is silent");
+    let tail = windows(Some([0x80, 60, 0]), 500);
+    let len = tail.iter().position(|&e| e < level * 1e-3);
+    len.unwrap_or(tail.len()) as f32 * WINDOW as f32 / 44.1
+}
+
+/// After every way of changing patch, the audible release is the new patch's own, and a RELEASE
+/// set on HOME sounds like the same number stored in a patch.
+#[test]
+fn audible_release_follows_the_patch_on_every_patch_change() {
+    let Some(fw) = fw_path() else {
+        eprintln!("Skipping live firmware test (set K5000_FW_PATH to run)");
+        return;
+    };
+    let shared = Shared::new();
+    shared.offline.store(true, Ordering::Release);
+    let settings = PluginSettings {
+        firmware_path: Some(fw),
+        rom_mode: RomMode::Cc0Default,
+        enable_fx: false,
+        ..PluginSettings::default()
+    };
+    let mut engine = Engine::spawn(shared.clone(), settings);
+    let boot_deadline = Instant::now() + Duration::from_secs(30);
+    while shared.status() != EngineStatus::Running {
+        assert!(Instant::now() < boot_deadline, "Engine did not boot");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // User Bank patches made from a sustaining factory patch, differing only in RELEASE.
+    const BANK_A: u8 = 9;
+    let with_release = |rel: u8| {
+        let mut p = shared.bank_a.read().unwrap()[BANK_A as usize].patch.clone();
+        for src in &mut p.sources {
+            src.set(src_idx::DCA_REL_TIME, rel);
+        }
+        Box::new(p)
+    };
+    let (short, long) = (with_release(40), with_release(80));
+    let wait_program = |engine: &Engine, before: u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while shared.program_rev.load(Ordering::Acquire) == before {
+            assert!(Instant::now() < deadline, "patch change did not happen");
+            engine.wake();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let load_bank_a = |engine: &Engine| {
+        let before = shared.program_rev.load(Ordering::Acquire);
+        shared.push_control(Control::LoadBankAPatch(BANK_A));
+        wait_program(engine, before);
+    };
+    let load_user = |next: &SinglePatch| {
+        shared.push_control(Control::ApplyFullPatch {
+            prev: Box::new(shared.active_patch.read().unwrap().clone()),
+            next: Box::new(next.clone()),
+        });
+    };
+    // A controller's CC 72, which the OS keeps as an offset on the patch's release.
+    let stretch = || shared.push_control(Control::SendMidi([0xB0, 72, 100]));
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.15 * a.max(b) + 15.0;
+
+    load_bank_a(&engine);
+    let factory_ms = audible_release_ms(&mut engine, &shared);
+    load_user(&short);
+    let short_ms = audible_release_ms(&mut engine, &shared);
+    load_bank_a(&engine);
+    load_user(&long);
+    let long_ms = audible_release_ms(&mut engine, &shared);
+    println!("factory {factory_ms:.0} ms, short {short_ms:.0} ms, long {long_ms:.0} ms");
+    assert!(long_ms > 2.0 * short_ms, "{long_ms} vs {short_ms}");
+
+    // RELEASE changed through the host parameter: the same sound as the patch with that number.
+    load_user(&short);
+    let rev = shared.patch_rev.load(Ordering::Acquire);
+    shared.daw_macro_release.store(80, Ordering::Release);
+    shared.daw_macro_dirty.store(true, Ordering::Release);
+    while shared.patch_rev.load(Ordering::Acquire) == rev {
+        engine.wake();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let edited_ms = audible_release_ms(&mut engine, &shared);
+    assert!(near(edited_ms, long_ms), "edit {edited_ms} vs {long_ms}");
+
+    // User Bank select, prev/next, Undo, Init and Revert.
+    stretch();
+    let stretched_ms = audible_release_ms(&mut engine, &shared);
+    assert!(stretched_ms > 1.5 * long_ms, "CC 72 did nothing");
+    load_user(&short);
+    let ms = audible_release_ms(&mut engine, &shared);
+    assert!(near(ms, short_ms), "user bank {ms} vs {short_ms}");
+
+    // Factory bank select and prev/next.
+    stretch();
+    load_bank_a(&engine);
+    let ms = audible_release_ms(&mut engine, &shared);
+    assert!(near(ms, factory_ms), "bank A {ms} vs {factory_ms}");
+
+    // MIDI Program Change from the host.
+    stretch();
+    let before = shared.program_rev.load(Ordering::Acquire);
+    shared
+        .pending_bank_a_pc
+        .store(BANK_A as i32, Ordering::Release);
+    wait_program(&engine, before);
+    let ms = audible_release_ms(&mut engine, &shared);
+    assert!(near(ms, factory_ms), "program change {ms} vs {factory_ms}");
+
+    // A restored project brings back the edited release.
+    stretch();
+    let before = shared.program_rev.load(Ordering::Acquire);
+    shared.push_control(Control::RestoreProject {
+        bank_a_idx: BANK_A,
+        patch: long.clone(),
+    });
+    wait_program(&engine, before);
+    let ms = audible_release_ms(&mut engine, &shared);
+    assert!(near(ms, long_ms), "restore {ms} vs {long_ms}");
+    let restored = shared.active_patch.read().unwrap().sources[0].get(src_idx::DCA_REL_TIME);
+    assert_eq!(restored, 80);
+}

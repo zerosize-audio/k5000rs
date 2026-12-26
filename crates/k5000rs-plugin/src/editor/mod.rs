@@ -462,9 +462,12 @@ impl Gui {
         }
     }
 
-    /// Update a source parameter across ALL active sources (`0..num_sources`), and emit the
-    /// matching real-time Kawai K5000 performance MIDI CC (`CC 74/71/73/75/72`) so currently held
-    /// voices sweep immediately in addition to updating the FR30 Edit Buffer!
+    /// Update a source parameter across ALL active sources (`0..num_sources`). Cutoff & decay also
+    /// emit their real-time Kawai K5000 performance MIDI CC (`CC 74/75`) so currently held voices
+    /// sweep immediately in addition to updating the FR30 Edit Buffer!
+    ///
+    /// The OS adds a performance CC (64 = none) to the patch's own value on every later note, so
+    /// `CC 71/72/73` are not sent: they do not reach held voices and would count the edit twice.
     pub(crate) fn set_source_param_all(&mut self, idx: usize, val: u8) {
         let v = val & 0x7F;
         let n_src = (self.patch.common.num_sources() as usize).clamp(1, 6);
@@ -480,10 +483,7 @@ impl Gui {
             // Real-time K5000 MIDI CCs sweep already-held voices immediately:
             let live_cc = match idx {
                 src_idx::DCF_CUTOFF => Some((74u8, v)),
-                src_idx::DCF_RESONANCE => Some((71u8, ((v as u16 * 127) / 7).min(127) as u8)),
-                src_idx::DCA_ATK_TIME => Some((73u8, v)),
                 src_idx::DCA_D1_TIME => Some((75u8, v)),
-                src_idx::DCA_REL_TIME => Some((72u8, v)),
                 _ => None,
             };
             if let Some((cc, cc_val)) = live_cc {

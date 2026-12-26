@@ -428,6 +428,12 @@ pub fn apply_full_patch_to_machine(
     prev: &SinglePatch,
     next: &SinglePatch,
 ) {
+    // The OS keeps the performance CCs as offsets (64 = none) on top of whatever patch is loaded.
+    // Only a Program Change clears them, so the last patch's offsets must be recentred here.
+    bus.push_midi(&[
+        0xB0, 74, 64, 0xB0, 71, 64, 0xB0, 73, 64, 0xB0, 75, 64, 0xB0, 72, 64,
+    ]);
+
     // Phase 1: Inspect live Work RAM and send structural changes (`num_sources`, `source_wave`)
     // first so `STMATE.SYS` reallocates source slots & additive kit pointers before parameter writes.
     let mut live_before = SinglePatch::default();
@@ -783,6 +789,7 @@ fn worker_main(
         }
 
         // 1b. Drain lock-free DAW macro automation updates -> genuine Kawai K5000 SysEx
+        // Only cutoff & decay add their CC, see `Gui::set_source_param_all`.
         if shared.daw_macro_dirty.swap(false, Ordering::AcqRel) {
             if let Some((ref mut cpu, ref mut bus, _)) = machine {
                 let mut sent = false;
@@ -830,7 +837,6 @@ fn worker_main(
                             ));
                         }
                         send_sysex_drained(cpu, bus, &syx);
-                        bus.push_midi(&[0xB0, 71, (v as u16 * 127 / 7) as u8]);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             for src in ap.sources.iter_mut().take(num_src as usize) {
                                 src.set(src_idx::DCF_RESONANCE, v);
@@ -888,7 +894,6 @@ fn worker_main(
                             syx.extend_from_slice(&sysex_source(s, src_idx::DCA_ATK_TIME as u8, v));
                         }
                         send_sysex_drained(cpu, bus, &syx);
-                        bus.push_midi(&[0xB0, 73, v]);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             for src in ap.sources.iter_mut().take(num_src as usize) {
                                 src.set(src_idx::DCA_ATK_TIME, v);
@@ -930,7 +935,6 @@ fn worker_main(
                             syx.extend_from_slice(&sysex_source(s, src_idx::DCA_REL_TIME as u8, v));
                         }
                         send_sysex_drained(cpu, bus, &syx);
-                        bus.push_midi(&[0xB0, 72, v]);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             for src in ap.sources.iter_mut().take(num_src as usize) {
                                 src.set(src_idx::DCA_REL_TIME, v);
