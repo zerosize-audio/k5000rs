@@ -838,7 +838,9 @@ impl SinglePatch {
         let tone_len = SOURCES + n_src * 86;
         let kits = data
             .get(SOURCES..tone_len)?
-            .chunks_exact(86)
+            .as_chunks::<86>()
+            .0
+            .iter()
             .filter(|src| {
                 let msb = u16::from(src[src_idx::WAVE_MSB]);
                 has_kits && (msb << 7) | u16::from(src[src_idx::WAVE_LSB]) == 512
