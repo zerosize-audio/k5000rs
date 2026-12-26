@@ -823,24 +823,112 @@ impl SinglePatch {
         Self::from_raw_body(&data[9..end])
     }
 
-    /// Parse all Kawai K5000 Single Tone dumps concatenated inside a `.syx` file.
-    pub fn parse_sysex_stream(data: &[u8]) -> Vec<Self> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < data.len() {
-            if data[i] == 0xF0 {
-                if let Some(rel_end) = data[i + 1..].iter().position(|&b| b == 0xF7) {
-                    let msg = &data[i..=i + 1 + rel_end];
-                    if let Some(p) = Self::from_sysex_dump(msg) {
-                        out.push(p);
-                    }
-                    i += rel_end + 2;
-                    continue;
-                }
-            }
-            i += 1;
+    /// Length of the first patch body in `data`, worked out from its source count and the
+    /// number of additive sources. `None` if the body is invalid or cut short.
+    fn body_len(data: &[u8], has_kits: bool) -> Option<usize> {
+        const SOURCES: usize = 40 + 42;
+        let n_src = usize::from(*data.get(40 + 11)?);
+        if !(1..=6).contains(&n_src) {
+            return None;
         }
-        out
+        let tone_len = SOURCES + n_src * 86;
+        let kits = data
+            .get(SOURCES..tone_len)?
+            .chunks_exact(86)
+            .filter(|src| {
+                let msb = u16::from(src[src_idx::WAVE_MSB]);
+                has_kits && (msb << 7) | u16::from(src[src_idx::WAVE_LSB]) == 512
+            })
+            .count();
+        let len = tone_len + kits * 806;
+        (len <= data.len()).then_some(len)
+    }
+
+    /// Check the tone checksum (first byte) of a complete patch body.
+    fn tone_checksum_ok(body: &[u8]) -> bool {
+        let tone_len = 82 + usize::from(body[40 + 11]) * 86;
+        let sum: u32 = body[1..tone_len].iter().map(|&b| u32::from(b)).sum();
+        (sum + 0xA5) & 0x7F == u32::from(body[0])
+    }
+
+    /// Parse one K5000 "block single dump" message (function `0x21`), which holds a whole bank.
+    /// Returns `(slot, patch)` pairs with 0-based slots, in slot order.
+    ///
+    /// Layout (Kawai K5000W/S/R MIDI Implementation 2.0, section 3.1.1):
+    /// - Banks A, D, E, F (`00`, `02`, `03`, `04`): `F0 40 ch 21 00 0A 00 bank`, a 19-byte tone
+    ///   map (7 slots per byte, lowest bit first), the bodies of the marked slots, `F7`.
+    /// - PCM bank B of the K5000W (`01`): no tone map. The bodies are B70 to B116, without
+    ///   additive kits.
+    ///
+    /// Bodies vary in length and carry no length field, so one damaged body can misplace all
+    /// that follow. If the bodies do not fill the message exactly as the map says, only the
+    /// leading complete bodies with a correct checksum are returned.
+    pub fn parse_block_dump(msg: &[u8]) -> Vec<(usize, Self)> {
+        const MAP_LEN: usize = 19;
+        let [0xF0, 0x40, _, 0x21, 0x00, 0x0A, 0x00, bank @ 0..=4, payload @ ..] = msg else {
+            return Vec::new();
+        };
+        let is_pcm_bank = *bank == 1;
+        let payload = payload.strip_suffix(&[0xF7]).unwrap_or(payload);
+        let (slots, mut data): (Vec<usize>, &[u8]) = if is_pcm_bank {
+            ((69..116).collect(), payload)
+        } else {
+            let Some((map, data)) = payload.split_at_checked(MAP_LEN) else {
+                return Vec::new();
+            };
+            let marked = |slot: &usize| map[slot / 7] & (1 << (slot % 7)) != 0;
+            ((0..128).filter(marked).collect(), data)
+        };
+
+        let mut bodies = Vec::new();
+        while bodies.len() < slots.len() {
+            let Some(len) = Self::body_len(data, !is_pcm_bank) else {
+                break;
+            };
+            let (body, rest) = data.split_at(len);
+            bodies.push(body);
+            data = rest;
+        }
+        let intact = bodies.len() == slots.len() && data.is_empty();
+        slots
+            .into_iter()
+            .zip(bodies)
+            .take_while(|(_, body)| intact || Self::tone_checksum_ok(body))
+            .filter_map(|(slot, body)| Some((slot, Self::from_raw_body(body)?)))
+            .collect()
+    }
+
+    /// Parse all Kawai K5000 single dumps (function `0x20`) and block single dumps (`0x21`)
+    /// in a `.syx` file, in file order.
+    pub fn parse_sysex_stream(data: &[u8]) -> Vec<Self> {
+        Self::parse_sysex_messages(data).0
+    }
+
+    /// Like [`Self::parse_sysex_stream`], and also tells whether any patch came from a
+    /// block dump.
+    fn parse_sysex_messages(data: &[u8]) -> (Vec<Self>, bool) {
+        let mut out = Vec::new();
+        let mut has_block = false;
+        let mut rest = data;
+        while let Some(start) = rest.iter().position(|&b| b == 0xF0) {
+            let msg = &rest[start..];
+            // A new F0 also ends the message, so a cut-off dump cannot swallow the next one.
+            let len = match msg[1..].iter().position(|&b| b == 0xF7 || b == 0xF0) {
+                Some(i) if msg[i + 1] == 0xF7 => i + 2,
+                Some(i) => i + 1,
+                None => msg.len(),
+            };
+            let (msg, next) = msg.split_at(len);
+            if let Some(p) = Self::from_sysex_dump(msg) {
+                out.push(p);
+            } else {
+                let block = Self::parse_block_dump(msg);
+                has_block |= !block.is_empty();
+                out.extend(block.into_iter().map(|(_, p)| p));
+            }
+            rest = next;
+        }
+        (out, has_block)
     }
 
     /// Parse a native Kawai K5000 `.KAA` bank file (up to 128 Single patches).
@@ -1450,13 +1538,23 @@ pub fn import_patch_or_bank(
                 }
             }
             entries.sort_by_key(|a| a.0.to_ascii_lowercase());
+            // Sound sets often ship a bank dump next to the same patches as single files.
+            // List the banks first, then only those other patches that no bank contains.
+            let mut others: Vec<SinglePatch> = Vec::new();
             for (name, buf) in entries {
                 if name.to_ascii_lowercase().ends_with(".syx") {
-                    all_patches.extend(SinglePatch::parse_sysex_stream(&buf));
+                    let (patches, has_block) = SinglePatch::parse_sysex_messages(&buf);
+                    if has_block {
+                        all_patches.extend(patches);
+                    } else {
+                        others.extend(patches);
+                    }
                 } else if let Some(p) = SinglePatch::from_ka1(&buf) {
-                    all_patches.push(p);
+                    others.push(p);
                 }
             }
+            others.retain(|p| !all_patches.contains(p));
+            all_patches.append(&mut others);
         }
         return match all_patches.len() {
             0 => Err("NO VALID K5000 .KAA / .KA1 / .SYX PATCHES IN ZIP".into()),
@@ -1480,7 +1578,7 @@ pub fn import_patch_or_bank(
         return Err("INVALID OR EMPTY K5000 .KAA BANK".into());
     }
 
-    // 3. Standard `.SYX` single or multi-patch dump
+    // 3. Standard `.SYX` file: single dumps and/or whole-bank block dumps
     if ext == "syx" || bytes.first() == Some(&0xF0) {
         let mut parsed = SinglePatch::parse_sysex_stream(bytes);
         return match parsed.len() {
@@ -1705,5 +1803,190 @@ mod tests {
         assert_eq!(sanitize_filename("   "), "k5000_patch");
         assert!(is_macos_zip_junk("__MACOSX/bank/._patch.kaa"));
         assert!(!is_macos_zip_junk("bank/patch.kaa"));
+    }
+
+    fn test_patch(name: &str, additive: &[bool]) -> SinglePatch {
+        let mut p = SinglePatch::default();
+        p.set_name(name);
+        p.common.raw[11] = additive.len() as u8;
+        for (s, &add) in additive.iter().enumerate() {
+            p.sources[s].set_wave_id(if add { 512 } else { 396 });
+            if add {
+                p.add_kits[s].loud_harm[0] = 100 + s as u8;
+            }
+        }
+        // Go through a single dump, so that parts a dump does not hold have default values.
+        SinglePatch::from_sysex_dump(&p.to_sysex_dump()).unwrap()
+    }
+
+    fn body(p: &SinglePatch) -> Vec<u8> {
+        let syx = p.to_sysex_dump();
+        syx[9..syx.len() - 1].to_vec()
+    }
+
+    fn block_dump(bank: u8, tones: &[(usize, &SinglePatch)]) -> Vec<u8> {
+        let mut syx = vec![0xF0, 0x40, 0x00, 0x21, 0x00, 0x0A, 0x00, bank];
+        if bank != 1 {
+            let mut map = [0u8; 19];
+            for (slot, _) in tones {
+                map[slot / 7] |= 1 << (slot % 7);
+            }
+            syx.extend(map);
+        }
+        for (_, p) in tones {
+            syx.extend(body(p));
+        }
+        syx.push(0xF7);
+        syx
+    }
+
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn import_names(file: &str, bytes: &[u8]) -> Vec<String> {
+        match import_patch_or_bank(std::path::Path::new(file), bytes).unwrap() {
+            ImportedPatches::Single(p) => vec![p.name()],
+            ImportedPatches::Bank(b) => b.patches.iter().map(SinglePatch::name).collect(),
+        }
+    }
+
+    #[test]
+    fn block_dump_keeps_slots_across_map_gaps() {
+        let a = test_patch("One", &[true, false, true]);
+        let b = test_patch("Two", &[false, false]);
+        let c = test_patch("Three", &[true; 6]);
+        let tones = [(0, &a), (6, &b), (7, &c), (127, &a)];
+        for bank in [0, 2, 3, 4] {
+            let parsed = SinglePatch::parse_block_dump(&block_dump(bank, &tones));
+            assert_eq!(parsed.len(), tones.len());
+            for ((slot, p), (want_slot, want)) in parsed.iter().zip(&tones) {
+                assert_eq!((slot, p), (want_slot, *want));
+            }
+        }
+        // Not a bank of single patches
+        assert!(SinglePatch::parse_block_dump(&block_dump(5, &tones)).is_empty());
+        let mut combi = block_dump(0, &tones);
+        combi[6] = 0x20;
+        assert!(SinglePatch::parse_block_dump(&combi).is_empty());
+        assert_eq!(
+            import_names("bank.syx", &block_dump(0, &tones)),
+            ["One", "Two", "Three", "One"]
+        );
+    }
+
+    #[test]
+    fn block_dump_of_pcm_bank_b_has_no_map() {
+        let p = test_patch("Pcm", &[false, false]);
+        let tones: Vec<_> = (69..116).map(|slot| (slot, &p)).collect();
+        let parsed = SinglePatch::parse_block_dump(&block_dump(1, &tones));
+        assert_eq!(parsed.len(), 47);
+        assert_eq!((parsed[0].0, parsed[46].0), (69, 115));
+        assert!(parsed.iter().all(|(_, q)| *q == p));
+    }
+
+    #[test]
+    fn sysex_stream_mixes_single_and_block_dumps() {
+        let a = test_patch("Single A", &[true, false]);
+        let b = test_patch("Block B", &[false, true]);
+        let c = test_patch("Block C", &[false, false]);
+        let mut syx = a.to_sysex_dump();
+        syx.extend([0x00, 0xF0, 0x7E, 0x00, 0x06, 0x01, 0xF7]); // unrelated message
+        syx.extend(block_dump(0, &[(3, &b), (90, &c)]));
+        syx.extend(a.to_sysex_dump());
+        let names = ["Single A", "Block B", "Block C", "Single A"];
+        assert_eq!(import_names("mix.syx", &syx), names);
+
+        // A dump cut off in the middle does not take the next message with it
+        let mut cut = block_dump(0, &[(0, &b), (1, &c)]);
+        cut.truncate(cut.len() - 20);
+        cut.extend(a.to_sysex_dump());
+        assert_eq!(import_names("cut.syx", &cut), ["Block B", "Single A"]);
+    }
+
+    #[test]
+    fn damaged_block_dumps_keep_only_the_good_leading_patches() {
+        let a = test_patch("One", &[true, false]);
+        let b = test_patch("Two", &[false, true]);
+        let c = test_patch("Three", &[false, false]);
+        let tones = [(2, &a), (5, &b), (9, &c)];
+        let good = block_dump(0, &tones);
+        let ends = [body(&a).len(), body(&b).len(), body(&c).len()].map({
+            let mut end = 27;
+            move |len| {
+                end += len;
+                end
+            }
+        });
+        for len in 0..good.len() {
+            let parsed = SinglePatch::parse_block_dump(&good[..len]);
+            assert_eq!(parsed.len(), ends.iter().filter(|&&e| e <= len).count());
+            assert!(parsed
+                .iter()
+                .zip(&tones)
+                .all(|((slot, p), (s, q))| slot == s && p == *q));
+        }
+
+        // Map marks one slot too many, or one too few
+        let mut syx = good.clone();
+        syx[8 + 18] |= 0b10;
+        assert_eq!(SinglePatch::parse_block_dump(&syx).len(), 3);
+        let mut syx = good.clone();
+        syx[8 + 1] = 0; // slot 9
+        assert_eq!(SinglePatch::parse_block_dump(&syx).len(), 2);
+
+        // Wrong source count in the second body: what follows cannot be located
+        for n_src in [0, 1, 3, 6, 7, 0x7F, 0xFF] {
+            let mut syx = good.clone();
+            syx[ends[0] + 51] = n_src;
+            let parsed = SinglePatch::parse_block_dump(&syx);
+            assert_eq!(parsed, [(2, a.clone())], "n_src {n_src}");
+        }
+
+        // Any byte value anywhere must not panic
+        for i in 0..good.len() {
+            for v in [0x00, 0x7F, 0xF0, 0xF7, 0xFF] {
+                let mut syx = good.clone();
+                syx[i] = v;
+                SinglePatch::parse_sysex_stream(&syx);
+            }
+        }
+    }
+
+    #[test]
+    fn zip_with_bank_dump_and_its_singles_lists_each_patch_once() {
+        let a = test_patch("One", &[true, false]);
+        let b = test_patch("Two", &[false, false]);
+        let c = test_patch("Extra", &[false, true]);
+        let bank = block_dump(0, &[(0, &a), (1, &b)]);
+        let (sa, sb, sc) = (a.to_sysex_dump(), b.to_sysex_dump(), c.to_sysex_dump());
+        let zip = zip_of(&[
+            ("Singles/A01.syx", &sa),
+            ("Singles/A02.syx", &sb),
+            ("Singles/A03.syx", &sc),
+            ("Singles/A02.ka1", &body(&b)),
+            ("Whole set.syx", &bank),
+        ]);
+        assert_eq!(import_names("set.zip", &zip), ["One", "Two", "Extra"]);
+
+        // Without a bank dump, all files are listed, also equal ones
+        let zip = zip_of(&[("1.syx", &sa), ("2.syx", &sb), ("3.syx", &sa)]);
+        assert_eq!(import_names("set.zip", &zip), ["One", "Two", "One"]);
+    }
+
+    #[test]
+    fn name_shows_unprintable_bytes_as_spaces_and_keeps_raw_data() {
+        let mut p = SinglePatch::default();
+        p.common.raw[..8].copy_from_slice(b"Ab\x7Fc\x7F\x7F\x7F\x7F");
+        let parsed = SinglePatch::from_sysex_dump(&p.to_sysex_dump()).unwrap();
+        assert_eq!(parsed.name(), "Ab c");
+        assert_eq!(parsed.common.raw, p.common.raw);
     }
 }
