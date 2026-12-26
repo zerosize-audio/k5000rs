@@ -429,9 +429,13 @@ fn fitted_harmonic_limit(mip_tier: u8) -> usize {
     })
 }
 
+/// The one pad loop without detuned layers.
+const BEEF_LOOP: usize = 395;
+
 /// Synthesise a looped wave from its fitted harmonic levels. Every tier shares one gain, so a
 /// harmonic keeps its level across the keyboard zones. The pad loops (#392..#398) are layered
-/// recordings on the hardware: seven voices, each one loop cycle apart, and a little noise.
+/// recordings on the hardware: seven voices, each one loop cycle apart, and a little noise. Beef
+/// Loop (#396) is one voice: its partials stay close to the note in a CREATURZ recording.
 fn generate_fitted_wave(
     idx: usize,
     levels: &[u8; FITTED_HARMONICS],
@@ -442,8 +446,13 @@ fn generate_fitted_wave(
     let texture = idx.checked_sub(391).and_then(|i| LOOP_NOISE.get(i));
     let (len, voices): (usize, Vec<(f64, f32)>) = if texture.is_some() {
         // One cycle more or less in the loop is 6.8 cents.
-        let gain = (1.605f32 / 7.0).sqrt();
-        (43_152, (253..=259).map(|c| (f64::from(c), gain)).collect())
+        let cycles = if idx == BEEF_LOOP {
+            256..=256
+        } else {
+            253..=259
+        };
+        let gain = (1.605f32 / cycles.clone().count() as f32).sqrt();
+        (43_152, cycles.map(|c| (f64::from(c), gain)).collect())
     } else {
         (5_394, vec![(32.0, 1.0)])
     };
@@ -2434,6 +2443,19 @@ mod tests {
             let steepest = wave.windows(2).map(|w| step(w[0], w[1])).max().unwrap();
             assert!(step(wave[0], *wave.last().unwrap()) <= steepest);
         }
+    }
+
+    #[test]
+    fn beef_loop_is_a_single_undetuned_voice() {
+        let row = FITTED_SPECTRA.binary_search_by_key(&BEEF_LOOP, |&(wave, _)| wave);
+        let levels = &FITTED_SPECTRA[row.unwrap()].1;
+        // Level of the second harmonic one loop cycle off the note, against the one on it
+        let layer = |idx| {
+            let wave = generate_fitted_wave(idx, levels, &[0; COLOUR_BANDS.len()], 0.5, TIER_BASE);
+            harmonic(&wave, 257, 2) / harmonic(&wave, 256, 2)
+        };
+        assert!(layer(BEEF_LOOP) < 0.2);
+        assert!(layer(BEEF_LOOP + 1) > 0.5);
     }
 
     #[test]
