@@ -1390,11 +1390,11 @@ dependencies = [
 
 [[package]]
 name = "k5000-rs"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "k5000rs-plugin"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "crossbeam-queue",
  "dispatch2",
