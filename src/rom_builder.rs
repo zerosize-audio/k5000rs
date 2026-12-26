@@ -429,6 +429,30 @@ fn fitted_harmonic_limit(mip_tier: u8) -> usize {
     })
 }
 
+/// Levels (-dB) of harmonics 65 to 84 of the > 64th Harmonics waves.
+const HIGH_HARMONICS: [u8; 20] = [
+    30, 33, 33, 34, 33, 35, 34, 35, 35, 34, 39, 36, 40, 36, 35, 39, 38, 38, 41, 42,
+];
+
+/// #423/#424 > 64th Harmonics Cyc: harmonic 65 and up, as far as the loop has room for them. In a
+/// recording a held G#2 has none of the harmonics below 65. From C4 up they are at the edge of
+/// hearing or above it, so those zones are silent.
+fn generate_high_harmonics(idx: usize, mip_tier: u8) -> Vec<i16> {
+    let mut rng = Rng::new((idx as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
+    let mut out = vec![0.0f32; 5_394];
+    if mip_tier == TIER_LOW {
+        let cycle = std::f64::consts::TAU * 32.0 / out.len() as f64;
+        for (h, &level) in (65u32..).zip(&HIGH_HARMONICS) {
+            let phase = std::f64::consts::PI * f64::from(rng.next_f32());
+            let amp = 10f32.powf(-f32::from(level) / 20.0);
+            add_sine(&mut out, amp, cycle * f64::from(h), phase);
+        }
+    }
+    out.iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect()
+}
+
 /// The one pad loop without detuned layers.
 const BEEF_LOOP: usize = 395;
 
@@ -1206,24 +1230,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
             (out, true)
         }
         WaveCategory::HighHarmonicShimmer => {
-            // Pure crystalline upper-harmonic shimmer (#423/#424 > 64th Harmonics Cyc)
-            let n = loop_len_32;
-            let mut out = vec![0.0f32; n];
-            let cycles = 32.0f64;
-            let hi_harms: &[usize] = match mip_tier {
-                TIER_LOW => &[8, 10, 12, 15, 18, 21, 25, 30, 36, 42, 50, 60, 72],
-                TIER_BASE => &[8, 10, 12, 15, 18, 21, 25, 30, 36],
-                TIER_SINGLE => &[8, 10, 12, 15, 18, 21],
-                TIER_C5 => &[5, 6, 8, 10, 12, 15, 18],
-                TIER_C6 => &[3, 4, 5, 6, 8, 10],
-                _ => &[3, 4, 5],
-            };
-            for &h in hi_harms {
-                let hf = h as f32;
-                let w = std::f64::consts::TAU * cycles * (h as f64) / (n as f64);
-                add_sine(&mut out, 1.0 / (hf * 0.25), w, 0.0);
-            }
-            (out, true)
+            return (generate_high_harmonics(idx, mip_tier), true);
         }
         WaveCategory::SpectralModalLoop => {
             // Smooth spectral/modal breath loops (#358 Enhancer, #359 Tabla Spect., #360 Cave Spect.)
