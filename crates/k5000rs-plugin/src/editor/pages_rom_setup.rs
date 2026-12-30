@@ -102,7 +102,7 @@ impl Gui {
     pub(crate) fn trigger_firmware_dialog(&self) {
         open_dialog(&self.pick, PickKind::Firmware, || {
             Box::pin(
-                rfd::AsyncFileDialog::new()
+                zerosize_dialog::AsyncFileDialog::new()
                     .set_title("Choose Kawai K5000W OS (STMATE.SYS or k5kw403.zip)")
                     .add_filter("K5000W OS Firmware", &["sys", "SYS", "zip", "ZIP"])
                     .pick_file(),
@@ -483,7 +483,7 @@ impl Gui {
         ) {
             open_dialog(&self.pick, PickKind::CustomWavSlot(w), move || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Choose WAV sample (8/16/24/32-bit PCM or Float, auto-resampled to 44.1 kHz)")
                         .add_filter("WAV Audio", &["wav", "WAV"])
                         .pick_file(),
@@ -553,7 +553,7 @@ impl Gui {
         ) {
             open_dialog(&self.pick, PickKind::CustomWavFolder, || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Choose folder containing <000..463>_*.wav samples")
                         .pick_folder(),
                 )
@@ -581,7 +581,7 @@ impl Gui {
         ) {
             open_dialog(&self.pick, PickKind::ExportRomDir, || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Choose folder to export boot_rom.bin + pcm_rom.bin")
                         .pick_folder(),
                 )
@@ -637,7 +637,7 @@ impl Gui {
         ) {
             open_dialog(&self.pick, PickKind::ExternalBootRom, || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Choose K5000W Boot ROM (256 KiB .bin/.rom)")
                         .add_filter("ROM Binary", &["bin", "BIN", "rom", "ROM"])
                         .pick_file(),
@@ -652,7 +652,7 @@ impl Gui {
         ) {
             open_dialog(&self.pick, PickKind::ExternalPcmRom, || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Choose K5000W PCM Mask ROM (.bin/.rom)")
                         .add_filter("ROM Binary", &["bin", "BIN", "rom", "ROM"])
                         .pick_file(),

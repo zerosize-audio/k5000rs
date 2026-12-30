@@ -119,7 +119,7 @@ HOME=$(mktemp -d) K5000_FW_PATH=/path/to/STMATE.SYS \
 | [`src/`](src) | Standalone zero-dependency emulator core: `fr30.rs` (MB91101 CPU), `bus.rs` (memory map & I2C), `synth.rs` (K018-FP + K015-FP), `fx.rs` (FX/EQ rack), `rom_builder.rs` (CC0 + custom WAV ROM compiler) |
 | [`crates/k5000rs-plugin`](crates/k5000rs-plugin) | CLAP/VST3 plugin: lock-free worker engine, Kawai SysEx patch codec, OS/ROM manager, 12-tab Silver & Black `egui` editor (including live FFT/vectorscope Analyzer) and OpenGL 3.2 Core 3D K5000R wireframe renderer |
 | [`xtask`](xtask) | `nih-plug` plugin bundler (`cargo xtask bundle`) |
-| [`vendor/`](vendor) | Patched `nih_plug`, `nih_plug_egui` and `egui-baseview` for HiDPI scaling, corner-grip resizing, macOS keyboard focus and VST3 `onKeyDown` routing |
+| [`vendor/`](vendor) | Patched `nih_plug`, `nih_plug_egui`, `egui-baseview` and `baseview` for HiDPI scaling, corner-grip resizing, macOS keyboard focus, VST3 `onKeyDown` routing and file dialogs that open inside a frame |
 
 ## Reference links
 

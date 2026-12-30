@@ -921,7 +921,7 @@ impl Gui {
         ) {
             open_dialog(&self.pick, PickKind::ImportSysex, || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Import K5000 Bank or Patch (.kaa, .ka1, .syx, .zip)")
                         .add_filter(
                             "K5000 Banks & Patches",
@@ -943,7 +943,7 @@ impl Gui {
             );
             open_dialog(&self.pick, PickKind::ExportSysex, move || {
                 Box::pin(
-                    rfd::AsyncFileDialog::new()
+                    zerosize_dialog::AsyncFileDialog::new()
                         .set_title("Export Kawai K5000 Single Patch (.syx)")
                         .set_file_name(&def_name)
                         .add_filter("K5000 SysEx", &["syx"])

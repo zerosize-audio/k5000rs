@@ -345,7 +345,6 @@ dependencies = [
 [[package]]
 name = "baseview"
 version = "0.1.0"
-source = "git+https://github.com/RustAudio/baseview.git?rev=9a0b42c09d712777b2edb4c5e0cb6baf21e988f0#9a0b42c09d712777b2edb4c5e0cb6baf21e988f0"
 dependencies = [
  "cocoa",
  "core-foundation",
@@ -1406,6 +1405,7 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "zerosize-dialog",
  "zerosize-ui",
  "zip",
 ]
@@ -3579,6 +3579,16 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zerosize-dialog"
+version = "0.1.0"
+source = "git+https://github.com/zerosize-audio/ui?rev=30f02211a15aecdfe0c393cf6c44730598fdbfe5#30f02211a15aecdfe0c393cf6c44730598fdbfe5"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "rfd",
 ]
 
 [[package]]

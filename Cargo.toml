@@ -27,6 +27,9 @@ codegen-units = 1
 # Release builds strip debuginfo on macOS by default, which can cause dyld to reject plugin dylibs.
 strip = "none"
 
+[patch."https://github.com/RustAudio/baseview.git"]
+baseview = { path = "vendor/baseview" }
+
 [patch."https://github.com/BillyDM/egui-baseview.git"]
 egui-baseview = { path = "vendor/egui-baseview" }
 
