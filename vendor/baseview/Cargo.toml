@@ -43,3 +43,6 @@ missing-safety-doc = "allow"
 [lints.rust]
 # From the macros of objc 0.2.
 unexpected_cfgs = "allow"
+# Upstream's Windows code. A workspace path is not exempt from `-D warnings` as a git dependency is.
+non_snake_case = "allow"
+mismatched_lifetime_syntaxes = "allow"
