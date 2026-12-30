@@ -711,7 +711,8 @@ const DIGI_EP_CYCLE: usize = 400;
 /// recordings, one gets further away.
 ///
 /// #393 has more breath noise and a stronger 3rd harmonic from C4 to B5; see [`BREATHY_C4`]. Below
-/// C4 only the breath is clear, from held low notes of the same recording.
+/// C4 the breath is clear from held low notes of the same recording, and the 2nd harmonic is weaker
+/// in four recordings whose keys are known.
 fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
     let measured = |gains: &[i8]| {
         gains
@@ -722,6 +723,7 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
     match (idx, mip_tier, h) {
         (BREATHY_LOOP, TIER_BASE, _) => measured(&BREATHY_C4),
         (BREATHY_LOOP, TIER_C5, _) => measured(&BREATHY_C5),
+        (BREATHY_LOOP, TIER_LOW, 2) => -5.0,
         (BREATHY_LOOP, TIER_LOW, 17..) => 16.0,
         (SQUARE_CYCLE, TIER_BASE | TIER_C5, _) => measured(&SQUARE_C4),
         // The wave is 3 dB weaker in every zone, next to additive sources in the same sound.
