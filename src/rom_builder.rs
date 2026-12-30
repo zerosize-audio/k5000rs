@@ -645,6 +645,30 @@ const BREATHY_C5: [i8; 20] = [
     0, 0, 3, 2, 0, 0, 0, 0, 8, 10, 10, 8, 6, 7, 10, 14, 16, 16, 18, 18,
 ];
 
+/// "Techno Hit" in the attack list, one of the few one-shots that patches play far below its root.
+const TECHNO_HIT: usize = 388;
+
+/// Length of the real "Techno Hit" sample according to its header: 24 pages of 512 samples.
+const TECHNO_HIT_LEN: usize = 24 * 512;
+
+/// Extend the "Techno Hit" one-shot to its real length and add noise that fades with a time constant
+/// of 0.1 s. Smasher plays the wave two octaves down through a resonant high-pass filter, where its
+/// recording has noise that the chord stab alone lacks; HitOglyf, the other user in Bank A, gets
+/// closer to its recording too.
+fn with_noise_tail(stab: &[i16], seed: u64) -> Vec<i16> {
+    let mut rng = Rng::new(seed.wrapping_mul(0x517C_C1B7_2722_0A95));
+    (0..TECHNO_HIT_LEN)
+        .map(|i| {
+            let fade = (-(i as f32) / ROM_SAMPLE_RATE / 0.1).exp();
+            let end = ((TECHNO_HIT_LEN - i) as f32 / 256.0).min(1.0);
+            // Uniform noise with an RMS of 0.13
+            let noise = rng.next_f32() * 0.225 * fade * end;
+            let tone = stab.get(i).map_or(0.0, |&s| f32::from(s));
+            (tone + noise * 32767.0).clamp(-32767.0, 32767.0).round() as i16
+        })
+        .collect()
+}
+
 /// "Syn Square2" in the wave list; it is no square wave, see [`FITTED_SPECTRA`].
 const SQUARE_CYCLE: usize = 414;
 
@@ -792,7 +816,8 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
         );
     }
 
-    let mut rng = Rng::new(((idx as u64 + 1) * 0x517C_C1B7_2722_0A95) ^ (mip_tier as u64));
+    let mut rng =
+        Rng::new((idx as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95) ^ (mip_tier as u64));
     let variant = (idx % 8) as f32;
 
     // Exact integer-cycle loop lengths for C4 (261.6256 Hz @ 44.1 kHz):
@@ -1852,6 +1877,9 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
         .drain(..)
         .map(|s| (s * gain * 32767.0).clamp(-32767.0, 32767.0).round() as i16)
         .collect();
+    if idx == TECHNO_HIT {
+        return (with_noise_tail(&pcm, idx as u64), looped);
+    }
     (pcm, looped)
 }
 
@@ -2681,6 +2709,19 @@ mod tests {
         assert!(looped && pcm.len() == 5_394);
         // The tier keeps harmonics that the one above it has no room for, and ends at the 80th
         assert!(harmonic(&pcm, 32, 60) > 10.0 * harmonic(&pcm, 32, 85));
+    }
+
+    #[test]
+    fn techno_hit_fades_out_in_noise_over_its_real_length() {
+        let (pcm, looped) = generate_cc0_wave(TECHNO_HIT, WaveCategory::TonalAttack, 0);
+        assert!(!looped && pcm.len() == TECHNO_HIT_LEN);
+        let rms = |part: &[i16]| {
+            let power = part.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>();
+            (power / part.len() as f32).sqrt() / 32767.0
+        };
+        // Past the stab only the noise is left: 0.13 * exp(-t / 0.1 s) around 0.16 s
+        assert!((rms(&pcm[6_800..7_300]) - 0.026).abs() < 0.004);
+        assert!(rms(&pcm[TECHNO_HIT_LEN - 32..]) < 0.002);
     }
 
     #[test]
