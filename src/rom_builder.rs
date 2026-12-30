@@ -353,6 +353,8 @@ const TIER_LOW: u8 = 4; // zones 0..2 (..B3): <= 80
 const TIER_SINGLE: u8 = 5; // single-zone (non mip-mapped) waves: legacy 28-harmonic compromise
 /// Low sample of #398 MMBass, which serves every key up to the OS's own zone split.
 const TIER_MMBASS: u8 = 6;
+/// F#3..B3 of a wave whose sound changes there, in a descriptor with 14 zones: <= 80 harmonics
+const TIER_F3: u8 = 7;
 /// Harmonics in that sample. An isolated Taurus C2 of a K5000W has them up to the 75th, level with
 /// the 41st, and nothing beyond but the interpolation images of a C4 root sampled at 44.1 kHz.
 const MMBASS_HARMONICS: usize = 75;
@@ -360,7 +362,10 @@ const MMBASS_HARMONICS: usize = 75;
 /// Whether `mip_tier` is one of the full-bandwidth low tiers (gets one-off layers such as breath air).
 #[inline]
 fn is_low_tier(mip_tier: u8) -> bool {
-    matches!(mip_tier, TIER_BASE | TIER_LOW | TIER_SINGLE | TIER_MMBASS)
+    matches!(
+        mip_tier,
+        TIER_BASE | TIER_LOW | TIER_F3 | TIER_SINGLE | TIER_MMBASS
+    )
 }
 
 /// Harmonic count for a tier. `desired` is the brightness each generator was voiced with at the
@@ -373,7 +378,7 @@ fn cap_harmonics(desired: usize, mip_tier: u8) -> usize {
         TIER_C5 => 20,
         TIER_C6 => 10,
         TIER_C7 => 5,
-        TIER_LOW => 80,
+        TIER_LOW | TIER_F3 => 80,
         TIER_MMBASS => MMBASS_HARMONICS,
         _ => 28,
     };
@@ -643,16 +648,29 @@ const BREATHY_C5: [i8; 20] = [
 /// "Syn Square2" in the wave list; it is no square wave, see [`FITTED_SPECTRA`].
 const SQUARE_CYCLE: usize = 414;
 
-/// Gains of [`SQUARE_CYCLE`] from C4 up, in dB on top of its fitted spectrum, one value a harmonic;
+/// Gains of [`SQUARE_CYCLE`] for C5 to B5, in dB on top of its fitted spectrum, one value a harmonic;
 /// the last one goes on. The spectrum comes from a low note and fits below C4. The keys from C4 to
 /// D5 of a K5000S recording whose keys can be seen have a much stronger 2nd and 3rd harmonic. A
 /// second recording with the same wave, not used for the measurement, comes closer with these too,
 /// and both get further away if the gains also apply below C4.
 /// The falling top half comes from the second recording, and the level from additive sources that
 /// sound together with the wave in the first.
+const SQUARE_C5: [i8; 20] = [
+    -3, 13, 8, -1, 2, -2, 4, 3, 1, -1, -3, -4, -6, -6, -8, -9, -9, -10, -11, -12,
+];
+
+/// The same for C4 to B4. The overtones from the 20th up were still 7 to 10 dB too strong there, on
+/// single notes of the second recording.
 const SQUARE_C4: [i8; 32] = [
-    -3, 13, 8, -1, 2, -2, 4, 3, 1, -1, -3, -4, -6, -6, -8, -9, -9, -10, -11, -12, -13, -14, -14,
-    -15, -16, -17, -17, -17, -17, -18, -18, -20,
+    -3, 15, 8, -1, 2, -2, 7, 8, 1, -1, -3, -4, -6, -6, -8, -9, -11, -14, -16, -19, -20, -21, -21,
+    -22, -23, -24, -24, -24, -24, -25, -25, -27,
+];
+
+/// The same for F#3 to B3. Kawai's wave has a sample for every half octave, and in the second
+/// recording this one is already as soft as those above it, 13 dB below the lower ones at the top.
+const SQUARE_F3: [i8; 32] = [
+    -3, 5, 3, -2, -1, -3, 1, 0, -1, -1, -3, -4, -6, -6, -8, -9, -9, -10, -11, -12, -13, -14, -14,
+    -15, -16, -17, -17, -17, -17, -18, -18, -18,
 ];
 
 /// "Nasty" in the wave list.
@@ -727,7 +745,9 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (BREATHY_LOOP, TIER_C5, _) => measured(&BREATHY_C5),
         (BREATHY_LOOP, TIER_LOW, 2) => -5.0,
         (BREATHY_LOOP, TIER_LOW, 17..) => 16.0,
-        (SQUARE_CYCLE, TIER_BASE | TIER_C5, _) => measured(&SQUARE_C4),
+        (SQUARE_CYCLE, TIER_F3, _) => measured(&SQUARE_F3),
+        (SQUARE_CYCLE, TIER_BASE, _) => measured(&SQUARE_C4),
+        (SQUARE_CYCLE, TIER_C5, _) => measured(&SQUARE_C5),
         // The wave is 3 dB weaker in every zone, next to additive sources in the same sound.
         (SQUARE_CYCLE, _, _) => -3.0,
         (NASTY_CYCLE, TIER_C5, _) => measured(&NASTY_C5),
@@ -2200,8 +2220,8 @@ fn write_zone_entry(boot_rom: &mut [u8], off: usize, sample_id: u16) {
 
 /// Build a complete, 100% hardware-compatible CC0 K5000W `boot_rom.bin` + `pcm_rom.bin` pair.
 /// Reads the exact 718 Boot ROM pointer addresses straight from `firmware` (`STMATE.SYS` @ `0x0017B3F8`),
-/// and writes authentic single-zone (`split_mode=0`) and 7-zone octave-mip-mapped (`split_mode=1`)
-/// hardware descriptors into `boot_rom.bin`.
+/// and writes authentic single-zone (`split_mode=0`), 7-zone octave-mip-mapped (`split_mode=1`) and
+/// 14-zone half-octave (`split_mode=2`) hardware descriptors into `boot_rom.bin`.
 pub fn build_cc0_rom(firmware: &[u8], custom_wav_dir: Option<&Path>) -> BuiltRomSet {
     let custom_map = custom_wav_dir.map(scan_custom_wavs).unwrap_or_default();
     let no_overrides = BTreeMap::new();
@@ -2491,6 +2511,25 @@ pub fn build_cc0_rom_with_slots(
                 for (z, &sid) in zone_ids.iter().enumerate() {
                     write_zone_entry(&mut boot_rom, off + 1 + z * 13, sid);
                 }
+
+                // split_mode = 0x02 (STMATE.SYS 0x112346..0x11236E): two zones an octave, the
+                // sixth one F#3..B3
+                if w == SQUARE_CYCLE && custom_f32.is_none() && avail >= 183 {
+                    let (smp, lp) = generate_cc0_wave(w, cat, TIER_F3);
+                    let own = alloc_extra_slot(
+                        &mut pcm_samples,
+                        &mut boot_rom,
+                        &mut warnings,
+                        &mut rom_full_warned,
+                        &smp,
+                        lp,
+                    );
+                    boot_rom[off] = 0x02;
+                    for z in 0..14 {
+                        let sid = own.filter(|_| z == 5).unwrap_or(zone_ids[z / 2]);
+                        write_zone_entry(&mut boot_rom, off + 1 + z * 13, sid);
+                    }
+                }
             } else if off + 14 <= boot_rom.len() {
                 // Single-zone descriptor (`split_mode = 0x00`, 14 bytes)
                 boot_rom[off] = 0x00;
@@ -2632,6 +2671,16 @@ mod tests {
                 assert!((measured - db).abs() < 0.1, "harmonic {h}: {measured} dB");
             }
         }
+    }
+
+    #[test]
+    fn half_octave_tier_is_softer_than_the_low_tier() {
+        let gain = |tier| tier_harmonic_gain(SQUARE_CYCLE, tier, 40);
+        assert!(gain(TIER_F3) + 10.0 < gain(TIER_LOW));
+        let (pcm, looped) = generate_cc0_wave(SQUARE_CYCLE, WaveCategory::SynthPad, TIER_F3);
+        assert!(looped && pcm.len() == 5_394);
+        // The tier keeps harmonics that the one above it has no room for, and ends at the 80th
+        assert!(harmonic(&pcm, 32, 60) > 10.0 * harmonic(&pcm, 32, 85));
     }
 
     #[test]
