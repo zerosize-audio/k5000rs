@@ -680,6 +680,30 @@ const BOTTOM_C5: [i8; 13] = [0, -1, -5, -17, -17, -22, -19, -27, -26, -26, -33, 
 /// K5000S recordings whose keys can be seen and a factory preset all come closer to it.
 const PULSE_CYCLE: usize = 415;
 
+/// #402 Soft EP Cyc, index 401. It is 3 dB weaker than fitted, except from C6 to B6. A K5000S
+/// recording whose keys can be seen and the factory preset NemeSys (A042) both come closest at -3 to
+/// -4 dB, and none of the three other factory presets with the wave gets further away.
+const SOFT_EP_CYCLE: usize = 401;
+
+/// #405 Cheesy Organ Cyc, index 404. The fit took part of the level heard in the recordings for the
+/// wave's own: its first two harmonics are weaker. Both factory presets with the wave (A040 and
+/// A089) come closer to their recordings, whatever the random phases of the wave.
+const CHEESY_ORGAN_CYCLE: usize = 404;
+
+/// Corrections of waves #396, #408, #411 and #413 (index 395, 407, 410 and 412), found by moving one
+/// harmonic at a time and checked with six different sets of random phases. Each brings every factory
+/// preset that uses the wave closer to its recording (A077; A070; A009 and A016; A016, A031 and
+/// A099). For the two waves with a single preset both halves of the recording come closer.
+const WAVE_410: [i8; 17] = [0, -5, 3, 4, 3, 3, 0, 0, 0, -5, -5, -5, -5, -5, -5, -5, 0];
+const WAVE_395_412_THIRD: f32 = 4.0;
+const WAVE_407_THIRD: f32 = 5.0;
+
+/// Wave #401 Digi EP Cyc (index 400) is an FM spectrum with a ratio of 7: recordings of Ginza and of
+/// the factory preset A045 stand out at the harmonics next to a multiple of 7 (6, 8, 13, 15, 20, 22).
+/// The table has most of them too weak, up to the 43rd in Ginza's chords. A027, the third preset with
+/// this wave, agrees.
+const DIGI_EP_CYCLE: usize = 400;
+
 /// Gain in dB of harmonic `h` in one tier of a fitted wave, on top of its fitted spectrum. The
 /// samples of #396 for C6 and above have a weak fundamental: the top voice of PowerK5K (A001),
 /// two octaves above the keys, has almost none in the recording. Derived from that preset, and
@@ -707,6 +731,20 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (BOTTOM_CYCLE, TIER_BASE, _) => measured(&BOTTOM_C4),
         (BOTTOM_CYCLE, TIER_C5 | TIER_C6 | TIER_C7, _) => measured(&BOTTOM_C5),
         (PULSE_CYCLE, TIER_LOW, 1) => -4.0,
+        (SOFT_EP_CYCLE, TIER_C6, _) => 0.0,
+        (SOFT_EP_CYCLE, ..) => -3.0,
+        (CHEESY_ORGAN_CYCLE, _, 1) => -6.0,
+        (CHEESY_ORGAN_CYCLE, _, 2) => -4.0,
+        (DIGI_EP_CYCLE, _, 2) => -2.0,
+        (DIGI_EP_CYCLE, _, 6) => 5.0,
+        (DIGI_EP_CYCLE, _, 15 | 20) => 12.0,
+        (DIGI_EP_CYCLE, _, 22) => 20.0,
+        (DIGI_EP_CYCLE, _, 27) => 16.0,
+        (DIGI_EP_CYCLE, _, 34 | 41) => 14.0,
+        (DIGI_EP_CYCLE, _, 29 | 36 | 43) => 22.0,
+        (410, ..) => measured(&WAVE_410),
+        (395 | 412, _, 3) => WAVE_395_412_THIRD,
+        (407, _, 3) => WAVE_407_THIRD,
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
         (396, TIER_C6 | TIER_C7, 4..) => -6.0,
         (396, TIER_BASE | TIER_C5, 1) => -4.0,
@@ -2576,11 +2614,12 @@ mod tests {
 
     #[test]
     fn fitted_wave_has_its_table_levels_in_every_tier() {
+        // #410 (index 409) has no gains of its own in `tier_harmonic_gain`.
         let mut levels = [90u8; FITTED_HARMONICS];
         (levels[0], levels[1], levels[4]) = (0, 6, 12);
         let colour = [0; COLOUR_BANDS.len()];
         let tiers = [TIER_LOW, TIER_BASE, TIER_C5, TIER_C6, TIER_C7]
-            .map(|tier| generate_fitted_wave(410, &levels, &colour, 0.5, tier));
+            .map(|tier| generate_fitted_wave(409, &levels, &colour, 0.5, tier));
         for pcm in &tiers {
             let first = harmonic(pcm, 32, 1);
             assert!((first / harmonic(&tiers[0], 32, 1) - 1.0).abs() < 0.01);
