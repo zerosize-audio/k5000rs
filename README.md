@@ -5,7 +5,7 @@ An emulator of the Kawai K5000W Advanced Additive Synthesizer, written in Rust, 
 Kawai's own OS v4.03 firmware (`STMATE.SYS`) runs unmodified on emulated hardware:
 
 - the **Fujitsu MB91101 (FR30)** 32-bit RISC CPU that runs the OS, MIDI, SysEx, envelopes and patch management;
-- the **Kawai K018-FP** additive ASIC (128 KiB RAM, 256-point Radix-2 IFFT, 64 harmonics × 4-stage envelopes, hardware Morph Mode, 128-band Formant Filter);
+- the **Kawai K018-FP** additive ASIC (128 KiB RAM, 256-point Radix-2 IFFT, 64 harmonics × 4-stage envelopes from partials 1-64 or 65-128, hardware Morph Mode, 128-band Formant Filter);
 - the **Kawai K015-FP (×2)** 32-voice tone generator, two-stage resonant 24 dB/oct DCF, DCA and 16-bit PCM sample ROM reader;
 - the **Panasonic MN19412A (×3)** effects DSPs, which run the microcode the OS uploads over I2C (four effect slots and the reverb), followed by the 7-band LC7527 graphic EQ (bypassable for dry K018/K015 silicon output).
 

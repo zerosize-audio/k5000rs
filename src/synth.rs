@@ -14,6 +14,10 @@ pub const VOICES_PER_CHIP: usize = 32;
 /// 20 MHz FR30 clock against the 44.1 kHz sample clock
 const CPU_CYCLES_PER_SAMPLE: f64 = 20_000_000.0 / 44_100.0;
 pub const NUM_HARMONICS: usize = 64;
+/// Partials 1-64 or 65-128, chosen per source by the patch's harmonic group.
+const NUM_PARTIALS: usize = 2 * NUM_HARMONICS;
+/// K018 register 1: play the high group, partials 65-128.
+const K018_HIGH_GROUP: u16 = 0x4000;
 /// One waveform period. The K018 wave memory has room for 32 voices of two 512-word periods.
 pub const IFFT_SIZE: usize = 512;
 pub const IFFT_HALF: usize = IFFT_SIZE / 2; // half-size real-packed IFFT
@@ -97,6 +101,8 @@ struct IfftTables {
     /// Formant band position = (K018 key/bias index + 12*log2(h)) * ff_band_per_st + ff_band_offset
     ff_band_per_st: f32,
     ff_band_offset: f32,
+    /// Partial number in semitones above the fundamental, `12 * log2(k)`
+    partial_semitones: [f32; NUM_PARTIALS],
     /// Calibration aid: ignore the formant table (all bands at 0 dB)
     ff_flat: bool,
 }
@@ -177,17 +183,19 @@ impl IfftTables {
             dcf_level,
             ff_band_per_st,
             ff_band_offset,
+            partial_semitones: std::array::from_fn(|h| (12.0 * ((h + 1) as f64).log2()) as f32),
             ff_flat,
         }
     }
 
-    /// Compute one waveform period from 64 sine harmonic amplitudes, `sum A_k * sin(2*pi*k*n/N)`,
-    /// using an exact half-size real-packed Radix-2 IFFT.
+    /// Compute one waveform period from 64 sine harmonic amplitudes, `sum A_k * sin(2*pi*k*n/N)`
+    /// from partial `first + 1` up, using an exact half-size real-packed Radix-2 IFFT.
     #[inline]
     fn synthesize_frame(
         &self,
         amps: &[f32; NUM_HARMONICS],
         max_h: usize,
+        first: usize,
         out: &mut [f32; IFFT_SIZE],
     ) {
         let mut re = [0.0f32; IFFT_HALF];
@@ -196,23 +204,23 @@ impl IfftTables {
         let lim = max_h.min(NUM_HARMONICS);
         // Pack the purely imaginary conjugate-symmetric N-point spectrum into H = N/2 complex Z[k]:
         //   Z[k] = (X[k] + X[k+H]) + i * (X[k] - X[k+H]) * exp(+i * 2*pi*k/N)
-        // Only k in 1..=lim and k in (H-lim)..H are non-zero, and with H > 128 they never overlap.
-        for k in 1..=lim {
-            let a = amps[k - 1];
+        // Only the partials' bins and their mirrors are non-zero; partial 128 is its own mirror.
+        for (h, &a) in amps[..lim].iter().enumerate() {
+            let k = first + h + 1;
             if a <= 1e-6 {
                 continue;
             }
             let half = a * 0.5;
             // Low bin k: u = -half, v = 0 -> u+v = -half, u-v = -half
             let br_lo = self.bitrev[k] as usize;
-            re[br_lo] = half * self.pack_cos[k];
-            im[br_lo] = -half + half * self.pack_sin[k];
+            re[br_lo] += half * self.pack_cos[k];
+            im[br_lo] += -half + half * self.pack_sin[k];
 
             // Mirror bin k2 = H - k: u = 0, v = +half -> u+v = +half, u-v = -half
             let k2 = IFFT_HALF - k;
             let br_hi = self.bitrev[k2] as usize;
-            re[br_hi] = half * self.pack_cos[k2];
-            im[br_hi] = half + half * self.pack_sin[k2];
+            re[br_hi] += half * self.pack_cos[k2];
+            im[br_hi] += half + half * self.pack_sin[k2];
         }
 
         // In-place Radix-2 Cooley-Tukey IFFT
@@ -265,19 +273,6 @@ fn read_wave(frame: &[f32; IFFT_SIZE], phase: f64) -> f32 {
     let (a, b) = (frame[i & IFFT_MASK], frame[(i + 1) & IFFT_MASK]);
     a + (b - a) * (phase - i as f64) as f32
 }
-
-/// Precomputed `12.0 * log2(h + 1)` for h = 0..63 (eliminates runtime `log2()` in K018 Formant Filter).
-#[allow(clippy::excessive_precision)]
-const HARM_SEMITONES: [f32; NUM_HARMONICS] = [
-    0.000000, 12.000000, 19.019550, 24.000000, 27.863137, 31.019550, 33.688259, 36.000000,
-    38.039100, 39.863137, 41.513179, 43.019550, 44.405277, 45.688259, 46.882687, 48.000000,
-    49.049554, 50.039100, 50.975130, 51.863137, 52.707809, 53.513179, 54.282743, 55.019550,
-    55.726274, 56.405277, 57.058650, 57.688259, 58.295772, 58.882687, 59.450356, 60.000000,
-    60.532729, 61.049554, 61.551396, 62.039100, 62.513440, 62.975130, 63.424827, 63.863137,
-    64.290624, 64.707809, 65.115178, 65.513179, 65.902237, 66.282743, 66.655066, 67.019550,
-    67.376518, 67.726274, 68.069104, 68.405277, 68.735046, 69.058650, 69.376316, 69.688259,
-    69.994680, 70.295772, 70.591716, 70.882687, 71.168851, 71.450356, 71.727359, 72.000000,
-];
 
 /// K018 envelope time base: one chip frame is 512 samples at 44.1 kHz. The OS period tables
 /// 0x199A7C (2.0004 ms ticks) / 0x199B7C (chip frames) = 5.82 for every speed, i.e. 11.6 ms.
@@ -472,6 +467,8 @@ pub struct AdditiveVoice {
     pub harm_loop: [HarmLoop; NUM_HARMONICS],
     pub harm_norm_scale: f32,
     pub max_active_harm: usize,
+    /// Partials below this source's first one: 0, or 64 for the high group
+    pub harm_first: usize,
     pub last_ff_bias: f32,
     pub last_ifft_freq_hz: f64,
     pub env_settled: bool,
@@ -575,6 +572,7 @@ impl Default for AdditiveVoice {
             harm_base: [0.0; NUM_HARMONICS],
             harm_norm_scale: 1.0,
             max_active_harm: 0,
+            harm_first: 0,
             last_ff_bias: -999.0,
             last_ifft_freq_hz: 0.0,
             env_settled: false,
@@ -1158,6 +1156,11 @@ impl AdditiveVoice {
         }
 
         self.max_active_harm = max_h;
+        self.harm_first = if self.k018_regs[1] & K018_HIGH_GROUP != 0 {
+            NUM_HARMONICS
+        } else {
+            0
+        };
         // No per-voice loudness normalisation: the hardware sums harmonics at their absolute
         // levels, so sparse spectra are quieter than dense ones and source balance is kept.
         self.harm_norm_scale = ifft.sum_scale;
@@ -1215,14 +1218,15 @@ impl AdditiveVoice {
         let nyquist = (sr as f64) * 0.44;
         let scale = self.harm_norm_scale;
         let max_h = self.max_active_harm;
+        let first = self.harm_first;
 
         let mut shaped = [0.0f32; NUM_HARMONICS];
         let mut active_h = 0usize;
         let mut all_settled = true;
 
-        for h in 0..max_h {
+        for (h, slot) in shaped.iter_mut().enumerate().take(max_h) {
             // Exact frequency-domain brick-wall bandlimiting before IFFT -> ZERO aliasing!
-            let h_freq = self.freq_hz * ((h + 1) as f64);
+            let h_freq = self.freq_hz * ((first + h + 1) as f64);
             if h_freq >= nyquist {
                 break;
             }
@@ -1246,7 +1250,8 @@ impl AdditiveVoice {
             self.harm_raw[h] = next;
 
             // Apply K018-FP 128-Band Formant Filter (1 band per semitone, precomputed log2 table!)
-            let band_f = (ff_bias + HARM_SEMITONES[h]) * ifft.ff_band_per_st + ifft.ff_band_offset;
+            let band_f = (ff_bias + ifft.partial_semitones[first + h]) * ifft.ff_band_per_st
+                + ifft.ff_band_offset;
             // Below band 0 the first band holds; above band 127 the harmonic is cut. Recordings of
             // Power Bass and Plastic show the resulting fixed-frequency band limit.
             let ff_gain = if band_f >= 128.0 {
@@ -1263,7 +1268,7 @@ impl AdditiveVoice {
 
             let amp = next * self.harm_base[h] * ff_gain * scale;
             if amp > 1e-6 {
-                shaped[h] = amp;
+                *slot = amp;
                 active_h = h + 1;
             }
         }
@@ -1272,7 +1277,7 @@ impl AdditiveVoice {
         self.dbg_shaped = shaped;
 
         if active_h > 0 {
-            ifft.synthesize_frame(&shaped, active_h, &mut self.frame_curr);
+            ifft.synthesize_frame(&shaped, active_h, first, &mut self.frame_curr);
             // The chip sums the harmonics in fixed point and saturates.
             let limit = ifft.clip_level * scale;
             for s in &mut self.frame_curr {
@@ -1869,33 +1874,31 @@ mod tests {
     #[test]
     fn real_packed_ifft_matches_direct_sine_sum() {
         let ifft = IfftTables::new(44_100.0);
-        let mut amps = [0.0f32; NUM_HARMONICS];
-        for (h, slot) in amps.iter_mut().enumerate() {
-            // Mix odd, even, fundamental, and Nyquist-edge harmonic 64!
-            *slot = if h == 0 || h == 63 || h % 3 == 0 {
+        // Odd, even, first and last partial of the group
+        let amps: [f32; NUM_HARMONICS] = std::array::from_fn(|h| {
+            if h == 63 || h % 3 == 0 {
                 0.7 / ((h + 1) as f32).sqrt()
             } else {
                 0.0
-            };
-        }
-        let mut out = [0.0f32; IFFT_SIZE];
-        ifft.synthesize_frame(&amps, NUM_HARMONICS, &mut out);
-
-        let mut max_err = 0.0f32;
-        for (n, &sample) in out.iter().enumerate() {
-            let mut exact = 0.0f64;
-            for (h, &amp) in amps.iter().enumerate() {
-                let k = (h + 1) as f64;
-                exact += (amp as f64)
-                    * (std::f64::consts::TAU * k * (n as f64) / (IFFT_SIZE as f64)).sin();
             }
-            let err = (sample - exact as f32).abs();
-            max_err = max_err.max(err);
+        });
+        for first in [0, NUM_HARMONICS] {
+            let mut out = [0.0f32; IFFT_SIZE];
+            ifft.synthesize_frame(&amps, NUM_HARMONICS, first, &mut out);
+            for (n, &sample) in out.iter().enumerate() {
+                let exact: f64 = amps
+                    .iter()
+                    .enumerate()
+                    .map(|(h, &amp)| {
+                        let k = (first + h + 1) as f64;
+                        let turn = k * n as f64 / IFFT_SIZE as f64;
+                        f64::from(amp) * (std::f64::consts::TAU * turn).sin()
+                    })
+                    .sum();
+                let err = (f64::from(sample) - exact).abs();
+                assert!(err < 1e-4, "group from {first}, sample {n}: off by {err}");
+            }
         }
-        assert!(
-            max_err < 1e-4,
-            "real-packed IFFT diverged from direct sine sum: max_err={max_err}"
-        );
     }
 
     #[test]
@@ -2226,6 +2229,10 @@ mod tests {
         assert!((base(0x3F40, 0x00FE) - 64.0 / 127.0).abs() < 1e-6);
         assert!((base(0x377F, 0x00FE) - 0.5).abs() < 1e-6); // 8 gain steps = 6 dB
         assert!((base(0x3F7F, 0x00EE) - 0.5).abs() < 1e-6); // 8 key-scale steps = 6 dB
+        assert_eq!(voice.harm_first, 0);
+        voice.k018_regs[1] = 0x3F7F | K018_HIGH_GROUP;
+        voice.load_k018_state(&ram, 44_100.0, &synth.ifft);
+        assert_eq!(voice.harm_first, 64);
 
         // Live pitch shift (>0.5%) must invalidate env_settled so Nyquist bandlimiting updates
         voice.env_settled = true;
