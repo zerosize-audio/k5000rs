@@ -41,8 +41,12 @@ const K018_CLIP_LEVEL: f32 = 1.4;
 /// additive patches fit best at 4.95 (4.4: +0.17 dB, 5.4: +0.21 dB, best exponential law: +0.05 dB),
 /// i.e. 20 kHz for code 255.
 const DCF_HZ_PER_UNIT: f32 = 4.95;
-/// Per-sample smoothing of the K015 volume when it rises, or when the OS takes the voice over.
+/// Per-sample smoothing of the K015 volume when the OS takes the voice over.
 const DCA_SLEW: f32 = 0.015;
+/// Per-sample smoothing of the K015 volume when it rises. Measured: the fastest quarter of the hits in
+/// 13 factory presets made of sampled waves rise from -14 to -3 dB in 2.0 ms (200 Hz to 2 kHz); this
+/// gives 2.2 ms, and 0.015 gave 3.5 ms. Faster values fit about as well.
+const DCA_RISE: f32 = 1.0 / 16.0;
 /// Per-sample smoothing when the volume code drops. Measured: over 258 note ends in the recordings of the
 /// factory presets, the fastest 2 % take 13.9 ms to fall from -6 to -26 dB; this gives 14.9 ms.
 const DCA_FALL: f32 = 1.0 / 256.0;
@@ -1740,7 +1744,7 @@ impl K5000Synth {
                         let filt = stage2.process(stage1.process(raw_sample));
 
                         // K015-FP DCA & stereo pan (or AM modulator tap)
-                        dca += (dca_tgt - dca) * if dca_tgt < dca { dca_fall } else { DCA_SLEW };
+                        dca += (dca_tgt - dca) * if dca_tgt < dca { dca_fall } else { DCA_RISE };
                         let s = filt * dca;
                         if is_am_mod_role {
                             if is_am_mod_active {
@@ -1799,7 +1803,7 @@ impl K5000Synth {
 
                         let filt = stage2.process(stage1.process(raw_sample));
 
-                        dca += (dca_tgt - dca) * if dca_tgt < dca { dca_fall } else { DCA_SLEW };
+                        dca += (dca_tgt - dca) * if dca_tgt < dca { dca_fall } else { DCA_RISE };
                         let s = filt * dca;
                         if is_am_mod_role {
                             if is_am_mod_active {
