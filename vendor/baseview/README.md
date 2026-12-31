@@ -41,3 +41,8 @@ dual licensed as above, without any additional terms or conditions.
 ## Local patch: a file dialog that opens inside a frame
 
 This is `RustAudio/baseview` at `9a0b42c09d712777b2edb4c5e0cb6baf21e988f0`, without its examples. On macOS, a window event that arrives while the handler is borrowed waits until that borrow ends, and a frame that arrives then is skipped (`src/macos/window.rs`, `trigger_event` and `trigger_frame`). Before, both panicked with `RefCell already borrowed`, which ended the host: when something runs the run loop inside a frame, the editor's file dialog opens there and takes the focus from the window. eight-rs and VXT have the same guard.
+
+## Local patch: keyboard focus on X11
+
+`Window::has_focus` and `Window::focus` call `zerosize-x11` from the UI kit (`src/x11/window.rs`).
+Upstream leaves them `unimplemented!()`, so opening a text field on Linux panicked.

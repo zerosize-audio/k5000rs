@@ -1282,12 +1282,12 @@ impl Gui {
             let lbl_hit = Rect::from_center_size(pos2(cx_b, eq_r.min.y + 15.0), vec2(56.0, 22.0));
             let resp = cx.ui.interact(
                 bar_hit,
-                egui::Id::new(("geq-b", b)),
+                egui::Id::unique(("geq-b", b)),
                 Sense::click_and_drag(),
             );
-            let lbl_resp = cx
-                .ui
-                .interact(lbl_hit, egui::Id::new(("geq-lbl", b)), Sense::click());
+            let lbl_resp =
+                cx.ui
+                    .interact(lbl_hit, egui::Id::unique(("geq-lbl", b)), Sense::click());
             let raw = self.patch.fx.geq[b] as i32;
             let ref_raw = self.reference.fx.geq[b];
             let db = 2 * (raw - 64); // -12..+12, as on the K5000's display
@@ -1344,7 +1344,7 @@ impl Gui {
                     self.set_geq(b, next);
                 }
             } else if resp.hovered() || lbl_resp.hovered() {
-                let sc = cx.ui.input(|i| i.raw_scroll_delta.y);
+                let sc = super::wheel(cx.ui);
                 if sc.abs() > 0.5 {
                     let next = (raw + if sc > 0.0 { 1 } else { -1 }).clamp(58, 70) as u8;
                     self.set_geq(b, next);
@@ -1353,7 +1353,7 @@ impl Gui {
 
             let open_raw = before.or_else(|| lbl_resp.double_clicked().then_some(raw));
             let open = open_raw.map(|v| format!("{:+}dB", 2 * (v - 64)));
-            if let Some(next_v) = cx.entry(egui::Id::new(("geq-entry", b)), open, lbl_hit, |t| {
+            if let Some(next_v) = cx.entry(egui::Id::unique(("geq-entry", b)), open, lbl_hit, |t| {
                 parse_label_range(58, 70, t, |v| format!("{:+}dB", 2 * (v - 64)))
             }) {
                 self.set_geq(b, next_v as u8);

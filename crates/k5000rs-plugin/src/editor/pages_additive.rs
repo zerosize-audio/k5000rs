@@ -147,7 +147,7 @@ impl Gui {
         let bar_w = inner.width() / 64.0;
         let resp = cx.ui.interact(
             inner,
-            egui::Id::new("harm-drawpad"),
+            egui::Id::unique("harm-drawpad"),
             Sense::click_and_drag(),
         );
 
@@ -772,9 +772,11 @@ impl Gui {
 
         let inner = plot.shrink2(vec2(10.0, 10.0));
         let band_w = inner.width() / 128.0;
-        let resp = cx
-            .ui
-            .interact(inner, egui::Id::new("ff-drawpad"), Sense::click_and_drag());
+        let resp = cx.ui.interact(
+            inner,
+            egui::Id::unique("ff-drawpad"),
+            Sense::click_and_drag(),
+        );
 
         if resp.clicked() || resp.dragged() {
             if let Some(p) = resp.interact_pointer_pos() {

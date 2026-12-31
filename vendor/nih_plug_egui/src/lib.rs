@@ -19,7 +19,7 @@ compile_error!("There's currently no software rendering support for egui");
 
 /// Re-export for convenience.
 pub use egui_baseview::egui;
-pub use egui_baseview::{next_repaint, restated_pointer, PointerHold};
+pub use egui_baseview::next_repaint;
 #[cfg(feature = "opengl")]
 pub use egui_baseview::egui_glow;
 
@@ -46,7 +46,7 @@ pub fn create_egui_editor<T, B, U>(
 where
     T: 'static + Send + Sync,
     B: Fn(&Context, &mut T) + 'static + Send + Sync,
-    U: Fn(&Context, &ParamSetter, &mut T) + 'static + Send + Sync,
+    U: Fn(&mut egui::Ui, &ParamSetter, &mut T) + 'static + Send + Sync,
 {
     Some(Box::new(editor::EguiEditor {
         egui_state,
