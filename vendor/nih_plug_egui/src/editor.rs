@@ -7,7 +7,7 @@ use baseview::gl::GlConfig;
 use baseview::PhySize;
 use baseview::{Size, WindowHandle, WindowOpenOptions, WindowScalePolicy};
 use crossbeam::atomic::AtomicCell;
-use egui_baseview::egui::{Context, Event as EguiEvent, Key as EguiKey, Modifiers as EguiModifiers};
+use egui_baseview::egui::{Context, Event as EguiEvent, Key as EguiKey, Modifiers as EguiModifiers, Ui};
 use egui_baseview::{EguiWindow, KeyboardBridge};
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use parking_lot::RwLock;
@@ -24,7 +24,7 @@ pub(crate) struct EguiEditor<T> {
     /// The user's build function. Applied once at the start of the application.
     pub(crate) build: Arc<dyn Fn(&Context, &mut T) + 'static + Send + Sync>,
     /// The user's update function.
-    pub(crate) update: Arc<dyn Fn(&Context, &ParamSetter, &mut T) + 'static + Send + Sync>,
+    pub(crate) update: Arc<dyn Fn(&mut Ui, &ParamSetter, &mut T) + 'static + Send + Sync>,
 
     /// The scaling factor reported by the host, if any. On macOS this will never be set and we
     /// should use the system scaling factor instead.
@@ -108,7 +108,8 @@ where
             Some(self.keyboard_bridge.clone()),
             state,
             move |egui_ctx, _queue, state| build(egui_ctx, &mut state.write()),
-            move |egui_ctx, queue, state| {
+            move |ui, queue, state| {
+                let egui_ctx = &ui.ctx().clone();
                 let setter = ParamSetter::new(context.as_ref());
 
                 // If the window was requested to resize
@@ -122,10 +123,11 @@ where
                         let ppp = egui_ctx.pixels_per_point() / egui_ctx.zoom_factor();
                         let physical = |logical: u32| (logical as f32 * ppp).round() as u32;
                         queue.resize(PhySize::new(physical(new_size.0), physical(new_size.1)));
-                        egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                            new_size.0 as f32,
-                            new_size.1 as f32,
-                        )));
+                        // egui counts the inner size in zoomed points.
+                        egui_ctx.send_viewport_cmd(ViewportCommand::InnerSize(
+                            Vec2::new(new_size.0 as f32, new_size.1 as f32)
+                                / egui_ctx.zoom_factor(),
+                        ));
 
                         // Update the state
                         egui_state.size.store(new_size);
@@ -135,7 +137,7 @@ where
 
                 // Let the editor's own `update` callback schedule repaints (continuous when
                 // 3D animation is active, throttled otherwise).
-                (update)(egui_ctx, &setter, &mut state.write());
+                (update)(ui, &setter, &mut state.write());
             },
         );
 

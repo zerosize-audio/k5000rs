@@ -190,7 +190,7 @@ impl Gui {
             egui::TextEdit::singleline(&mut self.rom_search)
                 .hint_text("Search wave # or name...")
                 .font(egui::FontId::monospace(12.5))
-                .vertical_align(egui::Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 .min_size(search_r.size())
                 .margin(egui::Margin::symmetric(8, 0)),
         );
@@ -236,7 +236,7 @@ impl Gui {
             .ui
             .interact(
                 Rect::from_min_size(pos2(pr.min.x - 8.0, pr.min.y - 8.0), vec2(40.0, 30.0)),
-                egui::Id::new("rom-pg-l"),
+                egui::Id::unique("rom-pg-l"),
                 Sense::click(),
             )
             .clicked()
@@ -247,7 +247,7 @@ impl Gui {
             .ui
             .interact(
                 Rect::from_min_size(pos2(pr.max.x - 32.0, pr.min.y - 8.0), vec2(40.0, 30.0)),
-                egui::Id::new("rom-pg-r"),
+                egui::Id::unique("rom-pg-r"),
                 Sense::click(),
             )
             .clicked()
@@ -267,7 +267,7 @@ impl Gui {
             let row_r = Rect::from_min_size(pos2(48.0, y0), vec2(720.0, 38.0));
             let resp = cx
                 .ui
-                .interact(row_r, egui::Id::new(("rom-row", w)), Sense::click());
+                .interact(row_r, egui::Id::unique(("rom-row", w)), Sense::click());
             let is_sel = self.rom_selected_slot == w;
             let custom_path = settings.custom_wav_slots.get(&w);
 

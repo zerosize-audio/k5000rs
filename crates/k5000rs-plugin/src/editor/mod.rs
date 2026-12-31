@@ -212,31 +212,14 @@ pub(crate) enum PickKind {
     ExportRomDir,
 }
 
-pub(crate) type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
+pub(crate) type PickFuture =
+    Pin<Box<dyn Future<Output = Option<zerosize_dialog::FileHandle>> + Send>>;
 
-#[cfg(target_os = "macos")]
+/// `zerosize-dialog` opens the dialog from the main queue on macOS, after the frame.
 pub(crate) fn open_dialog(
     slot: &Arc<Mutex<Option<(PickKind, PickFuture)>>>,
     kind: PickKind,
-    make: impl FnOnce() -> PickFuture + Send + 'static,
-) {
-    let slot = Arc::clone(slot);
-    // On macOS, `rfd::AsyncFileDialog::pick_file()` / `pick_folder()` / `save_file()` MUST be
-    // called eagerly on the main queue AFTER baseview's `on_frame` returns (dropping its
-    // RefCell borrow). Otherwise opening the NSOpenPanel inside `poll_pick` synchronously triggers
-    // `-[NSWindow resignKeyWindow]` -> `baseview::macos::view::handle_notification` -> RefCell
-    // re-entrancy panic (SIGABRT). Never wrap `pick_file()` in a lazy `async {}` block!
-    dispatch2::DispatchQueue::main().exec_async(move || {
-        let future = make();
-        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((kind, future));
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn open_dialog(
-    slot: &Arc<Mutex<Option<(PickKind, PickFuture)>>>,
-    kind: PickKind,
-    make: impl FnOnce() -> PickFuture + Send + 'static,
+    make: impl FnOnce() -> PickFuture,
 ) {
     *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((kind, make()));
 }
@@ -1006,7 +989,9 @@ impl Gui {
                 || i.pointer.any_pressed()
                 || i.pointer.any_released()
                 || i.pointer.delta().length_sq() > 0.0
-                || i.raw_scroll_delta.length_sq() > 0.0
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
                 || !i.keys_down.is_empty();
             (i.pointer.hover_pos(), active)
         });
@@ -1022,7 +1007,8 @@ impl Gui {
             .is_some_and(|t| now.saturating_duration_since(t) < INTERACTION_HIGH_FPS_WINDOW)
     }
 
-    pub(crate) fn frame(&mut self, ctx: &egui::Context, setter: Option<&ParamSetter>) {
+    pub(crate) fn frame(&mut self, ui: &mut egui::Ui, setter: Option<&ParamSetter>) {
+        let ctx = &ui.ctx().clone();
         let prev_page = self.page;
         let prev_src = self.src;
         let prev_prog = self.prog_sel;
@@ -1038,7 +1024,7 @@ impl Gui {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(SKIN.ground))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 // `zerosize-ui` faceplate fills ground, steps + renders the 3D K5000R Backdrop,
                 // schedules ambient repaints, and draws the 1 px architectural faceplate frame.
                 let _plate =
@@ -1214,17 +1200,49 @@ impl Gui {
     }
 }
 
+// --------------------------------------------------------------------------- Mouse wheel
+
+/// How far the wheel turned this frame, in points (up is positive). A control steps once by its
+/// sign. egui only offers the wheel smoothed over several frames, which would count one notch many
+/// times, so this reads the events themselves, as the kit's own controls do.
+pub(crate) fn wheel(ui: &egui::Ui) -> f32 {
+    let options = ui.ctx().options(|o| o.input_options);
+    ui.input_mut(|i| {
+        i.smooth_scroll_delta.y = 0.0;
+        let page = i.viewport_rect().height();
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                // Shift turns the wheel sideways, as it does in egui.
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    phase: egui::TouchPhase::Move,
+                    modifiers,
+                    ..
+                } if !modifiers.matches_any(options.horizontal_scroll_modifier) => {
+                    Some(match unit {
+                        egui::MouseWheelUnit::Point => delta.y,
+                        egui::MouseWheelUnit::Line => delta.y * options.line_scroll_speed,
+                        egui::MouseWheelUnit::Page => delta.y * page,
+                    })
+                }
+                _ => None,
+            })
+            .sum()
+    })
+}
+
 // --------------------------------------------------------------------------- Background & Setup (`zerosize-ui`)
 
 pub fn setup_context(ctx: &egui::Context) {
-    scale::configure(ctx);
     zerosize_ui::install(ctx, Skin::SILVER);
 }
 
 // --------------------------------------------------------------------------- Typed Value Entry (`zerosize_ui::entry`)
 
 pub(crate) fn has_inline_edit(ctx: &egui::Context) -> bool {
-    ctx.wants_keyboard_input()
+    ctx.egui_wants_keyboard_input()
 }
 
 pub(crate) fn clear_inline_edit(ctx: &egui::Context) {
@@ -1900,13 +1918,13 @@ impl Cx<'_> {
 
         let lr = self
             .ui
-            .interact(left_r, egui::Id::new((id, "l")), Sense::click());
+            .interact(left_r, egui::Id::unique((id, "l")), Sense::click());
         let rr = self
             .ui
-            .interact(right_r, egui::Id::new((id, "r")), Sense::click());
+            .interact(right_r, egui::Id::unique((id, "r")), Sense::click());
         let mr = self
             .ui
-            .interact(mid_r, egui::Id::new((id, "m")), Sense::click());
+            .interact(mid_r, egui::Id::unique((id, "m")), Sense::click());
 
         self.text(
             left_r.center(),
@@ -1938,7 +1956,7 @@ impl Cx<'_> {
 
         // Shared Foreground typed-value entry on double-click
         let open = mr.double_clicked().then(|| value_text.to_string());
-        if let Some(typed_v) = self.entry(egui::Id::new((id, "entry")), open, mid_r, read) {
+        if let Some(typed_v) = self.entry(egui::Id::unique((id, "entry")), open, mid_r, read) {
             return (typed_v != value).then_some(typed_v);
         }
 
@@ -1953,7 +1971,7 @@ impl Cx<'_> {
         } else if rr.clicked() {
             next = (value + 1).clamp(min, max);
         } else if mr.hovered() {
-            let sc = self.ui.input(|i| i.raw_scroll_delta.y);
+            let sc = wheel(self.ui);
             if sc.abs() > 0.5 {
                 next = (value + if sc > 0.0 { 1 } else { -1 }).clamp(min, max);
             }
@@ -2031,9 +2049,8 @@ pub fn create(params: Arc<K5000Params>, shared: Arc<Shared>) -> Option<Box<dyn E
         |ctx, gui| {
             gui.bg3d.reset_gl_context();
             setup_context(ctx);
-            scale::apply_zoom(ctx, &gui.params.editor_state);
         },
-        |ctx, setter, gui| gui.frame(ctx, Some(setter)),
+        |ui, setter, gui| gui.frame(ui, Some(setter)),
     )
 }
 
@@ -2075,7 +2092,7 @@ pub mod snapshot {
             events: Vec<egui::Event>,
         ) -> egui::FullOutput {
             let size = self.gui.params.editor_state.size();
-            let zoom = (size.0 as f32 / W).min(size.1 as f32 / H).max(0.25);
+            let zoom = zerosize_ui::window::current_scale(size, crate::params::DESIGN_SIZE);
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     Pos2::ZERO,
@@ -2095,8 +2112,8 @@ pub mod snapshot {
                 .collect(),
                 ..Default::default()
             };
-            self.ctx.run(raw, |c| {
-                self.gui.frame(c, None);
+            self.ctx.run_ui(raw, |ui| {
+                self.gui.frame(ui, None);
             })
         }
 
@@ -2264,15 +2281,16 @@ mod tests {
                    step_v: &mut i32,
                    slider_v: &mut f32| {
             *t += 0.02;
+            let mut events = events;
+            events.insert(0, egui::Event::ModifiersChanged(mods));
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
                 time: Some(*t),
-                modifiers: mods,
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(raw, |c| {
-                egui::CentralPanel::default().show(c, |ui| {
+            ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let mut cx = Cx { ui, setter: None };
                     if let Some(v) = cx.dial(
                         dial_c, 44.0, "CUTOFF", None, *dial_v, 0, 127, 105, false, None, "t-dial",
@@ -2297,7 +2315,8 @@ mod tests {
                             ui.add(zerosize_ui::AmountSlider::new(slider_v).track(140.0));
                         });
                 });
-            });
+            })
+            .drop_without_applying_deltas();
         };
 
         let press = |pos: Pos2, pressed: bool, mods: egui::Modifiers| egui::Event::PointerButton {

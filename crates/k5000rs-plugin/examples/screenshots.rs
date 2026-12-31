@@ -214,7 +214,7 @@ mod macos_screenshots {
             pub fn paint_and_read(
                 &mut self,
                 prims: &[ClippedPrimitive],
-                delta: &egui::TexturesDelta,
+                delta: &mut egui::TexturesDelta,
                 ppp: f32,
             ) -> Vec<u8> {
                 unsafe {
@@ -300,14 +300,14 @@ mod macos_screenshots {
         // Run 3 warm-up frames so layout, font atlas & egui zoom settle completely
         let mut final_out = None;
         for i in 0..3 {
-            let out = snap.run_frame(time_s + i as f64 * 0.016, NATIVE_PPP);
+            let mut out = snap.run_frame(time_s + i as f64 * 0.016, NATIVE_PPP);
             let prims = snap.ctx().tessellate(out.shapes, out.pixels_per_point);
             if i == 2 {
-                let rgba = gl.paint_and_read(&prims, &out.textures_delta, out.pixels_per_point);
+                let rgba = gl.paint_and_read(&prims, &mut out.textures_delta, out.pixels_per_point);
                 final_out = Some(rgba);
             } else {
                 // Still upload textures/delta on warmup frames
-                let _ = gl.paint_and_read(&prims, &out.textures_delta, out.pixels_per_point);
+                let _ = gl.paint_and_read(&prims, &mut out.textures_delta, out.pixels_per_point);
             }
         }
         let w = (EDITOR_SIZE.0 as f32 * NATIVE_PPP) as u32;
@@ -470,9 +470,9 @@ mod macos_screenshots {
             let last = frames.len() - 1;
             for (i, evs) in frames.into_iter().enumerate() {
                 t += 0.04;
-                let out = snap.run_frame_events(t, NATIVE_PPP, evs);
+                let mut out = snap.run_frame_events(t, NATIVE_PPP, evs);
                 let prims = snap.ctx().tessellate(out.shapes, out.pixels_per_point);
-                let rgba = gl.paint_and_read(&prims, &out.textures_delta, out.pixels_per_point);
+                let rgba = gl.paint_and_read(&prims, &mut out.textures_delta, out.pixels_per_point);
                 if i == last {
                     final_out = Some(rgba);
                 }

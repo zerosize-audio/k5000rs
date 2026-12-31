@@ -699,14 +699,14 @@ impl Gui {
         );
         if cx
             .ui
-            .interact(l_hit, egui::Id::new("prog-pg-l"), Sense::click())
+            .interact(l_hit, egui::Id::unique("prog-pg-l"), Sense::click())
             .clicked()
         {
             self.prog_page = (self.prog_page + total_pages - 1) % total_pages;
         }
         if cx
             .ui
-            .interact(r_hit, egui::Id::new("prog-pg-r"), Sense::click())
+            .interact(r_hit, egui::Id::unique("prog-pg-r"), Sense::click())
             .clicked()
         {
             self.prog_page = (self.prog_page + 1) % total_pages;
@@ -736,7 +736,7 @@ impl Gui {
             let cell = Rect::from_min_size(pos2(x0, y0), vec2(360.0, 44.0));
             let resp = cx.ui.interact(
                 cell,
-                egui::Id::new(("prog-row", self.showing_imported_bank, idx)),
+                egui::Id::unique(("prog-row", self.showing_imported_bank, idx)),
                 Sense::click(),
             );
             let is_sel = self.prog_sel == idx;
@@ -958,10 +958,10 @@ impl Gui {
             let resp = cx.ui.put(
                 edit_r,
                 egui::TextEdit::singleline(editing)
-                    .id(egui::Id::new("prog-ren-input"))
+                    .id(egui::Id::unique("prog-ren-input"))
                     .char_limit(8)
                     .font(egui::FontId::monospace(15.0))
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .min_size(edit_r.size())
                     .margin(egui::Margin::symmetric(8, 0)),
             );
@@ -1570,7 +1570,7 @@ impl Gui {
             let active_s = i == s;
             let r = cx
                 .ui
-                .interact(rect, egui::Id::new(("src-card", i)), Sense::click());
+                .interact(rect, egui::Id::unique(("src-card", i)), Sense::click());
             if active_s {
                 cx.painter()
                     .rect_filled(rect, CornerRadius::same(4), black_alpha(0.06));
@@ -1736,11 +1736,15 @@ impl Gui {
             pos2(120.0, HEADER + 60.0),
             pos2(W - 120.0, TAB_BAR_Y - 24.0),
         );
-        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wave-picker-fg"));
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("wave-picker-fg"));
         let mut ui = cx
             .ui
             .new_child(egui::UiBuilder::new().layer_id(layer).max_rect(full));
-        let backdrop = ui.interact(full, egui::Id::new("wave-picker-backdrop"), Sense::click());
+        let backdrop = ui.interact(
+            full,
+            egui::Id::unique("wave-picker-backdrop"),
+            Sense::click(),
+        );
         ui.painter().rect_filled(full, 0.0, black_alpha(0.22));
         if backdrop.clicked() {
             if let Some(p) = backdrop.interact_pointer_pos() {
@@ -1750,7 +1754,7 @@ impl Gui {
                 }
             }
         }
-        let _ = ui.interact(panel, egui::Id::new("wave-picker-bg"), Sense::click());
+        let _ = ui.interact(panel, egui::Id::unique("wave-picker-bg"), Sense::click());
         ui.painter().rect(
             panel,
             CornerRadius::same(6),
@@ -1789,7 +1793,7 @@ impl Gui {
             egui::TextEdit::singleline(&mut self.wave_search)
                 .hint_text("Filter wave name (e.g. Saw, Texture, PWM, Bass)...")
                 .font(egui::FontId::monospace(13.0))
-                .vertical_align(egui::Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 .min_size(search_r.size())
                 .margin(egui::Margin::symmetric(8, 0)),
         );
@@ -1811,7 +1815,7 @@ impl Gui {
         );
         let mut picked_wave = None;
         fg.ui
-            .allocate_new_ui(egui::UiBuilder::new().max_rect(scroll_r), |sui| {
+            .scope_builder(egui::UiBuilder::new().max_rect(scroll_r), |sui| {
                 egui::ScrollArea::vertical().show(sui, |sui| {
                     let cols = 4usize;
                     let col_w = (scroll_r.width() - 24.0) / cols as f32;
