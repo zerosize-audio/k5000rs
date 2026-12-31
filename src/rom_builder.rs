@@ -465,7 +465,7 @@ const BEEF_LOOP: usize = 395;
 /// harmonic keeps its level across the keyboard zones. The pad loops (#392..#398) are layered
 /// recordings on the hardware: seven voices, each one loop cycle apart, and a little noise. Beef
 /// Loop (#396) is one voice: its partials stay close to the note in a CREATURZ recording.
-/// #393 lies about 20 cents sharp from C6 up, as single notes of a K5000S recording show; the
+/// #393 lies about 20 cents sharp from C5 up, as single notes of two K5000S recordings show; the
 /// other pad loop in recordings with visible keys, #392, is centred on the note.
 fn generate_fitted_wave(
     idx: usize,
@@ -479,7 +479,7 @@ fn generate_fitted_wave(
         // One cycle more or less in the loop is 6.8 cents.
         let cycles = match (idx, mip_tier) {
             (BEEF_LOOP, _) => 256..=256,
-            (BREATHY_LOOP, TIER_C6 | TIER_C7) => 256..=262,
+            (BREATHY_LOOP, TIER_C5 | TIER_C6 | TIER_C7) => 256..=262,
             _ => 253..=259,
         };
         let gain = (1.605f32 / cycles.clone().count() as f32).sqrt();
