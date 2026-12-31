@@ -507,7 +507,7 @@ fn generate_fitted_wave(
             .collect();
         low_peak_phases(&powers)
     });
-    for (cycles, gain) in voices {
+    for (voice, (cycles, gain)) in voices.into_iter().enumerate() {
         for (h, &level) in (1usize..).zip(levels) {
             let phase = std::f64::consts::PI * f64::from(rng.next_f32());
             let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
@@ -515,7 +515,11 @@ fn generate_fitted_wave(
             let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
             let coloured = amp * 10f32.powf(shape / 20.0);
             add_sine(&mut plain, amp, 16.0 * omega, phase);
-            let phase = phases.as_ref().map_or(phase, |low_peak| low_peak[h - 1]);
+            let phase = match (&phases, MMBASS_BEATS.get(h - 1)) {
+                (Some(low_peak), _) => low_peak[h - 1],
+                (None, Some(&beat)) if idx == MMBASS_LOOP => beat_phase(beat, voice),
+                _ => phase,
+            };
             add_sine(&mut full, coloured, 16.0 * omega, phase);
             if h <= kept {
                 let bright = texture.is_some() && h > 5;
@@ -785,6 +789,25 @@ const DIGI_EP_CYCLE: usize = 400;
 /// wave louder, which fits that recording better.
 const PULSE_C5: [i8; 16] = [0, 4, 7, 7, -4, 0, 1, 8, 6, 3, 7, 7, 7, 9, 4, 2];
 
+/// #398 MMBass Loop, index 397. Its 2nd harmonic is 2 to 3 dB weaker than fitted.
+const MMBASS_LOOP: usize = 397;
+
+/// Where the first harmonics of [`MMBASS_LOOP`] swell and fade within the loop, one [`beat_phase`]
+/// number each. Chosen so that the seven detuned voices beat like the harmonic levels measured over
+/// time in a recording of the factory preset PWMbass (A032); the higher harmonics stay random. Over
+/// the six factory presets with the wave this is 0.15 dB closer on average: A032 gains 0.93 and A050
+/// 0.17, A008, A018 and A019 lose 0.06 to 0.12.
+const MMBASS_BEATS: [u32; 12] = [
+    1811, 1212, 2457, 1220, 2097, 224, 2887, 2616, 2179, 278, 1089, 99,
+];
+
+/// Start phase of one detuned voice for the beat pattern `beat`: multiples of the square roots of
+/// the primes spread over the circle without repeating, so one number stands for a set of phases.
+fn beat_phase(beat: u32, voice: usize) -> f64 {
+    const PRIMES: [f64; 7] = [2.0, 3.0, 5.0, 7.0, 11.0, 13.0, 17.0];
+    std::f64::consts::TAU * (f64::from(beat) * PRIMES[voice].sqrt()).fract()
+}
+
 /// Phases that keep the peak of a sum of sines with these powers low (Schroeder, 1970).
 fn low_peak_phases(powers: &[f64]) -> Vec<f64> {
     let total: f64 = powers.iter().sum();
@@ -848,6 +871,8 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (DIGI_EP_CYCLE, _, 34 | 41) => 14.0,
         (DIGI_EP_CYCLE, _, 29 | 36 | 43) => 22.0,
         (410, ..) => measured(&WAVE_410),
+        (MMBASS_LOOP, TIER_MMBASS, 2) => -2.0,
+        (MMBASS_LOOP, TIER_C5, 2) => -3.0,
         (395 | 412, _, 3) => WAVE_395_412_THIRD,
         (407, _, 3) => WAVE_407_THIRD,
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
