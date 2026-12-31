@@ -495,6 +495,18 @@ fn generate_fitted_wave(
     let mut full = vec![0.0f32; len / 16];
     let mut buf = vec![0.0f32; len];
     let mut high = vec![0.0f32; if texture.is_some() { len } else { 0 }];
+    let level_db = |h: usize, level: u8| {
+        colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h)
+            - f32::from(level)
+    };
+    // With random phases the bright zone of #416 would have to be 6 dB quieter to stay in range.
+    let phases = (idx == PULSE_CYCLE && mip_tier == TIER_C5).then(|| {
+        let powers: Vec<f64> = (1..)
+            .zip(levels)
+            .map(|(h, &level)| 10f64.powf(f64::from(level_db(h, level)) / 10.0))
+            .collect();
+        low_peak_phases(&powers)
+    });
     for (cycles, gain) in voices {
         for (h, &level) in (1usize..).zip(levels) {
             let phase = std::f64::consts::PI * f64::from(rng.next_f32());
@@ -503,6 +515,7 @@ fn generate_fitted_wave(
             let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
             let coloured = amp * 10f32.powf(shape / 20.0);
             add_sine(&mut plain, amp, 16.0 * omega, phase);
+            let phase = phases.as_ref().map_or(phase, |low_peak| low_peak[h - 1]);
             add_sine(&mut full, coloured, 16.0 * omega, phase);
             if h <= kept {
                 let bright = texture.is_some() && h > 5;
@@ -750,6 +763,27 @@ const WAVE_407_THIRD: f32 = 5.0;
 /// this wave, agrees.
 const DIGI_EP_CYCLE: usize = 400;
 
+/// Gains of [`PULSE_CYCLE`] for C5 to B5, like [`BREATHY_C4`]. Five keys of a K5000S recording agree
+/// on them. The 2nd and 3rd harmonics measure 10 dB stronger; the smaller gains here leave the whole
+/// wave louder, which fits that recording better.
+const PULSE_C5: [i8; 16] = [0, 4, 7, 7, -4, 0, 1, 8, 6, 3, 7, 7, 7, 9, 4, 2];
+
+/// Phases that keep the peak of a sum of sines with these powers low (Schroeder, 1970).
+fn low_peak_phases(powers: &[f64]) -> Vec<f64> {
+    let total: f64 = powers.iter().sum();
+    // Each phase step is the power of all the harmonics below it.
+    let (mut phase, mut below) = (0.0, 0.0);
+    powers
+        .iter()
+        .map(|power| {
+            let this = phase;
+            below += power / total;
+            phase -= std::f64::consts::TAU * below;
+            this
+        })
+        .collect()
+}
+
 /// Gain in dB of harmonic `h` in one tier of a fitted wave, on top of its fitted spectrum. The
 /// samples of #396 for C6 and above have a weak fundamental: the top voice of PowerK5K (A001),
 /// two octaves above the keys, has almost none in the recording. Derived from that preset, and
@@ -781,6 +815,7 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (BOTTOM_CYCLE, TIER_BASE, _) => measured(&BOTTOM_C4),
         (BOTTOM_CYCLE, TIER_C5 | TIER_C6 | TIER_C7, _) => measured(&BOTTOM_C5),
         (PULSE_CYCLE, TIER_LOW, 1) => -4.0,
+        (PULSE_CYCLE, TIER_C5, _) => measured(&PULSE_C5),
         (SOFT_EP_CYCLE, TIER_C6, _) => 0.0,
         (SOFT_EP_CYCLE, ..) => -3.0,
         (CHEESY_ORGAN_CYCLE, _, 1) => -6.0,
@@ -2647,6 +2682,23 @@ mod tests {
                 (re + f64::from(s) * cos, im + f64::from(s) * sin)
             });
         2.0 * re.hypot(im) / pcm.len() as f64
+    }
+
+    #[test]
+    fn low_peak_phases_keep_a_bright_wave_under_twice_its_rms() {
+        let phases = low_peak_phases(&[1.0; 32]);
+        let wave: Vec<f64> = (0..4096)
+            .map(|i| {
+                let turn = std::f64::consts::TAU * f64::from(i) / 4096.0;
+                (1u8..)
+                    .zip(&phases)
+                    .map(|(h, phase)| (turn * f64::from(h) + phase).sin())
+                    .sum()
+            })
+            .collect();
+        let rms = (wave.iter().map(|s| s * s).sum::<f64>() / 4096.0).sqrt();
+        let peak = wave.iter().fold(0.0f64, |pk, s| pk.max(s.abs()));
+        assert!(peak < 2.0 * rms, "crest factor {}", peak / rms);
     }
 
     #[test]
