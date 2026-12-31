@@ -458,6 +458,18 @@ fn generate_high_harmonics(idx: usize, mip_tier: u8) -> Vec<i16> {
         .collect()
 }
 
+/// Turns a harmonic's arbitrary phase to the one heard in recordings, in radians. Phases only matter
+/// where another source plays the same pitch: Anvil Bass (A057) layers #414 (index 413) with an
+/// additive source, and the old phases cancelled its 2nd and 3rd harmonics.
+fn harmonic_phase_shift(idx: usize, h: usize) -> f64 {
+    use std::f64::consts::{FRAC_PI_4, PI};
+    match (idx, h) {
+        (413, 2) => PI,
+        (413, 3) => FRAC_PI_4,
+        _ => 0.0,
+    }
+}
+
 /// The one pad loop without detuned layers.
 const BEEF_LOOP: usize = 395;
 
@@ -509,7 +521,8 @@ fn generate_fitted_wave(
     });
     for (voice, (cycles, gain)) in voices.into_iter().enumerate() {
         for (h, &level) in (1usize..).zip(levels) {
-            let phase = std::f64::consts::PI * f64::from(rng.next_f32());
+            let phase =
+                std::f64::consts::PI * f64::from(rng.next_f32()) + harmonic_phase_shift(idx, h);
             let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
             let amp = gain * 10f32.powf(-f32::from(level) / 20.0);
             let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
