@@ -633,16 +633,18 @@ const BREATHY_LOOP: usize = 392;
 /// Gains of [`BREATHY_LOOP`] for C4 to B4, in dB on top of its fitted spectrum, one value a
 /// harmonic; the last one goes on. Measured on single melody notes of a K5000S recording whose keys
 /// can be seen: the difference follows the harmonic number from key to key, so it belongs to the
-/// wave and not to a filter. That recording also has a 2nd harmonic about 8 dB weaker, which is left
-/// out: a factory preset with the same wave gets further away from its recording with it.
+/// wave and not to a filter. The 6th harmonic is about as weak in A034's recording. The first
+/// recording also has a 2nd harmonic about 8 dB weaker, which is left out here: a factory preset with
+/// the same wave gets further away from its recording with it.
 const BREATHY_C4: [i8; 32] = [
-    0, 0, 8, 3, 0, 0, 3, 0, 0, 1, 0, 3, 6, 11, 8, 11, 9, 13, 13, 14, 9, 11, 11, 11, 12, 11, 9, 12,
+    0, 0, 8, 3, 0, 10, 3, 0, 0, 1, 0, 3, 6, 11, 8, 11, 9, 13, 13, 14, 9, 11, 11, 11, 12, 11, 9, 12,
     14, 13, 14, 13,
 ];
 
-/// The same for C5 to B5, where the loop ends at the 20th harmonic.
+/// The same for C5 to B5, where the loop ends at the 20th harmonic. The 2nd harmonic measures about
+/// 5 dB weaker; 3 dB is as much as every factory preset with the wave agrees on.
 const BREATHY_C5: [i8; 20] = [
-    0, 0, 3, 2, 0, 0, 0, 0, 8, 10, 10, 8, 6, 7, 10, 14, 16, 16, 18, 18,
+    0, -3, 3, 2, 0, 0, 0, 0, 14, 16, 16, 14, 12, 13, 16, 20, 22, 22, 24, 24,
 ];
 
 /// "Techno Hit" in the attack list, one of the few one-shots that patches play far below its root.
