@@ -438,6 +438,8 @@ pub struct AdditiveVoice {
     pub dca_gain: f32,
     pub dca_target: f32,
     dca_ramp: DcaRamp,
+    /// Hardware attack ramp, 0 to 1, applied ahead of the filter.
+    attack_gain: f32,
     /// Cutoff currently applied, in Hz (after ramp, smoothing and LFO).
     pub dcf_cutoff_hz: f32,
     /// Smoothed cutoff register value (0..255) and the hardware ramp state.
@@ -543,6 +545,7 @@ impl Default for AdditiveVoice {
             dca_gain: 0.0,
             dca_target: 0.0,
             dca_ramp: DcaRamp::Off,
+            attack_gain: 1.0,
             dcf_cutoff_hz: 12000.0,
             dcf_code: 255.0,
             dcf_ramp: DcfRamp::Off,
@@ -880,6 +883,7 @@ impl AdditiveVoice {
     /// Restart the volume from silence, on the hardware ramp when key-on byte 17 enables it.
     fn start_dca(&mut self) {
         self.dca_gain = 0.0;
+        self.attack_gain = 1.0;
         self.dca_ramp = if (self.k015_keyon[0x11] & 0x80) != 0 {
             DcaRamp::Attack(0.0)
         } else {
@@ -887,7 +891,12 @@ impl AdditiveVoice {
         };
     }
 
-    /// Volume to reach by the end of the next `n` samples, before LFO tremolo.
+    /// Volume to reach by the end of the next `n` samples, including the LFO tremolo.
+    ///
+    /// The hardware attack ramp acts ahead of the filter as `attack_gain`, in steps, while the volume
+    /// itself sits at the peak behind the filter. In the recordings the start of a note clicks where
+    /// the filter is bypassed (A074) and hardly does behind a low cutoff (A038, A044), yet a resonant
+    /// filter is driven just as hard whatever the volume (A054).
     fn advance_dca(&mut self, n: usize, sr: f32, tables: &IfftTables) -> f32 {
         let ticks = n as f32 * OS_TICK_HZ / sr;
         let gain = |code: u8| tables.dca_gain_lut[usize::from(code & 0x7F)];
@@ -901,7 +910,9 @@ impl AdditiveVoice {
                 } else {
                     DcaRamp::Decay(0.0)
                 };
-                gain(peak) * p.min(1.0)
+                self.attack_gain = p.min(1.0);
+                self.dca_gain = gain(peak) * self.lfo_dca_mul;
+                self.dca_gain
             }
             DcaRamp::Decay(p) => {
                 let p = p + k015_dca_ramp_per_tick(decay_rate) * ticks;
@@ -910,9 +921,14 @@ impl AdditiveVoice {
                 } else {
                     DcaRamp::Off
                 };
-                gain(peak) + (gain(decay_level) - gain(peak)) * p.min(1.0)
+                (gain(peak) + (gain(decay_level) - gain(peak)) * p.min(1.0)) * self.lfo_dca_mul
             }
-            DcaRamp::Off => self.dca_target,
+            DcaRamp::Off => {
+                // An attack cut short goes on from the level it had reached
+                self.dca_gain *= self.attack_gain;
+                self.attack_gain = 1.0;
+                self.dca_target * self.lfo_dca_mul
+            }
         }
     }
 
@@ -1703,11 +1719,12 @@ impl K5000Synth {
                 voice.tick_lfo(n as f32 / sr);
                 voice.advance_dcf(n, cut_alpha, sr, &self.ifft);
                 let [mut stage1, mut stage2] = voice.dcf_stage;
+                let dca_tgt = voice.advance_dca(n, sr, &self.ifft);
                 let mut dca = voice.dca_gain;
-                let dca_tgt = voice.advance_dca(n, sr, &self.ifft) * voice.lfo_dca_mul;
-                // A rising volume follows its ramp in a straight line across the chunk. Smoothing it by
-                // 0.015 per sample made sampled hits take 3.5 ms from -14 to -3 dB against 2.0 ms in the
-                // recordings, and jumping at every chunk clicks above 6 kHz.
+                let attack = voice.attack_gain;
+                // A rising volume moves in a straight line across the chunk. Smoothing it by 0.015 per
+                // sample made sampled hits take 3.5 ms from -14 to -3 dB against 2.0 ms in the recordings,
+                // and jumping at every chunk clicks above 6 kHz.
                 let rise = (dca_tgt - dca) / n as f32;
                 let dca_fall = voice.dca_fall;
                 let pan_l = voice.pan_l;
@@ -1741,7 +1758,7 @@ impl K5000Synth {
                         }
 
                         // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
-                        let filt = stage2.process(stage1.process(raw_sample));
+                        let filt = stage2.process(stage1.process(raw_sample * attack));
 
                         // K015-FP DCA & stereo pan (or AM modulator tap)
                         dca = if rise >= 0.0 {
@@ -1805,7 +1822,7 @@ impl K5000Synth {
                             raw_sample *= 1.0 + am_mod_buf[i];
                         }
 
-                        let filt = stage2.process(stage1.process(raw_sample));
+                        let filt = stage2.process(stage1.process(raw_sample * attack));
 
                         dca = if rise >= 0.0 {
                             (dca + rise).min(dca_tgt)
