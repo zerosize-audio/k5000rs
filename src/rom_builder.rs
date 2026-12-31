@@ -719,8 +719,23 @@ const NASTY_CYCLE: usize = 420;
 /// Measured on six melody notes over five keys of a K5000S recording whose keys can be seen: the
 /// difference follows the harmonic number from key to key. The fundamental measures 12 dB and is
 /// set to 9, which suits a second version of the notes and a factory preset better. From C4 to B4
-/// only the fundamental is raised, by 5 dB, which both recordings with that zone ask for.
-const NASTY_C5: [i8; 16] = [9, 4, -1, -3, 0, 1, 3, -6, -3, 11, 0, 1, 2, -6, -5, -8];
+/// only the fundamental is raised, by 5 dB, which both recordings with that zone ask for. The 2nd
+/// harmonic and up are 3 dB weaker than first measured: with them a second reading on five keys still
+/// showed nearly all of them about 5 dB too strong.
+const NASTY_C5: [i8; 16] = [9, 1, -4, -6, -3, -2, 0, -9, -6, 8, -3, -2, -1, -9, -8, -11];
+
+/// "Syn Saw2" in the wave list.
+const SAW2_CYCLE: usize = 411;
+
+/// Gains of [`SAW2_CYCLE`] below F#3, like [`BREATHY_C4`], from four keys of a K5000S recording.
+const SAW2_LOW: [i8; 25] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 5, 4, 0, 5, 0, 0, 4, 0, 0, 6, 5, 0,
+];
+
+/// The same from C4 to B4, from five keys.
+const SAW2_C4: [i8; 21] = [
+    0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 8, 10, 8, 4, 5, 0, 4, 0, 4, 0,
+];
 
 /// #422 Bottom Cyc, index 421.
 const BOTTOM_CYCLE: usize = 421;
@@ -812,6 +827,8 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (SQUARE_CYCLE, _, _) => -3.0,
         (NASTY_CYCLE, TIER_C5, _) => measured(&NASTY_C5),
         (NASTY_CYCLE, TIER_BASE, 1) => 5.0,
+        (SAW2_CYCLE, TIER_LOW, _) => measured(&SAW2_LOW),
+        (SAW2_CYCLE, TIER_BASE, _) => measured(&SAW2_C4),
         (BOTTOM_CYCLE, TIER_BASE, _) => measured(&BOTTOM_C4),
         (BOTTOM_CYCLE, TIER_C5 | TIER_C6 | TIER_C7, _) => measured(&BOTTOM_C5),
         (PULSE_CYCLE, TIER_LOW, 1) => -4.0,
