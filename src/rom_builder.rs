@@ -756,7 +756,9 @@ const PULSE_CYCLE: usize = 415;
 
 /// #402 Soft EP Cyc, index 401. It is 3 dB weaker than fitted, except from C6 to B6. A K5000S
 /// recording whose keys can be seen and the factory preset NemeSys (A042) both come closest at -3 to
-/// -4 dB, and none of the three other factory presets with the wave gets further away.
+/// -4 dB, and none of the three other factory presets with the wave gets further away. Its 5th
+/// harmonic is another 10 dB weaker: two factory presets show that note by note, and every sound with
+/// the wave comes closer or stays level.
 const SOFT_EP_CYCLE: usize = 401;
 
 /// #405 Cheesy Organ Cyc, index 404. The fit took part of the level heard in the recordings for the
@@ -834,6 +836,7 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (PULSE_CYCLE, TIER_LOW, 1) => -4.0,
         (PULSE_CYCLE, TIER_C5, _) => measured(&PULSE_C5),
         (SOFT_EP_CYCLE, TIER_C6, _) => 0.0,
+        (SOFT_EP_CYCLE, TIER_LOW | TIER_F3 | TIER_BASE | TIER_C5, 5) => -13.0,
         (SOFT_EP_CYCLE, ..) => -3.0,
         (CHEESY_ORGAN_CYCLE, _, 1) => -6.0,
         (CHEESY_ORGAN_CYCLE, _, 2) => -4.0,
