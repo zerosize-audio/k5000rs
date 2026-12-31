@@ -14,8 +14,7 @@ pub const VOICES_PER_CHIP: usize = 32;
 /// 20 MHz FR30 clock against the 44.1 kHz sample clock
 const CPU_CYCLES_PER_SAMPLE: f64 = 20_000_000.0 / 44_100.0;
 pub const NUM_HARMONICS: usize = 64;
-/// One waveform period. Harmonic 64 gets 8 points, which 4-point interpolation reads back within
-/// 0.1 dB; the chip sums its sines at every output sample.
+/// One waveform period. The K018 wave memory has room for 32 voices of two 512-word periods.
 pub const IFFT_SIZE: usize = 512;
 pub const IFFT_HALF: usize = IFFT_SIZE / 2; // half-size real-packed IFFT
 pub const IFFT_MASK: usize = IFFT_SIZE - 1;
@@ -256,16 +255,15 @@ impl IfftTables {
     }
 }
 
-/// 4-point Catmull-Rom weights for the points at -1, 0, 1 and 2, read at `t` in 0..1.
+/// Reads a wave period in a straight line between two samples, as the chip does.
+///
+/// A recording of A057 holds ten of the image tones this leaves above the top harmonic, within
+/// 2 Hz and 4 dB. A 4-point read makes them about 12 dB too quiet.
 #[inline(always)]
-fn hermite4(t: f32) -> [f32; 4] {
-    let (t2, t3) = (t * t, t * t * t);
-    [
-        0.5 * (2.0 * t2 - t3 - t),
-        0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
-        0.5 * (4.0 * t2 - 3.0 * t3 + t),
-        0.5 * (t3 - t2),
-    ]
+fn read_wave(frame: &[f32; IFFT_SIZE], phase: f64) -> f32 {
+    let i = phase as usize;
+    let (a, b) = (frame[i & IFFT_MASK], frame[(i + 1) & IFFT_MASK]);
+    a + (b - a) * (phase - i as f64) as f32
 }
 
 /// Precomputed `12.0 * log2(h + 1)` for h = 0..63 (eliminates runtime `log2()` in K018 Formant Filter).
@@ -1720,14 +1718,8 @@ impl K5000Synth {
                         let xfade = (voice.hop_pos as f32) * inv_hop;
                         voice.hop_pos += 1;
 
-                        let i0 = phase as usize;
-                        let taps = hermite4((phase - (i0 as f64)) as f32);
-                        let (mut s_prev, mut s_curr) = (0.0f32, 0.0f32);
-                        for (j, w) in taps.into_iter().enumerate() {
-                            let k = (i0 + j).wrapping_sub(1) & IFFT_MASK;
-                            s_prev += w * voice.frame_prev[k];
-                            s_curr += w * voice.frame_curr[k];
-                        }
+                        let s_prev = read_wave(&voice.frame_prev, phase);
+                        let s_curr = read_wave(&voice.frame_curr, phase);
 
                         phase += phase_inc;
                         if phase >= IFFT_SIZE as f64 {
@@ -1907,26 +1899,30 @@ mod tests {
     }
 
     #[test]
-    fn interpolation_keeps_the_top_harmonic_level() {
-        let table: Vec<f32> = (0..IFFT_SIZE)
-            .map(|n| (TAU * 64.0 * n as f32 / IFFT_SIZE as f32).sin())
-            .collect();
-        // Project the read-back wave onto the ideal one at an incommensurate step
-        let (mut dot, mut norm) = (0.0f32, 0.0f32);
-        for i in 0..4096 {
-            let p = (i as f32 * 5.377) % IFFT_SIZE as f32;
-            let k = p as usize;
-            let y: f32 = hermite4(p - k as f32)
-                .iter()
-                .enumerate()
-                .map(|(j, w)| w * table[(k + IFFT_SIZE + j - 1) & IFFT_MASK])
-                .sum();
-            let ideal = (TAU * 64.0 * p / IFFT_SIZE as f32).sin();
-            dot += y * ideal;
-            norm += ideal * ideal;
-        }
-        let db = 20.0 * (dot / norm).log10();
-        assert!(db.abs() < 0.2, "harmonic 64 reads back at {db} dB");
+    fn linear_wave_reading_leaves_the_chips_image_tones() {
+        let table: [f32; IFFT_SIZE] =
+            std::array::from_fn(|n| (TAU * 64.0 * n as f32 / IFFT_SIZE as f32).sin());
+        // Level of one frequency in the read-back wave, over whole periods at 16 reads a sample
+        let level = |h: f64| {
+            let n = IFFT_SIZE * 16;
+            let (re, im) = (0..n).fold((0.0, 0.0), |(re, im), i| {
+                let phase = i as f64 / 16.0;
+                let y = f64::from(read_wave(&table, phase));
+                let w = std::f64::consts::TAU * h * phase / IFFT_SIZE as f64;
+                (re + y * w.cos(), im + y * w.sin())
+            });
+            20.0 * (2.0 * f64::hypot(re, im) / n as f64).log10()
+        };
+        let (own, image) = (level(64.0), level(IFFT_SIZE as f64 - 64.0));
+        assert!(
+            (own + 0.45).abs() < 0.05,
+            "harmonic 64 reads back at {own} dB"
+        );
+        let expected = 40.0 * (64.0f64 / 448.0).log10();
+        assert!(
+            (image - own - expected).abs() < 0.3,
+            "image tone at {image} dB"
+        );
     }
 
     #[test]
