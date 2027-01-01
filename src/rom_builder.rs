@@ -817,10 +817,9 @@ const WAVE_410: [i8; 17] = [0, -5, 3, 4, 3, 3, 0, 0, 0, -5, -5, -5, -5, -5, -5, 
 const WAVE_395_412_THIRD: f32 = 4.0;
 const WAVE_407_THIRD: f32 = 5.0;
 
-/// Wave #401 Digi EP Cyc (index 400) is an FM spectrum with a ratio of 7: recordings of Ginza and of
-/// the factory preset A045 stand out at the harmonics next to a multiple of 7 (6, 8, 13, 15, 20, 22).
-/// The table has most of them too weak, up to the 43rd in Ginza's chords. A027, the third preset with
-/// this wave, agrees.
+/// Wave #401 Digi EP Cyc (index 400) is an FM spectrum with a ratio of 7: the harmonics next to a
+/// multiple of 7 (6, 8, 13, 15, 20, 22 up to 41 and 43) stand out. They are measured on single notes
+/// of the factory preset A045; the table has most of them 10 to 60 dB too weak. Ginza agrees.
 const DIGI_EP_CYCLE: usize = 400;
 
 /// Gains of [`PULSE_CYCLE`] for C5 to B5, like [`BREATHY_C4`]. Five keys of a K5000S recording agree
@@ -912,13 +911,22 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (SOFT_EP_CYCLE, ..) => -3.0,
         (CHEESY_ORGAN_CYCLE, _, 1) => -6.0,
         (CHEESY_ORGAN_CYCLE, _, 2) => -4.0,
-        (DIGI_EP_CYCLE, _, 2) => -2.0,
-        (DIGI_EP_CYCLE, _, 6) => 5.0,
-        (DIGI_EP_CYCLE, _, 15 | 20) => 12.0,
-        (DIGI_EP_CYCLE, _, 22) => 20.0,
-        (DIGI_EP_CYCLE, _, 27) => 16.0,
-        (DIGI_EP_CYCLE, _, 34 | 41) => 14.0,
-        (DIGI_EP_CYCLE, _, 29 | 36 | 43) => 22.0,
+        (DIGI_EP_CYCLE, _, 2) => -12.0,
+        (DIGI_EP_CYCLE, _, 3) => -8.0,
+        (DIGI_EP_CYCLE, _, 6) => 14.0,
+        (DIGI_EP_CYCLE, _, 7) => -18.0,
+        (DIGI_EP_CYCLE, _, 8) => 5.0,
+        (DIGI_EP_CYCLE, _, 11) => -20.0,
+        (DIGI_EP_CYCLE, _, 13) => 17.0,
+        (DIGI_EP_CYCLE, _, 15) => 39.0,
+        (DIGI_EP_CYCLE, _, 20) => 35.0,
+        (DIGI_EP_CYCLE, _, 22) => 45.0,
+        (DIGI_EP_CYCLE, _, 27) => 52.0,
+        (DIGI_EP_CYCLE, _, 29) => 49.0,
+        (DIGI_EP_CYCLE, _, 34) => 29.0,
+        (DIGI_EP_CYCLE, _, 36) => 35.0,
+        (DIGI_EP_CYCLE, _, 41) => 60.0,
+        (DIGI_EP_CYCLE, _, 43) => 64.0,
         (410, ..) => measured(&WAVE_410),
         (395 | 412, _, 3) => WAVE_395_412_THIRD,
         (407, _, 3) => WAVE_407_THIRD,
