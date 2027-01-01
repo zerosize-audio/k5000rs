@@ -64,6 +64,12 @@ const DCF_STAGE_LEVEL: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 /// factors multiply. Patches with a filter level above 0 (A052, A063, A068, A096) show none of the
 /// clipping treble that a fixed limit gives, while patches at level 0 (A047, A059, A099) have it.
 const DCF_STAGE_HEADROOM: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
+/// Above this cutoff the saturation limit rises in proportion to it, up to [`DCF_OPEN_HEADROOM`].
+/// Fitted, not derived from the chip: with a fixed limit of 1 the notes of A016 (cutoff 3 to 4 kHz)
+/// have false treble, 20 dB and more above the recording from 8 kHz up. A limit of 2 everywhere
+/// removes it but takes real treble from A047, A059, A089 and A099, which clip at low cutoffs.
+const DCF_HEADROOM_HZ: f32 = 2000.0;
+const DCF_OPEN_HEADROOM: f32 = 2.0;
 /// OS time base: reload timer 0 counts 5001 * 8 cycles of the 20 MHz peripheral clock (2.0004 ms).
 /// Envelope times and the matching hardware ramp rates are in these ticks.
 const OS_TICK_HZ: f32 = 20_000_000.0 / (5001.0 * 8.0);
@@ -660,6 +666,8 @@ pub struct DcfStage {
     pub tune: f32,
     pub gain: f32,
     /// Level at which the registers and the output saturate
+    /// Saturation limit at a low cutoff, in units of full scale.
+    headroom: f32,
     limit: f32,
     ic1: f32,
     ic2: f32,
@@ -676,6 +684,7 @@ impl Default for DcfStage {
             q: std::f32::consts::FRAC_1_SQRT_2,
             tune: 1.0,
             gain: 1.0,
+            headroom: 1.0,
             limit: FULL_SCALE,
             ic1: 0.0,
             ic2: 0.0,
@@ -758,15 +767,21 @@ impl DcfStage {
                 (stage.q, stage.tune) = DCF_FULL_RESONANCE;
             }
         }
-        let limit = bytes
+        let headroom = bytes
             .iter()
             .map(|b| DCF_STAGE_HEADROOM[usize::from((b >> 2) & 3)])
-            .product::<f32>()
-            * FULL_SCALE;
+            .product::<f32>();
         for stage in &mut stages {
-            stage.limit = limit;
+            stage.headroom = headroom;
+            stage.limit = headroom * FULL_SCALE;
         }
         stages
+    }
+
+    /// Saturation limit at cutoff `hz`.
+    fn set_limit(&mut self, hz: f32) {
+        let open = (hz / DCF_HEADROOM_HZ).clamp(1.0, DCF_OPEN_HEADROOM);
+        self.limit = self.headroom.max(open) * FULL_SCALE;
     }
 
     /// `g` = tan(pi * cutoff / sample rate)
@@ -905,6 +920,7 @@ impl AdditiveVoice {
         for stage in &mut self.dcf_stage {
             let hz = (hz * stage.tune).clamp(20.0, sr * 0.45);
             stage.set_cutoff((PI * hz / sr).tan());
+            stage.set_limit(hz);
         }
     }
 
@@ -2327,6 +2343,22 @@ mod tests {
         for (bytes, limit) in [([3, 3], 1.0), ([4, 0], 2.0), ([4, 4], 4.0), ([12, 8], 32.0)] {
             let stages = DcfStage::pair_from_registers(bytes, &t);
             assert_eq!(stages.map(|s| s.limit), [limit; 2], "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn dcf_headroom_rises_with_the_cutoff_only_at_level_zero() {
+        let t = IfftTables::new(44_100.0);
+        for (bytes, hz, limit) in [
+            ([1, 1], 500.0, 1.0),
+            ([1, 1], 3000.0, 1.5),
+            ([1, 1], 12_000.0, 2.0),
+            ([4, 4], 500.0, 4.0),
+            ([4, 4], 12_000.0, 4.0),
+        ] {
+            let [mut stage, _] = DcfStage::pair_from_registers(bytes, &t);
+            stage.set_limit(hz);
+            assert_eq!(stage.limit, limit, "{bytes:?} {hz}");
         }
     }
 
