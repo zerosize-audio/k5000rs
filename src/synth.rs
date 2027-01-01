@@ -700,15 +700,13 @@ const DCF_RESONANCE_STAGES: [[usize; 2]; 8] = [
 
 /// K015 cutoff byte -> units of `DCF_HZ_PER_UNIT` (3-bit exponent, 5-bit mantissa).
 ///
-/// As in the chip's LFO speed, the mantissa keeps its hidden one at exponent 0, so the filter never
-/// closes below 79 Hz. A real K5000W note (Gorgizmo) holds its 65 Hz fundamental while the envelope
-/// takes the code down to the bottom; a plain mantissa loses up to 27 dB there. In the recording of
-/// The Deep (A027) the octave around 85 Hz goes from 18 to 2 dB too quiet.
+/// The filter never closes completely. A real K5000W note (Gorgizmo) keeps its 65 Hz fundamental
+/// while the envelope takes the code to the bottom: without a floor it is up to 27 dB too weak, and
+/// of the floors tried, 50 to 55 Hz comes closest. Keeping the hidden one at exponent 0, as the
+/// chip's LFO speed does, gives a floor of 79 Hz and a boomy bass.
 fn k015_cutoff_units(code: u8) -> f32 {
-    match code {
-        0..32 => 0.5 * (32.0 + f32::from(code)),
-        _ => k018_float(u32::from(code), 5) as f32,
-    }
+    const LOWEST: f32 = 11.0;
+    (k018_float(u32::from(code), 5) as f32).max(LOWEST)
 }
 
 /// Cutoff in Hz for a panel cutoff value 0..127; the OS doubles it into the 8-bit chip code.
@@ -1931,14 +1929,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cutoff_keeps_its_hidden_one_at_the_lowest_codes() {
-        let hz: Vec<f32> = (0..=255u8)
-            .map(|code| k015_cutoff_units(code) * DCF_HZ_PER_UNIT)
-            .collect();
-        assert!((hz[0] - 79.2).abs() < 0.1, "{}", hz[0]);
-        assert!(hz.array_windows().all(|[a, b]| a < b));
-        // The steps double from one exponent to the next, also across code 32.
-        assert!(((hz[33] - hz[32]) / (hz[32] - hz[31]) - 2.0).abs() < 1e-3);
+    fn filter_never_closes_completely() {
+        let hz = |code| k015_cutoff_units(code) * DCF_HZ_PER_UNIT;
+        assert!((50.0..60.0).contains(&hz(0)), "{}", hz(0));
+        assert_eq!(hz(11), hz(0));
+        assert!((11..=254).all(|code| hz(code) < hz(code + 1)));
     }
 
     #[test]
@@ -2206,7 +2201,7 @@ mod tests {
 
     #[test]
     fn dcf_panel_cutoff_spans_the_audio_band() {
-        assert!((dcf_panel_cutoff_hz(0) - 79.2).abs() < 0.1);
+        assert!((dcf_panel_cutoff_hz(0) - 54.5).abs() < 0.1);
         assert!((dcf_panel_cutoff_hz(127) - 19_642.0).abs() < 1.0);
         // 16 panel steps per octave
         assert_eq!(dcf_panel_cutoff_hz(80), 2.0 * dcf_panel_cutoff_hz(64));
