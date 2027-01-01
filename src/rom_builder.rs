@@ -617,16 +617,18 @@ fn ease_loop_peaks(buf: &mut [f32]) {
     buf.iter_mut().for_each(|s| *s *= restore);
 }
 
-/// Noise modulation of the pad loops #392..#398, as (up to the 5th harmonic, above it). The amounts
-/// were chosen so that the level between the harmonics matches recordings of the factory presets.
+/// Noise modulation of the pad loops #392..#398, as (up to the 5th harmonic, above it). Most have
+/// none: clean recordings of a real K5000W (Taurus, Rezonato) show 80 to 97 dB below full scale
+/// between the harmonics of #398. The factory demo recordings carry noise of their own that
+/// follows the signal, also in purely additive patches, and must not be copied into the waves.
 const LOOP_NOISE: [(f32, f32); 7] = [
-    (0.1, 0.5),
-    (0.3, 0.8),
-    (0.2, 0.3),
-    (0.2, 0.3),
+    (0.05, 0.25),
+    (0.15, 0.4),
     (0.0, 0.0),
-    (0.1, 0.5),
-    (0.2, 0.3),
+    (0.0, 0.0),
+    (0.0, 0.0),
+    (0.0, 0.0),
+    (0.0, 0.0),
 ];
 
 /// Unit-RMS noise up to about 130 Hz whose end continues into its start.
