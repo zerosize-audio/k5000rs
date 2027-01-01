@@ -24,8 +24,9 @@ pub const IFFT_HALF: usize = IFFT_SIZE / 2; // half-size real-packed IFFT
 pub const IFFT_MASK: usize = IFFT_SIZE - 1;
 /// Fixed K018-FP harmonic summing gain (one full-level harmonic -> this peak amplitude).
 const K018_SUM_SCALE: f32 = 1.0 / K018_CLIP_LEVEL;
-/// Digital full scale of one voice. The K018 output and both DCF stages saturate here (measured:
-/// limits of 0.6 and 2.0 both fit the resonant factory patches worse).
+/// Digital full scale of one voice. The K018 output saturates here, and so do both DCF stages at
+/// filter level 0 (measured: limits from 0.35 to 0.7 and of 2.0 fit the resonant factory patches
+/// worse).
 const FULL_SCALE: f32 = 1.0;
 /// K015 voice at volume code 127 -> effects bus, as a fraction of digital full scale. Only effects
 /// that react to level show it: the two factory patches with Overdrive (Squared and Plexus) fit the
@@ -59,6 +60,10 @@ const DCF_FULL_RESONANCE: (f32, f32) = (20.0, 0.79);
 /// the two stages as (1,0) (1,1) (2,1) (2,2) (3,1) (3,2) (3,3); for level 5 to be below level 4 the
 /// steps must grow in dB, and loudness across 46 patches gives -2.2 +/- 1.2 dB for the first ones.
 const DCF_STAGE_LEVEL: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+/// Saturation limit of a DCF stage per 2-bit level code, in units of full scale; the two stages'
+/// factors multiply. Patches with a filter level above 0 (A052, A063, A068, A096) show none of the
+/// clipping treble that a fixed limit gives, while patches at level 0 (A047, A059, A099) have it.
+const DCF_STAGE_HEADROOM: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 /// OS time base: reload timer 0 counts 5001 * 8 cycles of the 20 MHz peripheral clock (2.0004 ms).
 /// Envelope times and the matching hardware ramp rates are in these ticks.
 const OS_TICK_HZ: f32 = 20_000_000.0 / (5001.0 * 8.0);
@@ -654,6 +659,8 @@ pub struct DcfStage {
     /// Peak frequency relative to the cutoff
     pub tune: f32,
     pub gain: f32,
+    /// Level at which the registers and the output saturate
+    limit: f32,
     ic1: f32,
     ic2: f32,
     a1: f32,
@@ -669,6 +676,7 @@ impl Default for DcfStage {
             q: std::f32::consts::FRAC_1_SQRT_2,
             tune: 1.0,
             gain: 1.0,
+            limit: FULL_SCALE,
             ic1: 0.0,
             ic2: 0.0,
             a1: 1.0,
@@ -739,6 +747,14 @@ impl DcfStage {
                 (stage.q, stage.tune) = DCF_FULL_RESONANCE;
             }
         }
+        let limit = bytes
+            .iter()
+            .map(|b| DCF_STAGE_HEADROOM[usize::from((b >> 2) & 3)])
+            .product::<f32>()
+            * FULL_SCALE;
+        for stage in &mut stages {
+            stage.limit = limit;
+        }
         stages
     }
 
@@ -756,9 +772,10 @@ impl DcfStage {
         }
         let x = x * self.gain;
         let v3 = x - self.ic2;
-        // The chip's band and low registers saturate at full scale, so resonance peaks clip.
-        let v1 = (self.a1 * self.ic1 + self.a2 * v3).clamp(-FULL_SCALE, FULL_SCALE);
-        let v2 = (self.ic2 + self.a2 * self.ic1 + self.a3 * v3).clamp(-FULL_SCALE, FULL_SCALE);
+        // The chip's band and low registers saturate, so resonance peaks clip.
+        let limit = self.limit;
+        let v1 = (self.a1 * self.ic1 + self.a2 * v3).clamp(-limit, limit);
+        let v2 = (self.ic2 + self.a2 * self.ic1 + self.a3 * v3).clamp(-limit, limit);
         self.ic1 = 2.0 * v1 - self.ic1;
         self.ic2 = 2.0 * v2 - self.ic2;
         let y = if self.highpass {
@@ -766,7 +783,7 @@ impl DcfStage {
         } else {
             v2
         };
-        y.clamp(-FULL_SCALE, FULL_SCALE)
+        y.clamp(-limit, limit)
     }
 }
 
@@ -2282,6 +2299,15 @@ mod tests {
             let [a, b] = DcfStage::pair_from_registers(bytes, &t);
             assert_eq!((a.tune < 1.0, b.tune < 1.0), (tuned, tuned), "{bytes:?}");
             assert_eq!(a.q == t.dcf_q[3], bytes[0] & 3 == 3 && !tuned, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn dcf_headroom_follows_the_level_codes_of_both_stages() {
+        let t = IfftTables::new(44_100.0);
+        for (bytes, limit) in [([3, 3], 1.0), ([4, 0], 2.0), ([4, 4], 4.0), ([12, 8], 32.0)] {
+            let stages = DcfStage::pair_from_registers(bytes, &t);
+            assert_eq!(stages.map(|s| s.limit), [limit; 2], "{bytes:?}");
         }
     }
 
