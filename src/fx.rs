@@ -19,8 +19,12 @@ pub const ACTIVE_PATCH_RAM_OFFSET: usize = 0x0005_24BC; // 0x003524BC - 0x003000
 const DSP_RATE: f64 = 44_100.0;
 /// The chips send 20-bit words right-aligned in 24 bits to the DACs.
 const DAC_ALIGN: f32 = 16.0;
-/// Corner of the output coupling, which takes away the offset that the reverb program adds on purpose.
-const COUPLING_HZ: f64 = 3.0;
+/// Corner of each output coupling stage. Together they take away the offset that the reverb program
+/// adds on purpose. Number and corner are read from the phases of low notes in 30 additive factory
+/// presets; the recorder may have a share in them.
+const COUPLING_HZ: f64 = 17.4;
+/// Output coupling stages in a row; the last one also turns the signal upside down.
+const COUPLING_STAGES: usize = 3;
 /// Stereo send buses of the K015.
 pub const FX_BUSES: usize = 4;
 /// One frame of the send buses.
@@ -288,8 +292,8 @@ pub struct K5000EffectsRack {
     to_dsp: Resampler<{ 2 * FX_BUSES }>,
     from_dsp: Resampler<2>,
     resample: bool,
-    /// Offset that the output coupling holds back
-    offset: [f32; 2],
+    /// Offset that each output coupling stage holds back
+    offset: [[f32; COUPLING_STAGES]; 2],
     last: [f32; 2],
     /// The analogue EQ; the reference recordings were made without it
     pub enable_geq: bool,
@@ -330,7 +334,7 @@ impl K5000EffectsRack {
             to_dsp: Resampler::new(f64::from(sr), DSP_RATE),
             from_dsp: Resampler::new(DSP_RATE, f64::from(sr)),
             resample: (f64::from(sr) - DSP_RATE).abs() > 0.5,
-            offset: [0.0; 2],
+            offset: [[0.0; COUPLING_STAGES]; 2],
             last: [0.0; 2],
             enable_geq: true,
         }
@@ -345,7 +349,7 @@ impl K5000EffectsRack {
         self.geq.reset();
         self.to_dsp.history.fill([0.0; 2 * FX_BUSES]);
         self.from_dsp.history.fill([0.0; 2]);
-        self.offset = [0.0; 2];
+        self.offset = [[0.0; COUPLING_STAGES]; 2];
         self.last = [0.0; 2];
     }
 
@@ -415,9 +419,12 @@ impl K5000EffectsRack {
                 (from_q23(main.0) + from_q23(individual.0)) * DAC_ALIGN,
                 (from_q23(main.1) + from_q23(individual.1)) * DAC_ALIGN,
             ];
-            for (x, offset) in out.iter_mut().zip(&mut self.offset) {
-                *offset += rate * (*x - *offset);
-                *x -= *offset;
+            for (x, offsets) in out.iter_mut().zip(&mut self.offset) {
+                for offset in offsets {
+                    *offset += rate * (*x - *offset);
+                    *x -= *offset;
+                }
+                *x = -*x;
             }
             self.done.push(out);
         }

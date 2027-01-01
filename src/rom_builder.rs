@@ -458,16 +458,21 @@ fn generate_high_harmonics(idx: usize, mip_tier: u8) -> Vec<i16> {
         .collect()
 }
 
-/// Turns a harmonic's arbitrary phase to the one heard in recordings, in radians. Phases only matter
-/// where another source plays the same pitch: Anvil Bass (A057) layers #414 (index 413) with an
-/// additive source, and the old phases cancelled its 2nd and 3rd harmonics.
-fn harmonic_phase_shift(idx: usize, h: usize) -> f64 {
-    use std::f64::consts::{FRAC_PI_4, PI};
-    match (idx, h) {
-        (413, 2) => PI,
-        (413, 3) => FRAC_PI_4,
-        _ => 0.0,
-    }
+/// Common phase of all the harmonics of a synth cycle, in degrees, where recordings show one: they
+/// line up into the sharp pulse per cycle of a real saw, square or organ wave. Read from the phases
+/// of each harmonic in factory recordings that play the waves alone, and confirmed by the shape of
+/// the recorded waveform over all eight multiples of 45 degrees. The saw and pulse waves without a
+/// recording (#409 to #412, #415, #418, #419) follow the rest. Bandoneon (#404) and Nasty (#421)
+/// have uneven phases, as do the other acoustic cycles; those keep arbitrary ones.
+fn cycle_phase(idx: usize) -> Option<f64> {
+    let degrees = match idx {
+        398 => -45.0,
+        412 => 180.0,
+        421 => 45.0,
+        401 | 404 | 405 | 408..=411 | 413 | 414 | 416..=418 => 0.0,
+        _ => return None,
+    };
+    Some(f64::to_radians(degrees))
 }
 
 /// The one pad loop without detuned layers.
@@ -521,8 +526,7 @@ fn generate_fitted_wave(
     });
     for (voice, (cycles, gain)) in voices.into_iter().enumerate() {
         for (h, &level) in (1usize..).zip(levels) {
-            let phase =
-                std::f64::consts::PI * f64::from(rng.next_f32()) + harmonic_phase_shift(idx, h);
+            let phase = std::f64::consts::PI * f64::from(rng.next_f32());
             let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
             let amp = gain * 10f32.powf(-f32::from(level) / 20.0);
             let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
@@ -531,7 +535,7 @@ fn generate_fitted_wave(
             let phase = match (&phases, MMBASS_BEATS.get(h - 1)) {
                 (Some(low_peak), _) => low_peak[h - 1],
                 (None, Some(&beat)) if idx == MMBASS_LOOP => beat_phase(beat, voice),
-                _ => phase,
+                _ => cycle_phase(idx).unwrap_or(phase),
             };
             add_sine(&mut full, coloured, 16.0 * omega, phase);
             if h <= kept {
@@ -2757,6 +2761,24 @@ mod tests {
         let rms = (wave.iter().map(|s| s * s).sum::<f64>() / 4096.0).sqrt();
         let peak = wave.iter().fold(0.0f64, |pk, s| pk.max(s.abs()));
         assert!(peak < 2.0 * rms, "crest factor {}", peak / rms);
+    }
+
+    #[test]
+    fn harmonics_of_synth_cycles_line_up() {
+        let flat = [0; COLOUR_BANDS.len()];
+        for (idx, levels) in FITTED_SPECTRA.iter().filter(|w| w.0 == 412 || w.0 == 413) {
+            let wave = generate_fitted_wave(*idx, levels, &flat, 0.5, TIER_BASE);
+            let sign = cycle_phase(*idx).unwrap().cos();
+            for h in 1..=8 {
+                let turn = std::f64::consts::TAU * (32 * h) as f64 / wave.len() as f64;
+                let (sin, cos) =
+                    (wave.iter().enumerate()).fold((0.0, 0.0), |(sin, cos), (i, &x)| {
+                        let (s, c) = (turn * i as f64).sin_cos();
+                        (sin + f64::from(x) * s, cos + f64::from(x) * c)
+                    });
+                assert!(sign * sin > 20.0 * cos.abs(), "wave {idx}, harmonic {h}");
+            }
+        }
     }
 
     #[test]
