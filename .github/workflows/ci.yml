@@ -144,6 +144,12 @@ jobs:
           sleep 1
           auval -v aumu K5kr K500
 
+      # A file dialog must not take the DAW down, whatever macOS does with it.
+      - name: Open a file dialog in the Audio Unit
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: .github/check_dialog.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: k5000rs-${{ matrix.name }}
