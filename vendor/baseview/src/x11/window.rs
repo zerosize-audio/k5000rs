@@ -31,19 +31,15 @@ use crate::x11::visual_info::WindowVisualConfig;
 
 pub struct WindowHandle {
     raw_window_handle: Option<RawWindowHandle>,
-    close_requested: Arc<AtomicBool>,
     is_open: Arc<AtomicBool>,
+    /// Local patch: closing waits for the window's thread, see `zerosize_x11::WindowThread`.
+    thread: Option<zerosize_x11::WindowThread>,
 }
 
 impl WindowHandle {
     pub fn close(&mut self) {
-        if self.raw_window_handle.take().is_some() {
-            // FIXME: This will need to be changed from just setting an atomic to somehow
-            // synchronizing with the window being closed (using a synchronous channel, or
-            // by joining on the event loop thread).
-
-            self.close_requested.store(true, Ordering::Relaxed);
-        }
+        self.raw_window_handle = None;
+        self.thread = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -64,27 +60,8 @@ unsafe impl HasRawWindowHandle for WindowHandle {
 }
 
 pub(crate) struct ParentHandle {
-    close_requested: Arc<AtomicBool>,
+    pub stop: zerosize_x11::Stop,
     is_open: Arc<AtomicBool>,
-}
-
-impl ParentHandle {
-    pub fn new() -> (Self, WindowHandle) {
-        let close_requested = Arc::new(AtomicBool::new(false));
-        let is_open = Arc::new(AtomicBool::new(true));
-
-        let handle = WindowHandle {
-            raw_window_handle: None,
-            close_requested: Arc::clone(&close_requested),
-            is_open: Arc::clone(&is_open),
-        };
-
-        (Self { close_requested, is_open }, handle)
-    }
-
-    pub fn parent_did_drop(&self) -> bool {
-        self.close_requested.load(Ordering::Relaxed)
-    }
 }
 
 impl Drop for ParentHandle {
@@ -134,17 +111,18 @@ impl<'a> Window<'a> {
 
         let (tx, rx) = mpsc::sync_channel::<WindowOpenResult>(1);
 
-        let (parent_handle, mut window_handle) = ParentHandle::new();
+        let is_open = Arc::new(AtomicBool::new(true));
+        let open = Arc::clone(&is_open);
 
-        thread::spawn(move || {
+        let thread = zerosize_x11::WindowThread::spawn(move |stop| {
+            let parent_handle = ParentHandle { stop, is_open: open };
             Self::window_thread(Some(parent_id), options, build, tx.clone(), Some(parent_handle))
                 .unwrap();
         });
 
         let raw_window_handle = rx.recv().unwrap().unwrap();
-        window_handle.raw_window_handle = Some(raw_window_handle.0);
 
-        window_handle
+        WindowHandle { raw_window_handle: Some(raw_window_handle.0), is_open, thread: Some(thread) }
     }
 
     pub fn open_blocking<H, B>(options: WindowOpenOptions, build: B)
