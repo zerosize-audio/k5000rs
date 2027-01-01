@@ -6,6 +6,8 @@ mod win;
 mod x11;
 
 mod clipboard;
+#[cfg(any(target_os = "windows", test))]
+mod deferred;
 mod event;
 mod keyboard;
 mod mouse_cursor;
