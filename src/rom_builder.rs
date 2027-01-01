@@ -355,8 +355,9 @@ const TIER_SINGLE: u8 = 5; // single-zone (non mip-mapped) waves: legacy 28-harm
 const TIER_MMBASS: u8 = 6;
 /// F#3..B3 of a wave whose sound changes there, in a descriptor with 14 zones: <= 80 harmonics
 const TIER_F3: u8 = 7;
-/// Harmonics in that sample. An isolated Taurus C2 of a K5000W has them up to the 75th, level with
-/// the 41st, and nothing beyond but the interpolation images of a C4 root sampled at 44.1 kHz.
+/// Harmonics of the played key in that sample, which holds every half of them too. An isolated Taurus
+/// C2 of a K5000W has them up to the 75th, level with the 41st, and nothing beyond but the
+/// interpolation images of a C4 root sampled at 44.1 kHz.
 const MMBASS_HARMONICS: usize = 75;
 
 /// Whether `mip_tier` is one of the full-bandwidth low tiers (gets one-off layers such as breath air).
@@ -493,10 +494,7 @@ fn generate_fitted_wave(
 ) -> Vec<i16> {
     let texture = idx.checked_sub(391).and_then(|i| LOOP_NOISE.get(i));
     let (len, voices): (usize, Vec<(f64, f32)>) = if idx == MMBASS_LOOP {
-        let power: f32 = MMBASS_VOICES.iter().map(|v| v.1 * v.1).sum();
-        let norm = (1.605 / power).sqrt();
-        let voices = MMBASS_VOICES.map(|(cycles, level, _)| (cycles, level * norm));
-        (MMBASS_LEN, voices.to_vec())
+        (MMBASS_LEN, MMBASS_VOICES.map(|v| (v.0, 1.0)).to_vec())
     } else if texture.is_some() {
         // One cycle more or less in the loop is 6.8 cents.
         let cycles = match (idx, mip_tier) {
@@ -509,7 +507,15 @@ fn generate_fitted_wave(
     } else {
         (5_394, vec![(32.0, 1.0)])
     };
-    let kept = fitted_harmonic_limit(mip_tier);
+    let mut kept = fitted_harmonic_limit(mip_tier);
+    let mut fundamental = C4_HZ;
+    let mut levels: Vec<f32> = levels.iter().map(|&db| f32::from(db)).collect();
+    if idx == MMBASS_LOOP {
+        // An octave lower, so there are twice as many harmonics below the same limit.
+        kept *= 2;
+        fundamental /= 2.0;
+        levels = mmbass_levels(&levels);
+    }
     let mut rng = Rng::new((idx as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
     // The gain comes from the whole uncoloured wave, so the colour also sets the wave's level.
     // Every 16th sample is enough to find the peaks.
@@ -517,31 +523,31 @@ fn generate_fitted_wave(
     let mut full = vec![0.0f32; len / 16];
     let mut buf = vec![0.0f32; len];
     let mut high = vec![0.0f32; if texture.is_some() { len } else { 0 }];
-    let level_db = |h: usize, level: u8| {
-        colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h)
-            - f32::from(level)
+    let level_db = |h: usize, level: f32| {
+        colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h) - level
     };
     // With random phases the bright zone of #416 would have to be 6 dB quieter to stay in range.
     let phases = (idx == PULSE_CYCLE && mip_tier == TIER_C5).then(|| {
         let powers: Vec<f64> = (1..)
-            .zip(levels)
+            .zip(&levels)
             .map(|(h, &level)| 10f64.powf(f64::from(level_db(h, level)) / 10.0))
             .collect();
         low_peak_phases(&powers)
     });
     for (voice, (cycles, gain)) in voices.into_iter().enumerate() {
-        for (h, &level) in (1usize..).zip(levels) {
+        for (h, &level) in (1usize..).zip(&levels) {
             let phase = std::f64::consts::PI * f64::from(rng.next_f32());
             let omega = std::f64::consts::TAU * cycles * h as f64 / len as f64;
-            let amp = gain * 10f32.powf(-f32::from(level) / 20.0);
-            let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
+            let amp = gain * 10f32.powf(-level / 20.0);
+            let shape =
+                colour_at(colour, h as f32 * fundamental) + tier_harmonic_gain(idx, mip_tier, h);
             let coloured = amp * 10f32.powf(shape / 20.0);
             add_sine(&mut plain, amp, 16.0 * omega, phase);
             let phase = match &phases {
                 Some(low_peak) => low_peak[h - 1],
                 None if idx == MMBASS_LOOP => {
-                    let start = MMBASS_VOICES[voice].2;
-                    std::f64::consts::TAU * (h as f64 * start + MMBASS_ANGLE)
+                    let start = MMBASS_VOICES[voice].1;
+                    std::f64::consts::TAU * h as f64 * start
                 }
                 None => cycle_phase(idx).unwrap_or(phase),
             };
@@ -580,9 +586,9 @@ fn generate_fitted_wave(
         let rms = (buf.iter().map(|s| s * s).sum::<f32>() / len as f32).sqrt();
         gain = MMBASS_RMS * 32767.0 / rms;
     }
-    buf.iter()
-        .map(|&s| (s * gain).clamp(-32767.0, 32767.0).round() as i16)
-        .collect()
+    // The gain comes from every 16th sample, which can miss the tip of a sharp pulse.
+    let gain = gain.min(32767.0 / peak(&buf));
+    buf.iter().map(|&s| (s * gain).round() as i16).collect()
 }
 
 /// The tallest peak that easing should leave in the breathy loop, relative to its RMS.
@@ -822,19 +828,34 @@ const DIGI_EP_CYCLE: usize = 400;
 /// wave louder, which fits that recording better.
 const PULSE_C5: [i8; 16] = [0, 4, 7, 7, -4, 0, 1, 8, 6, 3, 7, 7, 7, 9, 4, 2];
 
-/// #398 MMBass Loop, index 397. Its 2nd harmonic is 2 to 3 dB weaker than fitted.
+/// #398 MMBass Loop, index 397.
 const MMBASS_LOOP: usize = 397;
 
-/// Oscillators of the MMBass loop (#398) as (cycles per loop, level, start as part of a cycle).
-/// The sound is a sampled analog bass: all overtones of an oscillator start together and make one
-/// sharp pulse per cycle, which a real K5000W (Taurus) and factory preset A032 both show. The
-/// second oscillator's start is read from A032, which plays the loop alone.
-const MMBASS_VOICES: [(f64, f32, f64); 2] = [(384.0, 1.0, 0.0), (382.0, 0.5, 0.37)];
-const MMBASS_LEN: usize = 64_728;
-/// Turns the pulse so that its asymmetry matches the same two recordings.
-const MMBASS_ANGLE: f64 = 150.0 / 360.0;
-/// Loudness of the loop. About 0.1 % of the samples, the tips of the pulses, clip at this level.
+/// Oscillators of the MMBass loop (#398) as (cycles per loop, start as part of a cycle). Stacking
+/// the cycles of an isolated K5000W note (Taurus) shows three saws of the same level, 9.4 cents
+/// apart around the pitch of the note. Neighbours are one cycle per loop apart. All overtones start
+/// at phase 0: plain saws come closest to the real waveform and, unlike saws with turned phases, fit
+/// into 16 bits at this loudness. Cut tips filled the gaps between the overtones with a haze 12 dB
+/// above the real note's, which sounded like a low-rate MP3.
+const MMBASS_VOICES: [(f64, f64); 3] = [(185.0, 0.485), (184.0, -0.035), (183.0, 0.105)];
+/// 184 cycles at C3: the sample sounds an octave below its key. Taurus shows it, whose additive
+/// layers give away the key, and the factory presets tune the wave up to make up for it: PBendMin
+/// by 19 semitones in a chord of 0, 4 and 7, Fifth by 12 next to layers at 7 and -5.
+const MMBASS_LEN: usize = 62_031;
+/// The fundamental is this much stronger than the next harmonic, in dB.
+const MMBASS_FUNDAMENTAL: f32 = 4.0;
+/// Loudness of the loop.
 const MMBASS_RMS: f32 = 0.288;
+
+/// Levels of all harmonics of the bass, in -dB, from a table that holds every second one.
+fn mmbass_levels(even: &[f32]) -> Vec<f32> {
+    let mut below = even[0];
+    let mut all: Vec<f32> = (even.iter())
+        .flat_map(|&level| [(std::mem::replace(&mut below, level) + level) / 2.0, level])
+        .collect();
+    all[0] -= MMBASS_FUNDAMENTAL;
+    all
+}
 
 /// Phases that keep the peak of a sum of sines with these powers low (Schroeder, 1970).
 fn low_peak_phases(powers: &[f64]) -> Vec<f64> {
@@ -899,8 +920,6 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (DIGI_EP_CYCLE, _, 34 | 41) => 14.0,
         (DIGI_EP_CYCLE, _, 29 | 36 | 43) => 22.0,
         (410, ..) => measured(&WAVE_410),
-        (MMBASS_LOOP, TIER_MMBASS, 2) => -2.0,
-        (MMBASS_LOOP, TIER_C5, 2) => -3.0,
         (395 | 412, _, 3) => WAVE_395_412_THIRD,
         (407, _, 3) => WAVE_407_THIRD,
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
@@ -1912,26 +1931,27 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     0.50,
                 ),
                 // Omnibus 8 (#464, Steel & Thumper): deep pulsing groove under inharmonic tones. The
-                // sharp filter sweep of Steel (A058) picks these out at the same ratios to the key on
-                // E3, B3, A#3 and D#3; their levels are medians over those notes.
+                // sharp filter sweep of Steel (A058) picks these out at the same pitch ratios on
+                // E3, B3, A#3 and D#3; their levels are medians over those notes. Like
+                // the bass loop beside it there, the wave sounds an octave below its key.
                 _ => (
                     &[
-                        (128.0, 1.00),
-                        (192.0, 0.46),
-                        (256.0, 0.62),
-                        (326.0, 0.16),
-                        (384.0, 0.34),
-                        (420.0, 0.14),
-                        (512.0, 0.28),
-                        (640.0, 0.20),
-                        (867.0, 0.316),
-                        (972.0, 0.07),
-                        (1039.0, 0.045),
-                        (1332.0, 0.35),
-                        (1562.0, 0.126),
-                        (1948.0, 0.045),
-                        (3860.0, 0.03),
-                        (4109.0, 0.04),
+                        (64.0, 1.00),
+                        (96.0, 0.46),
+                        (128.0, 0.62),
+                        (163.0, 0.16),
+                        (192.0, 0.34),
+                        (210.0, 0.14),
+                        (256.0, 0.28),
+                        (320.0, 0.20),
+                        (434.0, 0.316),
+                        (486.0, 0.07),
+                        (520.0, 0.045),
+                        (666.0, 0.35),
+                        (781.0, 0.126),
+                        (974.0, 0.045),
+                        (1930.0, 0.03),
+                        (2055.0, 0.04),
                     ],
                     2.0,
                     0.54,
@@ -2822,15 +2842,37 @@ mod tests {
     #[test]
     fn mmbass_loop_is_a_train_of_pulses() {
         let (_, levels) = FITTED_SPECTRA.iter().find(|w| w.0 == MMBASS_LOOP).unwrap();
-        let flat = [0; COLOUR_BANDS.len()];
+        let colour = WAVE_COLOUR.iter().find(|w| w.0 == MMBASS_LOOP);
+        let colour = colour.map_or([0; COLOUR_BANDS.len()], |w| w.1);
         for tier in [TIER_MMBASS, TIER_C5] {
-            let wave = generate_fitted_wave(MMBASS_LOOP, levels, &flat, 1.0, tier);
+            let wave = generate_fitted_wave(MMBASS_LOOP, levels, &colour, 1.0, tier);
             let wave: Vec<f32> = wave.iter().map(|&s| f32::from(s) / 32767.0).collect();
             // Overtones with arbitrary phases stay near 3.
             let steps: Vec<f32> = wave.windows(2).map(|w| w[1] - w[0]).collect();
             assert!(crest(&steps) > 4.5, "zone {tier}: {}", crest(&steps));
             let rms = (wave.iter().map(|s| s * s).sum::<f32>() / wave.len() as f32).sqrt();
             assert!((rms / MMBASS_RMS - 1.0).abs() < 0.03, "zone {tier}: {rms}");
+        }
+    }
+
+    #[test]
+    fn fitted_waves_are_never_cut_at_full_scale() {
+        for (row, (idx, levels)) in FITTED_SPECTRA.iter().enumerate() {
+            let tiers = if *idx == MMBASS_LOOP {
+                vec![TIER_MMBASS, TIER_C5]
+            } else {
+                vec![[TIER_BASE, TIER_C6, TIER_C7][row % 3]]
+            };
+            for tier in tiers {
+                let colour = [0; COLOUR_BANDS.len()];
+                let wave = generate_fitted_wave(*idx, levels, &colour, 0.95, tier);
+                let full = wave.iter().filter(|s| s.unsigned_abs() >= 32767).count();
+                // A few equal peaks may round to full scale; the cut bass loop had 0.2 %.
+                assert!(
+                    full * 1000 < wave.len(),
+                    "wave {idx}, zone {tier}: {full} samples"
+                );
+            }
         }
     }
 
