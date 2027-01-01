@@ -153,7 +153,7 @@ impl IfftTables {
         let ff_mod_bands = env_f("K5000_FF_MOD", FF_MOD_BANDS);
         let dcf_hz = env_f("K5000_DCF_HZ", DCF_HZ_PER_UNIT);
         for (code, slot) in dcf_cutoff_lut.iter_mut().enumerate() {
-            *slot = k018_float(code as u32, 5) as f32 * dcf_hz;
+            *slot = k015_cutoff_units(code as u8) * dcf_hz;
         }
         // Calibration aids: comma-separated per-code tables
         let env_4 = |k: &str, d: [f32; 4]| {
@@ -698,9 +698,22 @@ const DCF_RESONANCE_STAGES: [[usize; 2]; 8] = [
     [3, 3],
 ];
 
+/// K015 cutoff byte -> units of `DCF_HZ_PER_UNIT` (3-bit exponent, 5-bit mantissa).
+///
+/// As in the chip's LFO speed, the mantissa keeps its hidden one at exponent 0, so the filter never
+/// closes below 79 Hz. A real K5000W note (Gorgizmo) holds its 65 Hz fundamental while the envelope
+/// takes the code down to the bottom; a plain mantissa loses up to 27 dB there. In the recording of
+/// The Deep (A027) the octave around 85 Hz goes from 18 to 2 dB too quiet.
+fn k015_cutoff_units(code: u8) -> f32 {
+    match code {
+        0..32 => 0.5 * (32.0 + f32::from(code)),
+        _ => k018_float(u32::from(code), 5) as f32,
+    }
+}
+
 /// Cutoff in Hz for a panel cutoff value 0..127; the OS doubles it into the 8-bit chip code.
 pub fn dcf_panel_cutoff_hz(cutoff: u8) -> f32 {
-    k018_float(u32::from(cutoff.min(127)) * 2, 5) as f32 * DCF_HZ_PER_UNIT
+    k015_cutoff_units(cutoff.min(127) * 2) * DCF_HZ_PER_UNIT
 }
 
 /// Magnitude of the two-stage DCF at `hz` for panel settings, without envelope or key tracking.
@@ -1918,6 +1931,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cutoff_keeps_its_hidden_one_at_the_lowest_codes() {
+        let hz: Vec<f32> = (0..=255u8)
+            .map(|code| k015_cutoff_units(code) * DCF_HZ_PER_UNIT)
+            .collect();
+        assert!((hz[0] - 79.2).abs() < 0.1, "{}", hz[0]);
+        assert!(hz.array_windows().all(|[a, b]| a < b));
+        // The steps double from one exponent to the next, also across code 32.
+        assert!(((hz[33] - hz[32]) / (hz[32] - hz[31]) - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn real_packed_ifft_matches_direct_sine_sum() {
         let ifft = IfftTables::new(44_100.0);
         // Odd, even, first and last partial of the group
@@ -2182,7 +2206,7 @@ mod tests {
 
     #[test]
     fn dcf_panel_cutoff_spans_the_audio_band() {
-        assert_eq!(dcf_panel_cutoff_hz(0), 0.0);
+        assert!((dcf_panel_cutoff_hz(0) - 79.2).abs() < 0.1);
         assert!((dcf_panel_cutoff_hz(127) - 19_642.0).abs() < 1.0);
         // 16 panel steps per octave
         assert_eq!(dcf_panel_cutoff_hz(80), 2.0 * dcf_panel_cutoff_hz(64));
