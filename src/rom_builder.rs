@@ -492,7 +492,12 @@ fn generate_fitted_wave(
     mip_tier: u8,
 ) -> Vec<i16> {
     let texture = idx.checked_sub(391).and_then(|i| LOOP_NOISE.get(i));
-    let (len, voices): (usize, Vec<(f64, f32)>) = if texture.is_some() {
+    let (len, voices): (usize, Vec<(f64, f32)>) = if idx == MMBASS_LOOP {
+        let power: f32 = MMBASS_VOICES.iter().map(|v| v.1 * v.1).sum();
+        let norm = (1.605 / power).sqrt();
+        let voices = MMBASS_VOICES.map(|(cycles, level, _)| (cycles, level * norm));
+        (MMBASS_LEN, voices.to_vec())
+    } else if texture.is_some() {
         // One cycle more or less in the loop is 6.8 cents.
         let cycles = match (idx, mip_tier) {
             (BEEF_LOOP, _) => 256..=256,
@@ -532,10 +537,13 @@ fn generate_fitted_wave(
             let shape = colour_at(colour, h as f32 * C4_HZ) + tier_harmonic_gain(idx, mip_tier, h);
             let coloured = amp * 10f32.powf(shape / 20.0);
             add_sine(&mut plain, amp, 16.0 * omega, phase);
-            let phase = match (&phases, MMBASS_BEATS.get(h - 1)) {
-                (Some(low_peak), _) => low_peak[h - 1],
-                (None, Some(&beat)) if idx == MMBASS_LOOP => beat_phase(beat, voice),
-                _ => cycle_phase(idx).unwrap_or(phase),
+            let phase = match &phases {
+                Some(low_peak) => low_peak[h - 1],
+                None if idx == MMBASS_LOOP => {
+                    let start = MMBASS_VOICES[voice].2;
+                    std::f64::consts::TAU * (h as f64 * start + MMBASS_ANGLE)
+                }
+                None => cycle_phase(idx).unwrap_or(phase),
             };
             add_sine(&mut full, coloured, 16.0 * omega, phase);
             if h <= kept {
@@ -546,7 +554,7 @@ fn generate_fitted_wave(
         }
     }
     let peak = |x: &[f32]| x.iter().fold(1e-6f32, |pk, s| pk.max(s.abs()));
-    let gain = (target_peak / peak(&plain)).min(0.95 / peak(&full)) * 32767.0;
+    let mut gain = (target_peak / peak(&plain)).min(0.95 / peak(&full)) * 32767.0;
     if let Some(&(low_noise, high_noise)) = texture {
         // Multiplying by slow noise fills the gaps between harmonics and follows their envelope.
         for (part, amount, seed) in [(&mut buf, low_noise, 1u64), (&mut high, high_noise, 2)] {
@@ -567,6 +575,10 @@ fn generate_fitted_wave(
             }
             ease_loop_peaks(&mut buf);
         }
+    }
+    if idx == MMBASS_LOOP {
+        let rms = (buf.iter().map(|s| s * s).sum::<f32>() / len as f32).sqrt();
+        gain = MMBASS_RMS * 32767.0 / rms;
     }
     buf.iter()
         .map(|&s| (s * gain).clamp(-32767.0, 32767.0).round() as i16)
@@ -620,14 +632,13 @@ fn ease_loop_peaks(buf: &mut [f32]) {
 /// Omnibus Loop 8 (Kawai #464).
 const OMNIBUS_8: usize = 463;
 
-/// Noise modulation of the pad loops #392..#398, as (up to the 5th harmonic, above it). Most have
-/// none: clean recordings of a real K5000W (Taurus, Rezonato) show 80 to 97 dB below full scale
-/// between the harmonics of #398. The factory demo recordings carry noise of their own that
+/// Noise modulation of the pad loops #392..=#397, as (up to the 5th harmonic, above it). Most have
+/// none: a clean recording of a real K5000W (Taurus) shows 80 to 90 dB below full scale between
+/// the overtones. The factory demo recordings carry noise of their own that
 /// follows the signal, also in purely additive patches, and must not be copied into the waves.
-const LOOP_NOISE: [(f32, f32); 7] = [
+const LOOP_NOISE: [(f32, f32); 6] = [
     (0.05, 0.25),
     (0.15, 0.4),
-    (0.0, 0.0),
     (0.0, 0.0),
     (0.0, 0.0),
     (0.0, 0.0),
@@ -814,21 +825,16 @@ const PULSE_C5: [i8; 16] = [0, 4, 7, 7, -4, 0, 1, 8, 6, 3, 7, 7, 7, 9, 4, 2];
 /// #398 MMBass Loop, index 397. Its 2nd harmonic is 2 to 3 dB weaker than fitted.
 const MMBASS_LOOP: usize = 397;
 
-/// Where the first harmonics of [`MMBASS_LOOP`] swell and fade within the loop, one [`beat_phase`]
-/// number each. Chosen so that the seven detuned voices beat like the harmonic levels measured over
-/// time in a recording of the factory preset PWMbass (A032); the higher harmonics stay random. Over
-/// the six factory presets with the wave this is 0.15 dB closer on average: A032 gains 0.93 and A050
-/// 0.17, A008, A018 and A019 lose 0.06 to 0.12.
-const MMBASS_BEATS: [u32; 12] = [
-    1811, 1212, 2457, 1220, 2097, 224, 2887, 2616, 2179, 278, 1089, 99,
-];
-
-/// Start phase of one detuned voice for the beat pattern `beat`: multiples of the square roots of
-/// the primes spread over the circle without repeating, so one number stands for a set of phases.
-fn beat_phase(beat: u32, voice: usize) -> f64 {
-    const PRIMES: [f64; 7] = [2.0, 3.0, 5.0, 7.0, 11.0, 13.0, 17.0];
-    std::f64::consts::TAU * (f64::from(beat) * PRIMES[voice].sqrt()).fract()
-}
+/// Oscillators of the MMBass loop (#398) as (cycles per loop, level, start as part of a cycle).
+/// The sound is a sampled analog bass: all overtones of an oscillator start together and make one
+/// sharp pulse per cycle, which a real K5000W (Taurus) and factory preset A032 both show. The
+/// second oscillator's start is read from A032, which plays the loop alone.
+const MMBASS_VOICES: [(f64, f32, f64); 2] = [(384.0, 1.0, 0.0), (382.0, 0.5, 0.37)];
+const MMBASS_LEN: usize = 64_728;
+/// Turns the pulse so that its asymmetry matches the same two recordings.
+const MMBASS_ANGLE: f64 = 150.0 / 360.0;
+/// Loudness of the loop. About 0.1 % of the samples, the tips of the pulses, clip at this level.
+const MMBASS_RMS: f32 = 0.288;
 
 /// Phases that keep the peak of a sum of sines with these powers low (Schroeder, 1970).
 fn low_peak_phases(powers: &[f64]) -> Vec<f64> {
@@ -2814,8 +2820,26 @@ mod tests {
     }
 
     #[test]
+    fn mmbass_loop_is_a_train_of_pulses() {
+        let (_, levels) = FITTED_SPECTRA.iter().find(|w| w.0 == MMBASS_LOOP).unwrap();
+        let flat = [0; COLOUR_BANDS.len()];
+        for tier in [TIER_MMBASS, TIER_C5] {
+            let wave = generate_fitted_wave(MMBASS_LOOP, levels, &flat, 1.0, tier);
+            let wave: Vec<f32> = wave.iter().map(|&s| f32::from(s) / 32767.0).collect();
+            // Overtones with arbitrary phases stay near 3.
+            let steps: Vec<f32> = wave.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(crest(&steps) > 4.5, "zone {tier}: {}", crest(&steps));
+            let rms = (wave.iter().map(|s| s * s).sum::<f32>() / wave.len() as f32).sqrt();
+            assert!((rms / MMBASS_RMS - 1.0).abs() < 0.03, "zone {tier}: {rms}");
+        }
+    }
+
+    #[test]
     fn pad_loops_have_no_tall_peaks() {
-        for (idx, levels) in FITTED_SPECTRA.iter().filter(|w| (391..=397).contains(&w.0)) {
+        for (idx, levels) in FITTED_SPECTRA
+            .iter()
+            .filter(|w| (391..MMBASS_LOOP).contains(&w.0))
+        {
             let flat = [0; COLOUR_BANDS.len()];
             let wave = generate_fitted_wave(*idx, levels, &flat, 0.5, TIER_BASE);
             for tier in [TIER_BASE, TIER_C5] {
