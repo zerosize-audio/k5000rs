@@ -617,6 +617,9 @@ fn ease_loop_peaks(buf: &mut [f32]) {
     buf.iter_mut().for_each(|s| *s *= restore);
 }
 
+/// Omnibus Loop 8 (Kawai #464).
+const OMNIBUS_8: usize = 463;
+
 /// Noise modulation of the pad loops #392..#398, as (up to the 5th harmonic, above it). Most have
 /// none: clean recordings of a real K5000W (Taurus, Rezonato) show 80 to 97 dB below full scale
 /// between the harmonics of #398. The factory demo recordings carry noise of their own that
@@ -1902,26 +1905,53 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     4.0,
                     0.50,
                 ),
-                // Omnibus 8 (#464, Steel & Thumper): deep pulsing metallic/sub-harmonic industrial groove
+                // Omnibus 8 (#464, Steel & Thumper): deep pulsing groove under inharmonic tones. The
+                // sharp filter sweep of Steel (A058) picks these out at the same ratios to the key on
+                // E3, B3, A#3 and D#3; their levels are medians over those notes.
                 _ => (
                     &[
                         (128.0, 1.00),
                         (192.0, 0.46),
                         (256.0, 0.62),
+                        (326.0, 0.16),
                         (384.0, 0.34),
+                        (420.0, 0.14),
                         (512.0, 0.28),
                         (640.0, 0.20),
+                        (867.0, 0.316),
+                        (972.0, 0.07),
+                        (1039.0, 0.045),
+                        (1332.0, 0.35),
+                        (1562.0, 0.126),
+                        (1948.0, 0.045),
+                        (3860.0, 0.03),
+                        (4109.0, 0.04),
                     ],
                     2.0,
                     0.54,
                 ),
             };
+            let inharmonic = idx == OMNIBUS_8;
+            // This step keeps the peak of the sixteen tones low.
+            let phase_step = if inharmonic { 1.8 } else { 0.55 };
+            // 28 is the harmonic count of the legacy base, so this is the tier's own limit.
+            let top_cycles = 128.0 * cap_harmonics(28, mip_tier) as f64;
             for (pi, &(cyc, a)) in partials.iter().enumerate() {
-                if pi >= max_h {
+                let audible = if inharmonic {
+                    cyc <= top_cycles
+                } else {
+                    pi < max_h
+                };
+                if !audible {
                     break;
                 }
                 let w = std::f64::consts::TAU * cyc / (n as f64);
-                add_sine(&mut out, a, w, (pi as f64) * 0.55 + (variant as f64) * 0.4);
+                add_sine(
+                    &mut out,
+                    a,
+                    w,
+                    (pi as f64) * phase_step + (variant as f64) * 0.4,
+                );
             }
             for (i, x) in out.iter_mut().enumerate() {
                 let t = (i as f32) / (n as f32);
