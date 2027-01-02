@@ -88,8 +88,8 @@ impl BgView {
             6 => Self::Amp,
             7 => Self::Mod,
             8 => Self::Fx,
-            9 => Self::Analyzer,
-            10 => Self::Rom,
+            9 | 10 => Self::Analyzer,
+            11 => Self::Rom,
             _ => Self::Setup,
         }
     }

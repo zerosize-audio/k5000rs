@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{Control, Shared};
 use crate::os_files::{load_settings, PluginSettings};
 use crate::patch::SinglePatch;
+use crate::xmod::Seat;
 
 /// Native design canvas size (identical 4:3 Swiss grid proportions to Bluebox).
 pub const DESIGN_SIZE: (u32, u32) = (1280, 960);
@@ -198,6 +199,10 @@ pub struct K5000Params {
     #[persist = "saved-project"]
     pub saved_project: SavedProjectField,
 
+    /// The synth's id, name and routes.
+    #[persist = "xmod"]
+    pub xmod: Seat,
+
     #[id = "master_gain"]
     pub master_gain: FloatParam,
 
@@ -224,16 +229,39 @@ pub struct K5000Params {
 
     #[id = "fx_enable"]
     pub fx_enable: BoolParam,
+
+    #[id = "macro1"]
+    pub macro1: FloatParam,
+    #[id = "macro2"]
+    pub macro2: FloatParam,
+    #[id = "macro3"]
+    pub macro3: FloatParam,
+    #[id = "macro4"]
+    pub macro4: FloatParam,
+}
+
+/// Moves nothing here; it is there for other synths to follow.
+fn macro_param(name: &str) -> FloatParam {
+    FloatParam::new(name, 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_unit(" %")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+        .with_string_to_value(formatters::s2v_f32_percentage())
 }
 
 impl K5000Params {
     pub fn new() -> Self {
+        Self::with_seat(Seat::default())
+    }
+
+    /// `xmod` is the seat of the synth that these belong to.
+    pub fn with_seat(xmod: Seat) -> Self {
         let settings = load_settings();
         let fx_en = settings.enable_fx;
         Self {
             editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
             settings: RwLock::new(settings),
             saved_project: SavedProjectField::new(),
+            xmod,
             master_gain: FloatParam::new(
                 "Master Gain",
                 util::db_to_gain(0.0),
@@ -255,7 +283,15 @@ impl K5000Params {
             macro_release: IntParam::new("DCA Release", 48, IntRange::Linear { min: 0, max: 127 }),
             macro_reverb: IntParam::new("Reverb Wet", 28, IntRange::Linear { min: 0, max: 100 }),
             fx_enable: BoolParam::new("Effects Rack", fx_en),
+            macro1: macro_param("Macro 1"),
+            macro2: macro_param("Macro 2"),
+            macro3: macro_param("Macro 3"),
+            macro4: macro_param("Macro 4"),
         }
+    }
+
+    pub fn macros(&self) -> [f32; 4] {
+        [&self.macro1, &self.macro2, &self.macro3, &self.macro4].map(FloatParam::value)
     }
 }
 

@@ -14,6 +14,10 @@ k5000-rs = { path = "../.." }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 zerosize-ui = { git = "https://github.com/zerosize-audio/ui.git", branch = "main" }
+# Modulation between all synths on a computer. See src/xmod.rs.
+zerosize-xmod = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
+zerosize-xmod-link = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
+zerosize-xmod-ui = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
 rtrb = "0.3"
 crossbeam-queue = "0.3"
 serde = { version = "1", features = ["derive"] }

@@ -7,6 +7,7 @@
 //! - K016-FP 3× Effects DSP interface (bit-banged SPI PRAM/CRAM capture + firmware-driven FX/EQ rack)
 
 use crate::fx::{K5000EffectsRack, FX_BUSES};
+use crate::patchbay::{factor, FxMoves, Moves, Patchbay, Socket};
 use crate::rom_builder::sample_len;
 use std::f32::consts::{PI, TAU};
 
@@ -43,6 +44,7 @@ const K018_CLIP_LEVEL: f32 = 1.4;
 /// additive patches fit best at 4.95 (4.4: +0.17 dB, 5.4: +0.21 dB, best exponential law: +0.05 dB),
 /// i.e. 20 kHz for code 255.
 const DCF_HZ_PER_UNIT: f32 = 4.95;
+const DCF_STEPS_PER_OCTAVE: f32 = 32.0;
 /// Per-sample smoothing of the K015 volume when the OS takes the voice over.
 const DCA_SLEW: f32 = 0.015;
 /// Per-sample smoothing when the volume code drops. Measured: over 258 note ends in the recordings of the
@@ -90,6 +92,7 @@ const FF_BANDS_PER_SEMITONE: f32 = 1.0;
 const FF_BAND_OFFSET: f32 = 0.0;
 
 /// Precomputed 128-point real-packed Radix-2 IFFT tables + static hardware LUTs (zero runtime trig/powf).
+#[derive(Clone)]
 struct IfftTables {
     bitrev: [u8; IFFT_HALF],
     tw_re: [f32; IFFT_HALF / 2],
@@ -473,7 +476,7 @@ pub struct AdditiveVoice {
     pub dca_target: f32,
     dca_ramp: DcaRamp,
     /// Hardware attack ramp, 0 to 1, applied ahead of the filter.
-    attack_gain: f32,
+    pub(crate) attack_gain: f32,
     /// Cutoff currently applied, in Hz (after ramp, smoothing and LFO).
     pub dcf_cutoff_hz: f32,
     /// Smoothed cutoff register value (0..255) and the hardware ramp state.
@@ -563,6 +566,159 @@ pub struct AdditiveVoice {
     /// Current LFO cutoff offset (register steps) and DCA multiplier.
     pub lfo_cut_steps: f32,
     pub lfo_dca_mul: f32,
+    /// The LFO itself, and its phase while nothing in the patch uses it. Only known while others listen.
+    pub(crate) lfo_value: f32,
+    lfo_idle_phase: f32,
+}
+
+/// What moves a voice's LFO.
+struct LfoMoves {
+    /// Factor.
+    speed: f32,
+    cents: f32,
+    /// Cutoff code.
+    growl: f32,
+    /// 1 for the whole range.
+    tremolo: f32,
+    /// Let the LFO run even if the patch does not use it, for those who listen.
+    listen: bool,
+}
+
+impl LfoMoves {
+    const NONE: Self = Self {
+        speed: 1.0,
+        cents: 0.0,
+        growl: 0.0,
+        tremolo: 0.0,
+        listen: false,
+    };
+
+    fn of(moves: &Moves, listen: bool) -> Self {
+        Self {
+            speed: moves.add(Socket::LfoSpeed, 0).clamp(-8.0, 8.0).exp2(),
+            cents: moves.add(Socket::Vibrato, 0) * 100.0,
+            growl: moves.add(Socket::Growl, 0) * DCF_STEPS_PER_OCTAVE,
+            tremolo: moves.add(Socket::Tremolo, 0),
+            listen,
+        }
+    }
+}
+
+/// What moves a voice's harmonics, for one frame of them.
+struct HarmonicMoves {
+    /// Highest factor on the pitch.
+    raise: f64,
+    /// Bands.
+    formant: f32,
+    formant_depth: f32,
+    formant_speed: f32,
+    /// Exponent of the number of the harmonic.
+    tilt: f32,
+    even: f32,
+    odd: f32,
+    speed: f32,
+}
+
+impl HarmonicMoves {
+    const SOCKETS: [Socket; 9] = [
+        Socket::Pitch,
+        Socket::Fm,
+        Socket::Formant,
+        Socket::FormantDepth,
+        Socket::FormantSpeed,
+        Socket::Tilt,
+        Socket::Even,
+        Socket::Odd,
+        Socket::HarmonicSpeed,
+    ];
+
+    fn of(moves: &Moves, i: usize) -> Self {
+        let speed = |socket| moves.add(socket, i).clamp(-8.0, 8.0).exp2();
+        Self {
+            raise: pitch_factor(moves, i).max(1.0) + f64::from(moves.add(Socket::Fm, i).abs()),
+            formant: moves.add(Socket::Formant, i).clamp(-128.0, 128.0),
+            formant_depth: moves.add(Socket::FormantDepth, i),
+            formant_speed: speed(Socket::FormantSpeed),
+            tilt: moves.add(Socket::Tilt, i).clamp(-4.0, 4.0),
+            even: factor(moves.add(Socket::Even, i)),
+            odd: factor(moves.add(Socket::Odd, i)),
+            speed: speed(Socket::HarmonicSpeed),
+        }
+    }
+
+    /// Factor on partial `n`, counted from 1. Where the harmonics fall, the first one stays; where they rise, the
+    /// fourth. None gets louder than four times.
+    fn level(&self, n: usize) -> f32 {
+        let level = if n.is_multiple_of(2) {
+            self.even
+        } else {
+            self.odd
+        };
+        let tilt = if self.tilt == 0.0 {
+            1.0
+        } else {
+            let still = if self.tilt > 0.0 { 4.0 } else { 1.0 };
+            (n as f32 / still).powf(self.tilt).min(4.0)
+        };
+        level * tilt
+    }
+}
+
+/// Factor on the rate of a voice; negative is backwards.
+#[inline]
+fn turn(moves: &Moves, i: usize) -> f64 {
+    pitch_factor(moves, i) + f64::from(moves.add(Socket::Fm, i))
+}
+
+fn pitch_factor(moves: &Moves, i: usize) -> f64 {
+    moves.at(Socket::Pitch, i).map_or(1.0, |semitones| {
+        f64::from((semitones.clamp(-120.0, 120.0) / 12.0).exp2())
+    })
+}
+
+/// What moves a voice's two filter stages. They take a new cutoff every [`Self::STEP`] samples.
+struct FilterMoves {
+    hz: f32,
+    q: [f32; 2],
+    sr: f32,
+}
+
+impl FilterMoves {
+    const STEP: usize = 4;
+
+    /// Nothing if neither the cutoff nor the resonance moves.
+    fn of(moves: &Moves, voice: &AdditiveVoice, sr: f32) -> Option<Self> {
+        moves
+            .at(Socket::Cutoff, 0)
+            .or(moves.at(Socket::Resonance, 0))?;
+        Some(Self {
+            hz: voice.dcf_cutoff_hz,
+            q: voice.dcf_stage.map(|stage| stage.q),
+            sr,
+        })
+    }
+
+    fn apply(&self, moves: &Moves, i: usize, stages: [&mut DcfStage; 2]) {
+        let cutoff = self.hz * moves.add(Socket::Cutoff, i).clamp(-16.0, 16.0).exp2();
+        // The whole range of the stages' Q is a little less than five octaves.
+        let resonance = (moves.add(Socket::Resonance, i) * 5.0)
+            .clamp(-5.0, 5.0)
+            .exp2();
+        for (stage, q) in stages.into_iter().zip(self.q) {
+            stage.q = (q * resonance).clamp(0.5, 20.0);
+            let hz = (cutoff * stage.tune).clamp(20.0, self.sr * 0.45);
+            stage.set_cutoff((PI * hz / self.sr).tan());
+            stage.set_limit(hz);
+        }
+    }
+
+    /// The voice keeps its own resonance and works out its cutoff again.
+    fn take_back(&self, voice: &mut AdditiveVoice) {
+        for (stage, q) in voice.dcf_stage.iter_mut().zip(self.q) {
+            stage.q = q;
+        }
+        voice.dcf_cutoff_hz = f32::NAN;
+    }
 }
 
 impl Default for AdditiveVoice {
@@ -595,6 +751,8 @@ impl Default for AdditiveVoice {
             lfo_pitch_mul: 1.0,
             lfo_cut_steps: 0.0,
             lfo_dca_mul: 1.0,
+            lfo_value: 0.0,
+            lfo_idle_phase: 0.0,
             dca_fall: DCA_FALL,
             pan_l: 0.707,
             pan_r: 0.707,
@@ -885,6 +1043,20 @@ fn k015_lfo_cents(depth: u8) -> f32 {
         })
 }
 
+/// The LFO at phase `ph`, or `None` for the random wave.
+fn lfo_wave(wave: u8, ph: f32) -> Option<f32> {
+    Some(match wave {
+        1 => 1.0 - 4.0 * ((ph + 0.25).fract() - 0.5).abs(), // triangle
+        // Square: Modula flips by one octave at full depth, half the travel of the sawtooth.
+        // Whether the played pitch is the lower end, the upper or the middle is not known;
+        // the lower end is assumed.
+        3 => f32::from(u8::from(ph < 0.5)),
+        4 => 2.0 * ph - 1.0,                     // sawtooth, rising
+        5 => (ph * std::f32::consts::TAU).sin(), // sine
+        _ => return None,
+    })
+}
+
 impl AdditiveVoice {
     /// Load both filter stages and the cutoff ramp from the key-on bytes.
     fn start_dcf(&mut self, sr: f32, tables: &IfftTables) {
@@ -1010,21 +1182,41 @@ impl AdditiveVoice {
     /// counts units of 2048 samples and the delay units of 4096. The delay is measured on two
     /// K5000S pads at code 36, and agrees with a held Lumino note at code 83 whose tremolo starts
     /// 7.5 to 7.8 s after key-down. Short codes are too short to tell in the recordings.
-    fn tick_lfo(&mut self, dt: f32) {
+    fn tick_lfo(&mut self, dt: f32, moves: &LfoMoves) {
         const DELAY_SECONDS: f32 = 4096.0 / K015_CLOCK_HZ;
         const FADE_SECONDS: f32 = 2048.0 / K015_CLOCK_HZ;
         let wave = self.k015_keyon[0x15];
         let speed = self.k015_voice[4] & 0x7F;
-        let pitch_dep = self.k015_voice[2];
+        let cents = (k015_lfo_cents(self.k015_voice[2]) + moves.cents).max(0.0);
         let dca_raw = self.k015_voice[6];
-        let dcf_dep = f32::from(self.k015_keyon[0x10] & 0x7F);
+        let dcf_dep = (f32::from(self.k015_keyon[0x10] & 0x7F) + moves.growl).max(0.0);
+        let dca_dep = (f32::from(dca_raw & 0x3F) / 32.0 + moves.tremolo).max(0.0);
         // Key-on bytes 0xF6..0xF8: bit 7 enables, bits 0..6 are the value
         let [delay, fade, fade_speed] =
             [0x16, 0x17, 0x18].map(|i: usize| u32::from(self.k015_keyon[i] & 0x7F));
         let (delay, fade) = (delay as f32, fade as f32);
         self.lfo_time += dt;
         let t = self.lfo_time - delay * DELAY_SECONDS;
-        if t <= 0.0 || (pitch_dep == 0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0) {
+        let unused = cents == 0.0 && dcf_dep == 0.0 && (dca_raw & 0x7F) == 0 && dca_dep == 0.0;
+        if t <= 0.0 || unused {
+            if moves.listen {
+                let hz = k015_lfo_hz(speed) * moves.speed;
+                let prev = self.lfo_idle_phase;
+                self.lfo_idle_phase = (prev + hz * dt).fract();
+                let ph = self.lfo_idle_phase;
+                self.lfo_value = if t <= 0.0 {
+                    self.lfo_idle_phase = 0.0;
+                    0.0
+                } else {
+                    lfo_wave(wave, ph).unwrap_or_else(|| {
+                        if ph < prev {
+                            -0.7 * self.lfo_value - 0.5 * (ph * 97.0).sin()
+                        } else {
+                            self.lfo_value
+                        }
+                    })
+                };
+            }
             self.lfo_pitch_mul = 1.0;
             self.lfo_cut_steps = 0.0;
             self.lfo_dca_mul = 1.0;
@@ -1036,35 +1228,26 @@ impl AdditiveVoice {
             1.0
         };
         let start_speed = 1.0 - fade_speed as f32 / 64.0;
-        let hz = k015_lfo_hz(speed) * (start_speed + (1.0 - start_speed) * fade_in);
+        let hz = moves.speed * k015_lfo_hz(speed) * (start_speed + (1.0 - start_speed) * fade_in);
         let prev = self.lfo_phase;
         self.lfo_phase = (self.lfo_phase + hz * dt.min(t)).fract();
         let ph = self.lfo_phase;
-        let l = match wave {
-            1 => 1.0 - 4.0 * ((ph + 0.25).fract() - 0.5).abs(), // triangle
-            // Square: Modula flips by one octave at full depth, half the travel of the sawtooth.
-            // Whether the played pitch is the lower end, the upper or the middle is not known;
-            // the lower end is assumed.
-            3 => f32::from(u8::from(ph < 0.5)),
-            4 => 2.0 * ph - 1.0,                     // sawtooth, rising
-            5 => (ph * std::f32::consts::TAU).sin(), // sine
-            _ => {
-                // Random: one value per cycle, the first drawn at key-on. In the Meltonin
-                // recording notes start off their semitone and hold that pitch for a cycle.
-                // The generator itself is not decoded: the first four notes measured all sit
-                // about half a semitone flat, later ones differ, so the chip's sequence may
-                // not be random at key-on, and scores do not tell the variants apart.
-                if ph < prev {
-                    self.draw_lfo_rand();
-                }
-                self.lfo_rand
+        let l = lfo_wave(wave, ph).unwrap_or_else(|| {
+            // Random: one value per cycle, the first drawn at key-on. In the Meltonin
+            // recording notes start off their semitone and hold that pitch for a cycle.
+            // The generator itself is not decoded: the first four notes measured all sit
+            // about half a semitone flat, later ones differ, so the chip's sequence may
+            // not be random at key-on, and scores do not tell the variants apart.
+            if ph < prev {
+                self.draw_lfo_rand();
             }
-        };
+            self.lfo_rand
+        });
         let lg = l * fade_in;
-        self.lfo_pitch_mul = f64::from(k015_lfo_cents(pitch_dep) * lg / 1200.0).exp2();
+        self.lfo_value = lg;
+        self.lfo_pitch_mul = f64::from(cents * lg / 1200.0).exp2();
         // DCF depth in cutoff-byte steps (32 steps per octave).
         self.lfo_cut_steps = dcf_dep * lg;
-        let dca_dep = f32::from(dca_raw & 0x3F) / 32.0;
         let dca_l = if (dca_raw & 0x80) != 0 { -lg } else { lg };
         // The wave swings the volume between full and, at full depth, silence. Held notes of two
         // pads follow this through the trough, 20 to 27 dB down; a wave whose rising half leaves
@@ -1262,7 +1445,7 @@ impl AdditiveVoice {
 
         // Synthesize initial IFFT wavetable frame immediately so frame_prev == frame_curr
         self.hop_pos = 0;
-        self.compute_next_ifft_frame(sr, ifft);
+        self.compute_next_ifft_frame(sr, ifft, None);
         self.frame_prev.copy_from_slice(&self.frame_curr);
     }
 
@@ -1280,7 +1463,12 @@ impl AdditiveVoice {
     /// Advance per-harmonic envelopes & Formant Filter modulation by one K018-FP frame (`k018_hop`
     /// samples) and run the 256-point Radix-2 IFFT to produce the next time-domain wavetable!
     #[inline]
-    fn compute_next_ifft_frame(&mut self, sr: f32, ifft: &IfftTables) {
+    fn compute_next_ifft_frame(
+        &mut self,
+        sr: f32,
+        ifft: &IfftTables,
+        moves: Option<&HarmonicMoves>,
+    ) {
         self.frame_prev.copy_from_slice(&self.frame_curr);
 
         // Advance Formant Filter LFO / 4-Stage Hardware Envelope modulation
@@ -1291,6 +1479,7 @@ impl AdditiveVoice {
             self.ff_env_stage = HarmStage::Release;
         }
         let step_dt = hop_dt / f32::from(K018_ENV_STEPS);
+        let step_dt = moves.map_or(step_dt, |m| step_dt * m.formant_speed);
         let wait = std::mem::take(&mut self.ff_env_wait);
         for _ in wait..K018_ENV_STEPS {
             let stage = self.ff_env_stage;
@@ -1304,9 +1493,16 @@ impl AdditiveVoice {
                 self.ff_env_stage = stage.next(self.ff_env_loop);
             }
         }
-        let ff_mod = self.ff_env_val * self.ff_mod_depth * ifft.ff_mod_bands;
+        let depth = moves.map_or(self.ff_mod_depth, |m| {
+            (self.ff_mod_depth + m.formant_depth).clamp(-1.0, 1.0)
+        });
+        let ff_mod = self.ff_env_val * depth * ifft.ff_mod_bands;
 
-        let ff_bias = self.ff_bias_base + ff_mod;
+        let mut ff_bias = self.ff_bias_base + ff_mod;
+        if let Some(moves) = moves {
+            ff_bias += moves.formant;
+            self.env_settled = false;
+        }
         // Fast path: if all harmonic envelopes have settled AND formant bias hasn't moved, reuse current frame!
         if self.env_settled && (ff_bias - self.last_ff_bias).abs() < 0.02 {
             return;
@@ -1325,7 +1521,10 @@ impl AdditiveVoice {
 
         for (h, slot) in shaped.iter_mut().enumerate().take(max_h) {
             // Exact frequency-domain brick-wall bandlimiting before IFFT -> ZERO aliasing!
-            let h_freq = self.freq_hz * ((first + h + 1) as f64);
+            let mut h_freq = self.freq_hz * ((first + h + 1) as f64);
+            if let Some(moves) = moves {
+                h_freq *= moves.raise;
+            }
             if h_freq >= nyquist {
                 break;
             }
@@ -1338,6 +1537,7 @@ impl AdditiveVoice {
                 HarmStage::Sustain => (self.harm_l3[h], self.harm_r_d2[h]),
                 HarmStage::Release => (self.harm_l4[h], self.harm_r_rel[h]),
             };
+            let r = moves.map_or(r, |m| (r * m.speed).min(1.0));
             let mut next = self.harm_raw[h] + (tgt - self.harm_raw[h]) * r;
             if (tgt - next).abs() <= K018_ENV_EPS {
                 next = tgt;
@@ -1365,14 +1565,18 @@ impl AdditiveVoice {
                 self.ff_table[b0] + (self.ff_table[b0 + 1] - self.ff_table[b0]) * frac
             };
 
-            let amp = next * self.harm_base[h] * ff_gain * scale;
+            let mut amp = next * self.harm_base[h] * ff_gain * scale;
+            if let Some(moves) = moves {
+                amp *= moves.level(first + h + 1);
+            }
             if amp > 1e-6 {
                 *slot = amp;
                 active_h = h + 1;
             }
         }
 
-        self.env_settled = all_settled;
+        // Without the moves the harmonics have to be worked out once more.
+        self.env_settled = all_settled && moves.is_none();
         self.dbg_shaped = shaped;
 
         if active_h > 0 {
@@ -1388,6 +1592,7 @@ impl AdditiveVoice {
     }
 }
 
+#[derive(Clone)]
 pub struct K5000Synth {
     pub sample_rate: f32,
     pub voices: Vec<AdditiveVoice>,
@@ -1732,6 +1937,25 @@ impl K5000Synth {
     /// sparse active-voice bitmask iteration, with hardware K015-FP amplitude modulation between
     /// paired even/odd voices (`2k` Modulator -> `2k+1` Carrier).
     pub fn render_block(&mut self, out: &mut [(f32, f32)]) {
+        self.render::<false>(out, None);
+    }
+
+    /// Renders like [`render_block`](Self::render_block), with what is plugged into the patchbay.
+    ///
+    /// [`Patchbay::follow`] has to know the voices, and the cables have to be as long as the block.
+    pub fn render_patched(&mut self, out: &mut [(f32, f32)], bay: &mut Patchbay) {
+        for played in &mut bay.played {
+            played.fill(0.0);
+        }
+        self.render::<true>(out, Some(bay));
+    }
+
+    /// `PATCHED` is whether there is a patchbay, and leaves its code out of the plain renderer.
+    fn render<const PATCHED: bool>(
+        &mut self,
+        out: &mut [(f32, f32)],
+        mut bay: Option<&mut Patchbay>,
+    ) {
         self.block_cycles = 0;
         let sr = self.sample_rate;
         let hop = k018_hop(sr);
@@ -1739,7 +1963,8 @@ impl K5000Synth {
 
         let out_len = out.len();
         self.k018_clock = (self.k018_clock + out_len) % hop;
-        for chunk in out.chunks_mut(64) {
+        for (part, chunk) in out.chunks_mut(64).enumerate() {
+            let first = part * 64;
             let n = chunk.len();
             let mut bus_l = [[0.0f32; 64]; FX_BUSES];
             let mut bus_r = [[0.0f32; 64]; FX_BUSES];
@@ -1807,8 +2032,25 @@ impl K5000Synth {
                 }
                 voice.start_delay = 0;
                 let (buf_l, buf_r) = (&mut bus_l[voice.fx_bus], &mut bus_r[voice.fx_bus]);
-                voice.tick_lfo(n as f32 / sr);
+                let moves = match bay.as_deref() {
+                    Some(bay) if PATCHED => bay.moves(v, first),
+                    _ => Moves::default(),
+                };
+                let lfo_moves = if PATCHED {
+                    LfoMoves::of(&moves, true)
+                } else {
+                    LfoMoves::NONE
+                };
+                let turned = PATCHED && moves.any(&[Socket::Pitch, Socket::Fm]);
+                let shaped = PATCHED && moves.any(&HarmonicMoves::SOCKETS);
+                let mut heard = [0.0f32; 64];
+                voice.tick_lfo(n as f32 / sr, &lfo_moves);
                 voice.advance_dcf(n, cut_alpha, sr, &self.ifft);
+                let filter = if PATCHED {
+                    FilterMoves::of(&moves, voice, sr)
+                } else {
+                    None
+                };
                 let [mut stage1, mut stage2] = voice.dcf_stage;
                 let dca_tgt = voice.advance_dca(n, sr, &self.ifft);
                 let mut dca = voice.dca_gain;
@@ -1830,7 +2072,8 @@ impl K5000Synth {
                     for i in start..n {
                         if voice.hop_pos >= hop {
                             voice.hop_pos = 0;
-                            voice.compute_next_ifft_frame(sr, &self.ifft);
+                            let moves = shaped.then(|| HarmonicMoves::of(&moves, i));
+                            voice.compute_next_ifft_frame(sr, &self.ifft, moves.as_ref());
                             voice.frame_fade_step = voice.fade_step();
                         }
                         let xfade = (voice.hop_pos as f32) * inv_hop;
@@ -1839,7 +2082,14 @@ impl K5000Synth {
                         let s_prev = read_wave(&voice.frame_prev, phase);
                         let s_curr = read_wave(&voice.frame_curr, phase);
 
-                        phase += phase_inc;
+                        if turned {
+                            phase += phase_inc * turn(&moves, i);
+                            if phase < 0.0 {
+                                phase = phase.rem_euclid(IFFT_SIZE as f64);
+                            }
+                        } else {
+                            phase += phase_inc;
+                        }
                         if phase >= IFFT_SIZE as f64 {
                             phase = phase.rem_euclid(IFFT_SIZE as f64);
                         }
@@ -1852,6 +2102,16 @@ impl K5000Synth {
                         if has_am_mod {
                             raw_sample *= 1.0 + am_mod_buf[i];
                         }
+                        if PATCHED {
+                            if let Some(by) = moves.at(Socket::Am, i) {
+                                raw_sample *= 1.0 + by;
+                            }
+                            if let Some(filter) =
+                                filter.as_ref().filter(|_| i % FilterMoves::STEP == 0)
+                            {
+                                filter.apply(&moves, i, [&mut stage1, &mut stage2]);
+                            }
+                        }
 
                         // K015-FP 2-pole Resonant TPT SVF (DCF Lowpass or Highpass)
                         let filt = stage2.process(stage1.process(raw_sample * attack));
@@ -1862,7 +2122,19 @@ impl K5000Synth {
                         } else {
                             dca + (dca_tgt - dca) * dca_fall
                         };
-                        let s = filt * dca;
+                        let mut s = filt * dca;
+                        let (mut pan_l, mut pan_r) = (pan_l, pan_r);
+                        if PATCHED {
+                            if let Some(level) = moves.at(Socket::Level, i) {
+                                s *= factor(level);
+                            }
+                            if let Some(by) = moves.at(Socket::Pan, i) {
+                                // The sides' powers add up to one.
+                                let right = (pan_r * pan_r + by).clamp(0.0, 1.0);
+                                (pan_l, pan_r) = ((1.0 - right).sqrt(), right.sqrt());
+                            }
+                            heard[i] = s;
+                        }
                         if is_am_mod_role {
                             if is_am_mod_active {
                                 am_mod_buf[i] = s;
@@ -1912,10 +2184,30 @@ impl K5000Synth {
                         } else {
                             0.0
                         };
-                        pos += rate;
+                        if turned {
+                            pos += rate * turn(&moves, i);
+                            // Backwards past the start: into the end of a loop, or nowhere
+                            pos = if looped && pos < 0.0 {
+                                pos.rem_euclid(len_f)
+                            } else {
+                                pos.max(0.0)
+                            };
+                        } else {
+                            pos += rate;
+                        }
 
                         if has_am_mod {
                             raw_sample *= 1.0 + am_mod_buf[i];
+                        }
+                        if PATCHED {
+                            if let Some(by) = moves.at(Socket::Am, i) {
+                                raw_sample *= 1.0 + by;
+                            }
+                            if let Some(filter) =
+                                filter.as_ref().filter(|_| i % FilterMoves::STEP == 0)
+                            {
+                                filter.apply(&moves, i, [&mut stage1, &mut stage2]);
+                            }
                         }
 
                         let filt = stage2.process(stage1.process(raw_sample * attack));
@@ -1925,7 +2217,19 @@ impl K5000Synth {
                         } else {
                             dca + (dca_tgt - dca) * dca_fall
                         };
-                        let s = filt * dca;
+                        let mut s = filt * dca;
+                        let (mut pan_l, mut pan_r) = (pan_l, pan_r);
+                        if PATCHED {
+                            if let Some(level) = moves.at(Socket::Level, i) {
+                                s *= factor(level);
+                            }
+                            if let Some(by) = moves.at(Socket::Pan, i) {
+                                // The sides' powers add up to one.
+                                let right = (pan_r * pan_r + by).clamp(0.0, 1.0);
+                                (pan_l, pan_r) = ((1.0 - right).sqrt(), right.sqrt());
+                            }
+                            heard[i] = s;
+                        }
                         if is_am_mod_role {
                             if is_am_mod_active {
                                 am_mod_buf[i] = s;
@@ -1947,6 +2251,12 @@ impl K5000Synth {
                 }
 
                 voice.dcf_stage = [stage1, stage2];
+                if let Some(filter) = filter {
+                    filter.take_back(voice);
+                }
+                if let Some(bay) = bay.as_deref_mut().filter(|bay| bay.listen) {
+                    bay.hear(v, first, &heard[..n]);
+                }
                 voice.dca_gain = dca;
                 voice.last_l = last_l;
                 voice.last_r = last_r;
@@ -1971,8 +2281,22 @@ impl K5000Synth {
             for (i, frame) in frames.iter_mut().enumerate() {
                 *frame = std::array::from_fn(|b| (bus_l[b][i] * bus_gain, bus_r[b][i] * bus_gain));
             }
+            let bay = bay.as_deref().filter(|_| PATCHED);
+            if let Some(bay) = bay {
+                for (i, frame) in frames.iter_mut().enumerate() {
+                    for (b, x) in frame.iter_mut().enumerate() {
+                        let gain = bay.bus(b, first + i);
+                        *x = (x.0 * gain, x.1 * gain);
+                    }
+                }
+            }
             if self.enable_fx {
-                self.fx.process_block(frames, chunk);
+                let moves = bay.map(|bay| bay.effects(first)).filter(FxMoves::any);
+                if let Some(moves) = moves {
+                    self.fx.process_moved(frames, chunk, &moves);
+                } else {
+                    self.fx.process_block(frames, chunk);
+                }
             } else {
                 for (slot, frame) in chunk.iter_mut().zip(frames) {
                     *slot = frame.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1));
@@ -2191,15 +2515,15 @@ mod tests {
         let mut first = Vec::new();
         for _ in 0..8 {
             voice.restart_lfo();
-            voice.tick_lfo(0.01);
+            voice.tick_lfo(0.01, &LfoMoves::NONE);
             let start = voice.lfo_pitch_mul;
             first.push(start);
             for _ in 0..80 {
-                voice.tick_lfo(0.01);
+                voice.tick_lfo(0.01, &LfoMoves::NONE);
                 assert_eq!(voice.lfo_pitch_mul, start);
             }
             for _ in 0..10 {
-                voice.tick_lfo(0.01);
+                voice.tick_lfo(0.01, &LfoMoves::NONE);
             }
             assert_ne!(voice.lfo_pitch_mul, start);
         }
@@ -2231,7 +2555,7 @@ mod tests {
         let frames = 2_000;
         let (mut upward, mut last) = (0, 0.0f32);
         for _ in 0..frames {
-            voice.compute_next_ifft_frame(44_100.0, &ifft);
+            voice.compute_next_ifft_frame(44_100.0, &ifft, None);
             upward += u32::from(last < 0.0 && voice.ff_env_val >= 0.0);
             last = voice.ff_env_val;
         }
@@ -2240,7 +2564,7 @@ mod tests {
         // Key-off does not stop the sweep
         voice.gate = false;
         let swing = (0..100).map(|_| {
-            voice.compute_next_ifft_frame(44_100.0, &ifft);
+            voice.compute_next_ifft_frame(44_100.0, &ifft, None);
             voice.ff_env_val
         });
         let (low, high) = swing.fold((0.0f32, 0.0f32), |(l, h), v| (l.min(v), h.max(v)));
@@ -2261,7 +2585,7 @@ mod tests {
             voice.sync_formant_regs();
             let path: Vec<f32> = (0..120)
                 .map(|_| {
-                    voice.compute_next_ifft_frame(44_100.0, &ifft);
+                    voice.compute_next_ifft_frame(44_100.0, &ifft, None);
                     voice.ff_env_val
                 })
                 .collect();
@@ -2288,9 +2612,9 @@ mod tests {
         voice.ff_env_r = [0.8 / k018_hop(44_100.0) as f32 * 44_100.0; 4];
         voice.ff_env_wait = 4;
         let ifft = IfftTables::new(44_100.0);
-        voice.compute_next_ifft_frame(44_100.0, &ifft);
+        voice.compute_next_ifft_frame(44_100.0, &ifft, None);
         assert!((voice.ff_env_val - 0.35).abs() < 1e-4);
-        voice.compute_next_ifft_frame(44_100.0, &ifft);
+        voice.compute_next_ifft_frame(44_100.0, &ifft, None);
         assert!((voice.ff_env_val - 1.0).abs() < 1e-4);
     }
 
@@ -2554,7 +2878,7 @@ mod tests {
         voice.k015_voice[6] = 32;
         let gains: Vec<f32> = (0..9060)
             .map(|_| {
-                voice.tick_lfo(0.001);
+                voice.tick_lfo(0.001, &LfoMoves::NONE);
                 voice.lfo_dca_mul
             })
             .collect();
@@ -2572,7 +2896,7 @@ mod tests {
             voice.k015_voice[4] = 90;
             voice.k015_voice[6] = 32;
             let start = (0..20_000).find(|_| {
-                voice.tick_lfo(0.001);
+                voice.tick_lfo(0.001, &LfoMoves::NONE);
                 voice.lfo_dca_mul < 1.0
             });
             let start = start.expect("the LFO starts") as f32 * 0.001;
@@ -2593,7 +2917,7 @@ mod tests {
             voice.k015_voice[6] = 32; // full depth
             let (mut last, mut lowest) = (1.0f32, 1.0f32);
             for i in 0..4000 {
-                voice.tick_lfo(0.001);
+                voice.tick_lfo(0.001, &LfoMoves::NONE);
                 let gain = voice.lfo_dca_mul;
                 assert!((0.0..=1.0).contains(&gain), "wave {wave}: gain {gain}");
                 if i < 1000 {
@@ -2620,7 +2944,7 @@ mod tests {
         assert_eq!(synth.voices[0].dcf_stage[0].q, q_before);
         let mut peak = 1.0f64;
         for _ in 0..200 {
-            synth.voices[0].tick_lfo(0.005);
+            synth.voices[0].tick_lfo(0.005, &LfoMoves::NONE);
             peak = peak.max(synth.voices[0].lfo_pitch_mul);
         }
         let cents = 1200.0 * peak.log2();

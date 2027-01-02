@@ -37,8 +37,8 @@ use nih_plug_egui::{create_egui_editor, EguiState};
 use zerosize_ui::{
     metrics,
     text::{paint_tracked, tracked_width, Type},
-    Button, Capsule, Header, Knob, KnobSize, KnobStyle, Node, NodeLayout, NodeState, Readout,
-    Segment, Skin, Spread, TabBar,
+    Button, Capsule, Header, Knob, KnobSize, KnobStyle, Label, Node, NodeLayout, NodeState,
+    Readout, Segment, Skin, Spread, TabBar,
 };
 
 use crate::bg3d::{Bg3d, BgParams, BgView};
@@ -123,6 +123,7 @@ pub enum Page {
     Amp,
     Mod,
     Fx,
+    Xmod,
     Analyzer,
     Rom,
     Setup,
@@ -140,7 +141,7 @@ impl Page {
             Self::Amp => BgView::Amp,
             Self::Mod => BgView::Mod,
             Self::Fx => BgView::Fx,
-            Self::Analyzer => BgView::Analyzer,
+            Self::Xmod | Self::Analyzer => BgView::Analyzer,
             Self::Rom => BgView::Rom,
             Self::Setup => BgView::Setup,
         }
@@ -157,6 +158,7 @@ impl Page {
             Self::Amp => "amp",
             Self::Mod => "mod",
             Self::Fx => "fx",
+            Self::Xmod => "xmod",
             Self::Analyzer => "analyzer",
             Self::Rom => "rom",
             Self::Setup => "setup",
@@ -164,7 +166,7 @@ impl Page {
     }
 }
 
-pub const PAGES: [(Page, &str); 12] = [
+pub const PAGES: [(Page, &str); 13] = [
     (Page::Home, "HOME"),
     (Page::Programs, "PROGRAMS"),
     (Page::Source, "SOURCE"),
@@ -174,12 +176,13 @@ pub const PAGES: [(Page, &str); 12] = [
     (Page::Amp, "AMP"),
     (Page::Mod, "MOD"),
     (Page::Fx, "FX"),
+    (Page::Xmod, "XMOD"),
     (Page::Analyzer, "ANALYZER"),
     (Page::Rom, "ROM"),
     (Page::Setup, "SETUP"),
 ];
 
-pub const PAGE_LABELS: [&str; 12] = [
+pub const PAGE_LABELS: [&str; 13] = [
     "HOME",
     "PROGRAMS",
     "SOURCE",
@@ -189,6 +192,7 @@ pub const PAGE_LABELS: [&str; 12] = [
     "AMP",
     "MOD",
     "FX",
+    "XMOD",
     "ANALYZER",
     "ROM",
     "SETUP",
@@ -1034,7 +1038,7 @@ impl Gui {
 
                 let needs_os = self.shared.status() == EngineStatus::NoFirmware;
                 match self.page {
-                    _ if needs_os && !matches!(self.page, Page::Setup | Page::Rom) => {
+                    _ if needs_os && !matches!(self.page, Page::Setup | Page::Rom | Page::Xmod) => {
                         self.page_firmware_prompt(&mut cx);
                     }
                     Page::Home => self.page_home(&mut cx),
@@ -1046,6 +1050,7 @@ impl Gui {
                     Page::Amp => self.page_amp(&mut cx),
                     Page::Mod => self.page_mod(&mut cx),
                     Page::Fx => self.page_fx(&mut cx),
+                    Page::Xmod => self.page_xmod(&mut cx),
                     Page::Analyzer => self.page_analyzer(&mut cx),
                     Page::Rom => self.page_rom(&mut cx),
                     Page::Setup => self.page_setup(&mut cx),
@@ -1135,15 +1140,24 @@ impl Gui {
         let aud_lbl = if aud_held { "STOP NOTE" } else { "AUDITION" };
 
         let header_rect = metrics::header_rect(cx.ui.max_rect());
+        // That page's readouts and buttons fill the header.
+        let xmod = (self.page == Page::Xmod).then(|| self.shared.xmod.clone());
+        let status_txt = if xmod.is_some() { "" } else { &status_txt };
         cx.ui
             .scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
-                Header::new("K5000RS").status(&status_txt).show(
+                Header::new("K5000RS").status(status_txt).show(
                     ui,
                     |ui| {
+                        if let Some(xmod) = &xmod {
+                            return xmod.readouts(ui);
+                        }
                         ui.add(Readout::new("PROG", &prog_str).accent(modified));
                         ui.add(Readout::new("VOICES", &voices_str));
                     },
                     |ui| {
+                        if let Some(xmod) = &xmod {
+                            return xmod.tools(ui);
+                        }
                         if ui.add(Button::new("PANIC")).clicked() {
                             panic_clicked = true;
                         }
@@ -1185,6 +1199,16 @@ impl Gui {
         if panic_clicked {
             self.audition_note = None;
             self.shared.push_control(Control::Panic);
+        }
+    }
+
+    /// Modulation between this synth and all others on this computer.
+    fn page_xmod(&mut self, cx: &mut Cx) {
+        let rect = metrics::content_rect(cx.ui.max_rect());
+        if !self.shared.xmod.show(cx.ui, rect) {
+            let text = Label::sub("XMOD starts when the host starts the synth.");
+            cx.ui
+                .scope_builder(UiBuilder::new().max_rect(rect), |ui| ui.add(text));
         }
     }
 

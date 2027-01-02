@@ -520,6 +520,7 @@ mod screenshots {
             (Page::Amp, "amp.png"),
             (Page::Mod, "mod.png"),
             (Page::Fx, "fx.png"),
+            (Page::Xmod, "xmod.png"),
             (Page::Analyzer, "analyzer.png"),
             (Page::Rom, "rom.png"),
             (Page::Setup, "setup.png"),

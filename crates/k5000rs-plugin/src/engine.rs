@@ -18,6 +18,7 @@ use crate::patch::{
     add_idx, parse_bank_a_catalog, src_idx, sysex_add_common, sysex_common, sysex_reverb,
     sysex_source, sysex_source_wave, AdditiveKit, BankAEntry, HarmonicEnv, SinglePatch,
 };
+use crate::xmod::{Moment, Patched, Renderer, Seat};
 
 pub const NATIVE_SAMPLE_RATE: f32 = 44_100.0;
 pub const CPU_HZ: f64 = 20_000_000.0;
@@ -26,6 +27,8 @@ pub const PERIPH_BATCH_CYCLES: u32 = 4096;
 pub const TARGET_LEAD_FRAMES: usize = 512; // ~11.6 ms low-latency ring lead
 pub const AUDIO_RING_CAP: usize = 16_384;
 pub const MIDI_RING_CAP: usize = 2_048;
+/// Host blocks that the clock may be ahead of the worker, also while the synth waits for others.
+const MOMENTS: usize = 1024;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +202,8 @@ pub struct Shared {
     pub active_patch: RwLock<SinglePatch>,
     pub firmware_bytes: RwLock<Option<Vec<u8>>>,
     pub analyzer: AnalyzerRing,
+    /// The synth's place among all that modulate each other.
+    pub xmod: Seat,
     wake_flag: AtomicBool,
     worker_thread: OnceLock<thread::Thread>,
 }
@@ -244,6 +249,7 @@ impl Shared {
             active_patch: RwLock::new(SinglePatch::default()),
             firmware_bytes: RwLock::new(None),
             analyzer: AnalyzerRing::new(),
+            xmod: Seat::default(),
             wake_flag: AtomicBool::new(false),
             worker_thread: OnceLock::new(),
         })
@@ -288,6 +294,8 @@ impl Shared {
 pub struct Engine {
     pub audio: Consumer<(f32, f32)>,
     pub midi: Producer<MidiEvent>,
+    /// Where the song is, once for each host block.
+    pub moments: Producer<Moment>,
     shared: Arc<Shared>,
     handle: Option<JoinHandle<()>>,
 }
@@ -305,6 +313,7 @@ impl Engine {
     ) -> Self {
         let (audio_prod, audio_cons) = RingBuffer::<(f32, f32)>::new(AUDIO_RING_CAP);
         let (midi_prod, midi_cons) = RingBuffer::<MidiEvent>::new(MIDI_RING_CAP);
+        let (moments, song) = RingBuffer::new(MOMENTS);
 
         // Mark Booting synchronously before spawning so offline bounces never race on Idle
         shared
@@ -325,12 +334,13 @@ impl Engine {
         let s_clone = shared.clone();
         let handle = thread::Builder::new()
             .name("k5000rs-emu".into())
-            .spawn(move || worker_main(s_clone, audio_prod, midi_cons))
+            .spawn(move || worker_main(s_clone, audio_prod, midi_cons, song))
             .expect("spawn k5000rs emulator worker thread");
 
         Self {
             audio: audio_cons,
             midi: midi_prod,
+            moments,
             shared,
             handle: Some(handle),
         }
@@ -352,7 +362,7 @@ impl Drop for Engine {
 }
 
 #[inline]
-fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
+pub(crate) fn step_cpu_cycles(cpu: &mut Fr30, bus: &mut K5000Bus, run_cyc: u64) {
     let target = cpu.cycles + run_cyc;
     while cpu.cycles < target {
         let cap = (target - cpu.cycles).min(PERIPH_BATCH_CYCLES as u64) as u32;
@@ -509,10 +519,7 @@ pub fn apply_full_patch_to_machine(
     bus.sync_fx();
 }
 
-fn boot_machine(
-    shared: &Arc<Shared>,
-    settings: &PluginSettings,
-) -> Option<(Fr30, K5000Bus, Vec<u8>)> {
+fn boot_machine(shared: &Arc<Shared>, settings: &PluginSettings) -> Option<Patched> {
     shared
         .status
         .store(EngineStatus::Booting as u8, Ordering::Release);
@@ -589,21 +596,21 @@ fn boot_machine(
         .status
         .store(EngineStatus::Running as u8, Ordering::Release);
 
-    Some((cpu, bus, fw_bytes))
+    Some(Patched::new(cpu, bus, fw_bytes))
 }
 
 fn worker_main(
     shared: Arc<Shared>,
     mut audio_out: Producer<(f32, f32)>,
     mut midi_in: Consumer<MidiEvent>,
+    mut song: Consumer<Moment>,
 ) {
     let _ = shared.worker_thread.set(thread::current());
-    let mut machine: Option<(Fr30, K5000Bus, Vec<u8>)> = None;
+    let mut machine: Option<Patched> = None;
+    let mut xmod = Renderer::default();
     let mut produced_frames: u64 = 0;
-    let mut cycle_accum: f64 = 0.0;
-    let cycles_per_sample = CPU_HZ / (NATIVE_SAMPLE_RATE as f64);
     let mut pending_midi: Option<MidiEvent> = None;
-    let mut block = [(0.0f32, 0.0f32); BLOCK_FRAMES];
+    let (mut left, mut right) = ([0.0f32; BLOCK_FRAMES], [0.0f32; BLOCK_FRAMES]);
 
     // Rolling speed telemetry window (debounced to 500 ms so the RT readout stays steady)
     let mut speed_wall = Duration::ZERO;
@@ -618,14 +625,18 @@ fn worker_main(
                 Control::Stop => return,
                 Control::ReloadFirmware(settings) => {
                     machine = boot_machine(&shared, &settings);
-                    cycle_accum = 0.0;
                     pending_midi = None;
                     if machine.is_none() {
                         shared.restoring_initial.store(false, Ordering::Release);
                     }
                 }
                 Control::RebuildRom(settings) => {
-                    if let Some((ref mut _cpu, ref mut bus, ref fw_bytes)) = machine {
+                    if let Some(Patched {
+                        ref mut bus,
+                        os: ref fw_bytes,
+                        ..
+                    }) = machine
+                    {
                         let roms = resolve_roms(fw_bytes, &settings);
                         bus.synth.reset_voices();
                         bus.load_boot_rom(&roms.boot_rom);
@@ -641,7 +652,12 @@ fn worker_main(
                     }
                 }
                 Control::LoadBankAPatch(idx) => {
-                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                    if let Some(Patched {
+                        ref mut cpu,
+                        ref mut bus,
+                        ..
+                    }) = machine
+                    {
                         let idx = idx.min(63);
                         // Real MIDI All Notes Off + reset performance CCs + Bank Select A + Program Change
                         bus.push_midi(&[
@@ -669,7 +685,12 @@ fn worker_main(
                     shared.restoring_initial.store(false, Ordering::Release);
                 }
                 Control::RestoreProject { bank_a_idx, patch } => {
-                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                    if let Some(Patched {
+                        ref mut cpu,
+                        ref mut bus,
+                        ..
+                    }) = machine
+                    {
                         let idx = bank_a_idx.min(63);
                         // First load the base Bank A program so all K018/K015 kit pointers & source counts match
                         bus.push_midi(&[
@@ -700,17 +721,28 @@ fn worker_main(
                     shared.restoring_initial.store(false, Ordering::Release);
                 }
                 Control::SendSysex(bytes) => {
-                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                    if let Some(Patched {
+                        ref mut cpu,
+                        ref mut bus,
+                        ..
+                    }) = machine
+                    {
                         send_sysex_drained(cpu, bus, &bytes);
                     }
                 }
                 Control::SendMidi(msg) => {
-                    if let Some((_, ref mut bus, _)) = machine {
-                        bus.push_midi(&msg);
+                    if let Some(synth) = &mut machine {
+                        synth.midi(msg, 3);
+                        xmod.midi(msg);
                     }
                 }
                 Control::ApplyFullPatch { prev, next } => {
-                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                    if let Some(Patched {
+                        ref mut cpu,
+                        ref mut bus,
+                        ..
+                    }) = machine
+                    {
                         apply_full_patch_to_machine(cpu, bus, &prev, &next);
                         if let Ok(mut ap) = shared.active_patch.write() {
                             *ap = *next;
@@ -722,22 +754,32 @@ fn worker_main(
                     }
                 }
                 Control::SetEnableFx(en) => {
-                    if let Some((_, ref mut bus, _)) = machine {
+                    if let Some(Patched { ref mut bus, .. }) = machine {
                         bus.synth.enable_fx = en;
                     }
                 }
                 Control::AuditionNote { note, velocity } => {
-                    if let Some((_, ref mut bus, _)) = machine {
-                        bus.push_midi(&[0x90, note & 0x7F, velocity & 0x7F]);
+                    if let Some(synth) = &mut machine {
+                        let message = [0x90, note & 0x7F, velocity & 0x7F];
+                        synth.midi(message, 3);
+                        xmod.midi(message);
                     }
                 }
                 Control::AuditionOff { note } => {
-                    if let Some((_, ref mut bus, _)) = machine {
-                        bus.push_midi(&[0x80, note & 0x7F, 0]);
+                    if let Some(synth) = &mut machine {
+                        let message = [0x80, note & 0x7F, 0];
+                        synth.midi(message, 3);
+                        xmod.midi(message);
                     }
                 }
                 Control::Panic => {
-                    if let Some((ref mut cpu, ref mut bus, _)) = machine {
+                    xmod.midi([0xB0, 123, 0]);
+                    if let Some(Patched {
+                        ref mut cpu,
+                        ref mut bus,
+                        ..
+                    }) = machine
+                    {
                         bus.push_midi(&[0xB0, 123, 0, 0xB0, 120, 0]);
                         step_cpu_cycles(cpu, bus, 500_000);
                         bus.synth.reset_voices();
@@ -751,7 +793,13 @@ fn worker_main(
         if shared.pending_reset.swap(false, Ordering::AcqRel) {
             pending_midi = None;
             while midi_in.pop().is_ok() {}
-            if let Some((ref mut cpu, ref mut bus, _)) = machine {
+            xmod.midi([0xB0, 123, 0]);
+            if let Some(Patched {
+                ref mut cpu,
+                ref mut bus,
+                ..
+            }) = machine
+            {
                 bus.push_midi(&[0xB0, 123, 0, 0xB0, 120, 0]);
                 step_cpu_cycles(cpu, bus, 500_000);
                 bus.synth.reset_voices();
@@ -762,7 +810,12 @@ fn worker_main(
         // 1a. Handle lock-free MIDI Program Change queued from the audio thread
         let pc = shared.pending_bank_a_pc.swap(-1, Ordering::AcqRel);
         if pc >= 0 {
-            if let Some((ref mut cpu, ref mut bus, _)) = machine {
+            if let Some(Patched {
+                ref mut cpu,
+                ref mut bus,
+                ..
+            }) = machine
+            {
                 let idx = (pc as u8).min(63);
                 bus.push_midi(&[
                     0xB0, 123, 0, 0xB0, 74, 64, 0xB0, 71, 64, 0xB0, 73, 64, 0xB0, 75, 64, 0xB0, 72,
@@ -790,7 +843,12 @@ fn worker_main(
 
         // 1b. Drain lock-free DAW macro automation updates -> genuine Kawai K5000 SysEx
         if shared.daw_macro_dirty.swap(false, Ordering::AcqRel) {
-            if let Some((ref mut cpu, ref mut bus, _)) = machine {
+            if let Some(Patched {
+                ref mut cpu,
+                ref mut bus,
+                ..
+            }) = machine
+            {
                 let mut sent = false;
                 let num_src = shared
                     .active_patch
@@ -968,9 +1026,10 @@ fn worker_main(
         }
 
         // 2. If firmware isn't booted yet, sleep cleanly until woken by Control
-        let Some((ref mut cpu, ref mut bus, _)) = machine else {
+        let Some(synth) = &mut machine else {
             // Drain stale MIDI so queue never fills
             while midi_in.pop().is_ok() {}
+            while song.pop().is_ok() {}
             shared.wait_timeout(Duration::from_millis(16));
             continue;
         };
@@ -989,6 +1048,9 @@ fn worker_main(
         // 4. Render one 32-sample lockstep CPU + K018 + K015 + MN19412A block
         let t0 = Instant::now();
         let block_end_stamp = produced_frames + BLOCK_FRAMES as u64;
+        while song.peek().is_ok_and(|m| m.frame < block_end_stamp) {
+            xmod.moment = song.pop().unwrap_or_default();
+        }
 
         // Dispatch all MIDI events due in this block
         loop {
@@ -1000,27 +1062,22 @@ fn worker_main(
                 },
             };
             if ev.stamp <= block_end_stamp {
-                let len = (ev.len as usize).min(3);
-                if len > 0 {
-                    bus.push_midi(&ev.data[..len]);
-                }
+                synth.midi(ev.data, ev.len.into());
+                xmod.midi(ev.data);
             } else {
                 pending_midi = Some(ev);
                 break;
             }
         }
 
-        cycle_accum += (BLOCK_FRAMES as f64) * cycles_per_sample;
-        let run_cyc = cycle_accum as u64;
-        cycle_accum -= run_cyc as f64;
-
-        step_cpu_cycles(cpu, bus, run_cyc);
-        bus.synth.render_block(&mut block);
+        xmod.follow(&shared.xmod);
+        xmod.render(synth, produced_frames, [&mut left, &mut right]);
+        let bus = &synth.bus;
 
         // Push stereo samples to audio consumer
         let mut pk_l = 0.0f32;
         let mut pk_r = 0.0f32;
-        for &(l, r) in &block {
+        for (&l, &r) in left.iter().zip(&right) {
             pk_l = pk_l.max(l.abs());
             pk_r = pk_r.max(r.abs());
             let _ = audio_out.push((l, r));

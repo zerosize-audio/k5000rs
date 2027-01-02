@@ -11,6 +11,7 @@
 
 use crate::bus::Mn19412DspState;
 use crate::mn19412::{DelayMap, Mn19412, StereoPorts};
+use crate::patchbay::FxMoves;
 use std::f32::consts::TAU;
 
 pub const ACTIVE_PATCH_RAM_OFFSET: usize = 0x0005_24BC; // 0x003524BC - 0x00300000
@@ -152,6 +153,28 @@ impl GeqBand {
         self.a = [-2.0 * w.cos() / a0, (1.0 - alpha) / a0];
     }
 
+    /// Like [`set`](Self::set) between two steps, and up to the last one. What the band holds stays.
+    fn set_between(&mut self, sr: f32, freq: f32, steps: f32) {
+        self.boost = steps > 0.0;
+        (self.gain, self.a) = (0.0, [0.0; 2]);
+        let steps = steps.abs().min(GEQ_TAP_OHMS.len() as f32);
+        if steps == 0.0 || freq >= 0.45 * sr {
+            return;
+        }
+        // The current that a band draws grows from step to step.
+        let drawn = |step: usize| {
+            step.checked_sub(1)
+                .map_or(0.0, |i| 1.0 / (GEQ_TAP_OHMS[i] + GEQ_COIL_OHMS))
+        };
+        let (below, above) = (steps.floor() as usize, steps.ceil() as usize);
+        let series = 1.0 / (drawn(below) + (drawn(above) - drawn(below)) * steps.fract());
+        let w = TAU * freq / sr;
+        let alpha = w.sin() * series / (2.0 * GEQ_COIL_Q * GEQ_COIL_OHMS);
+        let a0 = 1.0 + alpha;
+        self.gain = GEQ_FEEDBACK_OHMS / series * alpha / a0;
+        self.a = [-2.0 * w.cos() / a0, (1.0 - alpha) / a0];
+    }
+
     /// Output for input `x`, given that its delayed part is already known.
     fn tick(&mut self, ch: usize, x: f32) -> f32 {
         let z = &mut self.z[ch];
@@ -198,6 +221,60 @@ impl GraphicEq {
             band.z = [[0.0; 2]; 2];
         }
     }
+}
+
+/// Wet and dry coefficient at depth 0, 25, 50, 75 and 100, as the OS sends them: both are square roots, so that the
+/// powers add up. Most reverbs keep more of the dry signal.
+const WET: [f32; 5] = [0.0, 16_049.0, 22_937.0, 28_187.0, 32_767.0];
+const DRY: [f32; 5] = [32_767.0, 28_377.0, 23_170.0, 16_384.0, 0.0];
+const REVERB_WET: [f32; 5] = [0.0, 16_134.0, 23_053.0, 28_330.0, 32_767.0];
+const REVERB_DRY: [f32; 5] = [32_767.0, 31_760.0, 30_674.0, 29_548.0, 28_378.0];
+
+/// A coefficient at `depth`, 0 to 1.
+fn at_depth(table: &[f32; 5], depth: f32) -> f32 {
+    let x = depth.clamp(0.0, 1.0) * 4.0;
+    let i = (x as usize).min(3);
+    let [a, b] = [table[i], table[i + 1]].map(|c| c * c);
+    (a + (b - a) * (x - i as f32)).sqrt()
+}
+
+/// The coefficients that moved wet levels change: chip, cell and by how much.
+fn wet_cells(moves: &FxMoves) -> impl Iterator<Item = (usize, usize, f32)> + '_ {
+    let fx = moves.settings;
+    let change = |table: &'static [f32; 5], depth: u8, by: Option<f32>| {
+        let depth = f32::from(depth.min(100)) / 100.0;
+        by.map_or(0.0, |by| {
+            at_depth(table, depth + by) - at_depth(table, depth)
+        })
+    };
+    let (wet, dry) = if fx[2] < 9 {
+        (&REVERB_WET, &REVERB_DRY)
+    } else {
+        (&WET, &DRY)
+    };
+    let reverb = [
+        (CHIP_REVERB, 0x20, change(wet, fx[3], moves.reverb)),
+        (CHIP_REVERB, 0x21, change(dry, fx[3], moves.reverb)),
+    ];
+    let efx = (0..4).flat_map(move |slot| {
+        let [kind, depth] = [fx[8 + slot * 6], fx[9 + slot * 6]];
+        let chip = if slot < 2 { CHIP_EFX12 } else { CHIP_EFX34 };
+        let (cell, has_dry) = match kind {
+            11 | 12 => (0x20, true),
+            13 | 14 => (0x20, false),
+            15..=18 => (0x3F, false),
+            _ => (0x28, true),
+        };
+        let cell = cell + 0x80 * (slot % 2);
+        let by = moves.efx[slot];
+        let dry = if has_dry {
+            change(&DRY, depth, by)
+        } else {
+            0.0
+        };
+        [(chip, cell, change(&WET, depth, by)), (chip, cell + 1, dry)]
+    });
+    reverb.into_iter().chain(efx)
 }
 
 const SINC_TAPS: usize = 24;
@@ -430,6 +507,41 @@ impl K5000EffectsRack {
         }
         waiting.clear();
         self.waiting = waiting;
+    }
+
+    /// Processes a block with other wet levels and another EQ. The next block has its own again.
+    pub(crate) fn process_moved(
+        &mut self,
+        buses: &[BusFrame],
+        out: &mut [(f32, f32)],
+        moves: &FxMoves,
+    ) {
+        let mut old = [None; 10];
+        for (slot, (chip, cell, by)) in old.iter_mut().zip(wet_cells(moves)) {
+            if by != 0.0 {
+                let coefficient = &mut self.chips[chip].cram[cell];
+                *slot = Some((chip, cell, *coefficient));
+                *coefficient = (f32::from(*coefficient) + by).round().clamp(0.0, 32_767.0) as i16;
+            }
+        }
+        let plain = self.geq;
+        for (i, by) in moves.eq.iter().enumerate() {
+            if let Some(by) = by {
+                let step = match self.cfg.geq_raw[i] {
+                    raw @ 58..=70 => f32::from(raw) - 64.0,
+                    _ => 0.0,
+                };
+                let to = (step + by * 12.0).clamp(-6.0, 6.0);
+                self.geq.0[i].set_between(self.sr, GEQ_FREQS[i], to);
+            }
+        }
+        self.process_block(buses, out);
+        for (band, plain) in self.geq.0.iter_mut().zip(plain.0) {
+            *band = GeqBand { z: band.z, ..plain };
+        }
+        for (chip, cell, coefficient) in old.into_iter().flatten() {
+            self.chips[chip].cram[cell] = coefficient;
+        }
     }
 
     /// Processes one host-rate frame of the send buses.

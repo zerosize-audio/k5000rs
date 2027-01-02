@@ -75,6 +75,23 @@ Kawai's OS updates do not include the physical K5000W Boot/Wave-Table and PCM Ma
 - **Audition & Panic:** hold or toggle **AUDITION** in the top bar to play C4 directly into the FR30 MIDI UART; **PANIC** sends All Notes Off and resets K015 voices.
 - **Latency & resampling:** ~11.6 ms ring lead (512 frames @ 44.1 kHz) reported for host PDC, with cubic-Hermite stereo resampling at non-44.1 kHz DAW sample rates and sample-accurate MIDI.
 
+### XMOD
+
+The XMOD page connects k5000rs to every other synth with [XMOD](https://github.com/zerosize-audio/mod) that runs on the same computer, also in another DAW, and to other instances of k5000rs. It shows them all, with everything that each one sends and takes.
+
+Press **+ ROUTE** to connect a source to a destination. What arrives is added where the OS and the sound chips read a value. The patch, its SysEx and the pages know nothing of it, and without routes the sound is the same to the last bit.
+
+- **k5000rs sends** for each of the six sources its pitch, filter, amp and formant envelopes, its LFO and its output, and for the whole instrument the wheel, pitch bend, pressure, expression, pedal and the notes.
+- **k5000rs takes while a note sounds**, for one source or for all: cutoff, resonance, pitch, FM, level, amp, pan, the formant filter (position, depth, speed), the harmonics (tilt, even, odd, envelope speed) and the LFO (speed, vibrato, growl, tremolo). In the effects it takes the reverb, the four EFX depths, the buses and the seven EQ bands.
+- **k5000rs takes when a note starts** most times and levels of the pitch, filter and amp envelopes, the key on delay and the LFO's fade. The depths of the controllers count when the controller moves.
+- **k5000rs takes notes** too, which play like notes from your DAW.
+
+Choices, such as the wave of a source or an effect algorithm, are no destinations, because the OS would have to load them anew.
+
+Routes are saved with the project. Four macros, which your DAW can automate, are sources for all synths.
+
+While a route moves k5000rs, it adds a little latency, a host buffer and about 4 ms, and reports it to your DAW, so notes and modulation are on time when the song plays. Played live, it answers that much later. Without such a route nothing changes. Routes in a loop, such as two synths that move each other, stay about a buffer late, and the page shows it. Logic Pro and GarageBand may need the plugin reloaded after the first route is added or the last one removed.
+
 ## Building
 
 Requires Rust 1.95 or newer.

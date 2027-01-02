@@ -14,6 +14,7 @@ pub mod patch;
 pub mod resampler;
 pub mod scale;
 pub mod wave_names;
+pub mod xmod;
 
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
+use zerosize_xmod::{Format, LateInput, Later, Studio, Wait};
 
 use crate::engine::{
     Engine, EngineStatus, MidiEvent, Shared, AUDIO_RING_CAP, BLOCK_FRAMES, NATIVE_SAMPLE_RATE,
@@ -29,6 +31,7 @@ use crate::engine::{
 };
 use crate::params::K5000Params;
 use crate::resampler::StereoResampler;
+use crate::xmod::Moment;
 
 const OFFLINE_WAIT_LIMIT: Duration = Duration::from_secs(10);
 
@@ -48,12 +51,43 @@ pub struct K5000Plugin {
     last_release: i32,
     last_reverb: i32,
     last_fx_enable: bool,
+    /// Ring-buffer latency in host samples, without the wait.
+    own_latency: u32,
+    /// While a route moves the synth, it plays this much later, so that the route arrives on time.
+    wait: Wait,
+    /// Host samples so far.
+    played: u64,
+    late: Later<Late>,
+    late_gain: LateInput,
+    studio: fn() -> Studio,
+}
+
+/// What the plugin passes on without a MIDI event, and what has to wait as well.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    Cutoff(i32),
+    Resonance(i32),
+    FormantBias(i32),
+    Attack(i32),
+    Decay(i32),
+    Release(i32),
+    Reverb(i32),
+    FxEnable(bool),
+    Program(u8),
 }
 
 impl Default for K5000Plugin {
     fn default() -> Self {
-        let params = Arc::new(K5000Params::new());
+        Self::new(zerosize_xmod_link::studio)
+    }
+}
+
+impl K5000Plugin {
+    /// `studio` is where the other synths are; it is asked for when the host starts the plugin.
+    #[must_use]
+    pub fn new(studio: fn() -> Studio) -> Self {
         let shared = Shared::new();
+        let params = Arc::new(K5000Params::with_seat(shared.xmod.clone()));
         params.saved_project.attach_shared(shared.clone());
         Self {
             last_cutoff: params.macro_cutoff.value(),
@@ -70,11 +104,25 @@ impl Default for K5000Plugin {
             resampler: StereoResampler::new(NATIVE_SAMPLE_RATE as f64),
             host_rate: NATIVE_SAMPLE_RATE,
             offline: false,
+            own_latency: 0,
+            wait: Wait::default(),
+            played: 0,
+            late: Later::new(1024),
+            late_gain: LateInput::new(),
+            studio,
         }
     }
-}
 
-impl K5000Plugin {
+    #[must_use]
+    pub fn parameters(&self) -> &K5000Params {
+        &self.params
+    }
+
+    #[must_use]
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+
     #[inline]
     fn sync_cached_macros(&mut self) {
         self.last_cutoff = self.params.macro_cutoff.value();
@@ -102,65 +150,85 @@ impl K5000Plugin {
         }
     }
 
+    /// Passes on the DAW macros that were moved, after `wait` host samples. Returns whether any is due now.
     #[inline]
-    fn sync_daw_macros(&mut self) -> bool {
-        let mut dirty = false;
-        let cut = self.params.macro_cutoff.value();
-        if cut != self.last_cutoff {
-            self.last_cutoff = cut;
-            self.shared.daw_macro_cutoff.store(cut, Ordering::Release);
-            dirty = true;
+    fn sync_daw_macros(&mut self, wait: u32) -> bool {
+        let due = self.played + u64::from(wait);
+        let (params, late) = (&self.params, &mut self.late);
+        let mut note = |last: &mut i32, now: i32, change: fn(i32) -> Late| {
+            if *last != now && late.push(due, change(now)).is_ok() {
+                *last = now;
+            }
+        };
+        note(
+            &mut self.last_cutoff,
+            params.macro_cutoff.value(),
+            Late::Cutoff,
+        );
+        note(
+            &mut self.last_reso,
+            params.macro_reso.value(),
+            Late::Resonance,
+        );
+        note(
+            &mut self.last_ff_bias,
+            params.macro_ff_bias.value(),
+            Late::FormantBias,
+        );
+        note(
+            &mut self.last_attack,
+            params.macro_attack.value(),
+            Late::Attack,
+        );
+        note(
+            &mut self.last_decay,
+            params.macro_decay.value(),
+            Late::Decay,
+        );
+        note(
+            &mut self.last_release,
+            params.macro_release.value(),
+            Late::Release,
+        );
+        note(
+            &mut self.last_reverb,
+            params.macro_reverb.value(),
+            Late::Reverb,
+        );
+        let fx_enable = params.fx_enable.value();
+        if fx_enable != self.last_fx_enable && late.push(due, Late::FxEnable(fx_enable)).is_ok() {
+            self.last_fx_enable = fx_enable;
         }
-        let reso = self.params.macro_reso.value();
-        if reso != self.last_reso {
-            self.last_reso = reso;
-            self.shared.daw_macro_reso.store(reso, Ordering::Release);
-            dirty = true;
-        }
-        let ff_bias = self.params.macro_ff_bias.value();
-        if ff_bias != self.last_ff_bias {
-            self.last_ff_bias = ff_bias;
-            self.shared
-                .daw_macro_ff_bias
-                .store(ff_bias, Ordering::Release);
-            dirty = true;
-        }
-        let atk = self.params.macro_attack.value();
-        if atk != self.last_attack {
-            self.last_attack = atk;
-            self.shared.daw_macro_attack.store(atk, Ordering::Release);
-            dirty = true;
-        }
-        let dec = self.params.macro_decay.value();
-        if dec != self.last_decay {
-            self.last_decay = dec;
-            self.shared.daw_macro_decay.store(dec, Ordering::Release);
-            dirty = true;
-        }
-        let rel = self.params.macro_release.value();
-        if rel != self.last_release {
-            self.last_release = rel;
-            self.shared.daw_macro_release.store(rel, Ordering::Release);
-            dirty = true;
-        }
-        let rev = self.params.macro_reverb.value();
-        if rev != self.last_reverb {
-            self.last_reverb = rev;
-            self.shared.daw_macro_reverb.store(rev, Ordering::Release);
-            dirty = true;
-        }
-        let fx_en = self.params.fx_enable.value();
-        if fx_en != self.last_fx_enable {
-            self.last_fx_enable = fx_en;
-            self.shared
-                .daw_fx_enable
-                .store(if fx_en { 1 } else { 0 }, Ordering::Release);
+        self.pass_on_late(self.played + 1)
+    }
+
+    /// Passes on what is due before host sample `end`.
+    fn pass_on_late(&mut self, end: u64) -> bool {
+        let shared = &self.shared;
+        let (mut dirty, mut any) = (false, false);
+        while let Some((_, change)) = self.late.pop_before(end) {
+            any = true;
+            let (slot, value) = match change {
+                Late::Cutoff(v) => (&shared.daw_macro_cutoff, v),
+                Late::Resonance(v) => (&shared.daw_macro_reso, v),
+                Late::FormantBias(v) => (&shared.daw_macro_ff_bias, v),
+                Late::Attack(v) => (&shared.daw_macro_attack, v),
+                Late::Decay(v) => (&shared.daw_macro_decay, v),
+                Late::Release(v) => (&shared.daw_macro_release, v),
+                Late::Reverb(v) => (&shared.daw_macro_reverb, v),
+                Late::FxEnable(on) => (&shared.daw_fx_enable, i32::from(on)),
+                Late::Program(n) => {
+                    shared.pending_bank_a_pc.store(n.into(), Ordering::Release);
+                    continue;
+                }
+            };
+            slot.store(value, Ordering::Release);
             dirty = true;
         }
         if dirty {
-            self.shared.daw_macro_dirty.store(true, Ordering::Release);
+            shared.daw_macro_dirty.store(true, Ordering::Release);
         }
-        dirty
+        any
     }
 }
 
@@ -261,10 +329,19 @@ impl Plugin for K5000Plugin {
         let latency_host = ((lead_native as f64) * (self.host_rate as f64)
             / (NATIVE_SAMPLE_RATE as f64))
             .round() as u32;
-        context.set_latency_samples(latency_host);
+        self.own_latency = latency_host;
+        let format = Format {
+            host_rate: self.host_rate.into(),
+            engine_rate: NATIVE_SAMPLE_RATE.into(),
+            host_buffer: buffer_config.max_buffer_size.max(1) as usize,
+            engine_buffer: BLOCK_FRAMES,
+        };
+        self.wait = self.shared.xmod.prepare(self.studio, format);
+        context.set_latency_samples(self.own_latency + self.wait.frames());
 
         // Snapshot restored DAW macro values so the first process() call does not treat
         // project-restored parameter values as live automation and overwrite per-source edits.
+        self.pass_on_late(u64::MAX);
         self.sync_cached_macros();
         self.shared
             .macros_resync_needed
@@ -339,6 +416,8 @@ impl Plugin for K5000Plugin {
             .macros_resync_needed
             .swap(false, Ordering::AcqRel)
         {
+            // What was moved before the project came belongs to the old one.
+            self.late.clear();
             self.sync_cached_macros();
             let fx_en = self.params.fx_enable.value();
             self.shared
@@ -346,7 +425,10 @@ impl Plugin for K5000Plugin {
                 .store(if fx_en { 1 } else { 0 }, Ordering::Release);
             self.shared.daw_macro_dirty.store(true, Ordering::Release);
         }
-        let mut woke = self.sync_daw_macros() || !self.shared.control.is_empty();
+        let wait = self.wait.frames();
+        // The host hears of it only when it changes.
+        context.set_latency_samples(self.own_latency + wait);
+        let mut woke = self.sync_daw_macros(wait) || !self.shared.control.is_empty();
 
         // Forward sample-accurate MIDI events to the FR30 UART0 MIDI queue (zero locks/allocations).
         // Stamp relative to `consumed + lead_frames` so sub-block offsets align with the worker's
@@ -354,11 +436,15 @@ impl Plugin for K5000Plugin {
         let base_stamp = self.shared.consumed.load(Ordering::Relaxed);
         let lead_native = self.shared.lead_frames.load(Ordering::Acquire) as u64;
         let rate_ratio = (NATIVE_SAMPLE_RATE as f64) / (self.host_rate as f64);
+        let now = base_stamp + lead_native + (f64::from(wait) * rate_ratio).round() as u64;
+        if let Some(eng) = &mut self.engine {
+            let macros = self.params.macros();
+            let moment = Moment::new(now, context.transport(), macros, self.offline);
+            let _ = eng.moments.push(moment);
+        }
         while let Some(event) = context.next_event() {
             let offset_native = ((event.timing() as f64) * rate_ratio).round() as u64;
-            let stamp = base_stamp
-                .saturating_add(lead_native)
-                .saturating_add(offset_native);
+            let stamp = now.saturating_add(offset_native);
             let midi_bytes: Option<([u8; 3], u8)> = match event {
                 NoteEvent::NoteOn { note, velocity, .. } => {
                     if note > 127 {
@@ -395,10 +481,10 @@ impl Plugin for K5000Plugin {
                     }
                 }
                 NoteEvent::MidiProgramChange { program, .. } => {
-                    self.shared
-                        .pending_bank_a_pc
-                        .store((program & 63) as i32, Ordering::Release);
-                    woke = true;
+                    let due = self.played + u64::from(wait);
+                    if self.late.push(due, Late::Program(program & 63)).is_ok() {
+                        woke |= self.pass_on_late(self.played + 1);
+                    }
                     None
                 }
                 other => match other.as_midi() {
@@ -430,6 +516,7 @@ impl Plugin for K5000Plugin {
             }
         }
 
+        self.played += frames as u64;
         if frames > 0 {
             if let Some(ref eng) = self.engine {
                 if self.offline || eng.audio.slots() <= frames {
@@ -446,9 +533,11 @@ impl Plugin for K5000Plugin {
         let offline = self.offline;
         let resampler = &mut self.resampler;
         let master_gain = &self.params.master_gain;
+        let late_gain = &mut self.late_gain;
 
         for mut channel_samples in buffer.iter_samples() {
             let gain = master_gain.smoothed.next();
+            let [gain, _] = late_gain.next([gain; 2], wait);
             let (l, r) = resampler.next_frame(|| pull_frame(engine_opt.as_mut(), shared, offline));
             let ol = (l * gain).clamp(-2.0, 2.0);
             let or = (r * gain).clamp(-2.0, 2.0);
@@ -503,4 +592,45 @@ mod vst3_export {
     use super::K5000Plugin;
     use nih_plug::nih_export_vst3;
     nih_export_vst3!(K5000Plugin);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macros_and_programs_wait_as_long_as_the_notes() {
+        for wait in [0, 512] {
+            let mut plugin = K5000Plugin::new(Studio::loopback);
+            let moved = |plugin: &K5000Plugin| {
+                let shared = &plugin.shared;
+                (
+                    shared.daw_macro_cutoff.load(Ordering::Relaxed),
+                    shared.daw_fx_enable.load(Ordering::Relaxed),
+                    shared.pending_bank_a_pc.load(Ordering::Relaxed),
+                )
+            };
+            // As if the host had just moved them.
+            plugin.last_cutoff = 1;
+            plugin.last_fx_enable = !plugin.last_fx_enable;
+            plugin.late.push(wait, Late::Program(7)).unwrap();
+            let now = (
+                plugin.params.macro_cutoff.value(),
+                i32::from(plugin.params.fx_enable.value()),
+                7,
+            );
+            for block in 0..4 {
+                plugin.sync_daw_macros(wait as u32);
+                let due = block * 256 >= wait;
+                let want = if due { now } else { (-1, -1, -1) };
+                assert_eq!(moved(&plugin), want, "{wait} {block}");
+                assert_eq!(
+                    plugin.shared.daw_macro_dirty.load(Ordering::Relaxed),
+                    due,
+                    "{wait} {block}"
+                );
+                plugin.played += 256;
+            }
+        }
+    }
 }

@@ -143,6 +143,7 @@ impl Mn19412DspState {
     }
 }
 
+#[derive(Clone)]
 pub struct K5000Bus {
     pub flash: Box<[u8; 0x10_0000]>, // 0x0010_0000 .. 0x001F_FFFF (1 MiB STMATE.SYS)
     pub flash_u16: Box<[u16; 0x8_0000]>, // Pre-byteswapped 512K × 16-bit Flash ROM (zero bounds check!)
