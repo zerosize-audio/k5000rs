@@ -399,6 +399,16 @@ fn k018_rate8_to_slope(rate8: u16) -> f32 {
     k018_float(u32::from(rate8 & 0xFF), 4) as f32 / (16.0 * 960.0 * K018_FRAME_SEC)
 }
 
+/// Highest formant rate the OS's rate tables reach. It writes a higher one only for the random LFO.
+const K018_TOP_RATE: u16 = 0xBF;
+
+/// Slope of the formant envelope while stage Decay 2 has a rate above [`K018_TOP_RATE`]: 128 of the
+/// 960 level units a frame. The envelope then bounces between the levels of Decay 1 and Decay 2
+/// without any loop bit. Creaturz on a real K5000 shows it: an open band bouncing that fast meets
+/// a harmonic only every 3, 5, 7, 9 or 15 frames, and the pings one frame apart lie 15 semitones
+/// apart. Symmetric bounces of other slopes, sawtooths and other turning points all fit worse.
+const K018_BOUNCE_SLOPE: f32 = 128.0 / (960.0 * K018_FRAME_SEC);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarmStage {
     Attack,
@@ -1125,6 +1135,12 @@ impl AdditiveVoice {
             (false, true) => HarmLoop::Loop2,
             _ => HarmLoop::Off,
         };
+        // The OS gives the random LFO this rate and rewrites the level of Decay 2 on its timer.
+        if (r[8] & 0xFF) > K018_TOP_RATE {
+            self.ff_env_loop = HarmLoop::Loop1;
+            self.ff_env_r[HarmStage::Decay1 as usize] = K018_BOUNCE_SLOPE;
+            self.ff_env_r[HarmStage::Sustain as usize] = K018_BOUNCE_SLOPE;
+        }
     }
 
     /// Load 64-harmonic spectrum, 128-band Formant Filter, and 4-stage harmonic envelope rates
@@ -2229,6 +2245,35 @@ mod tests {
         });
         let (low, high) = swing.fold((0.0f32, 0.0f32), |(l, h), v| (l.min(v), h.max(v)));
         assert!(low < -0.4 && high > 0.4, "{low} {high}");
+    }
+
+    #[test]
+    fn random_formant_lfo_bounces_and_meets_a_band_every_few_frames() {
+        // Registers the OS writes for the random shape (Creaturz), and the frames between two
+        // visits of the same position for three of the levels it writes into Decay 2
+        let ifft = IfftTables::new(44_100.0);
+        for (level, frames) in [(0x66u16, 7usize), (0x54, 3), (0x67, 15)] {
+            let mut voice = AdditiveVoice {
+                gate: true,
+                ..Default::default()
+            };
+            voice.k018_regs[6..10].copy_from_slice(&[0x81FF, 0x02BF, level << 8 | 0xFE, 0x00BF]);
+            voice.sync_formant_regs();
+            let path: Vec<f32> = (0..120)
+                .map(|_| {
+                    voice.compute_next_ifft_frame(44_100.0, &ifft);
+                    voice.ff_env_val
+                })
+                .collect();
+            let settled = &path[40..];
+            let period = (1..40).find(|&p| {
+                settled
+                    .iter()
+                    .zip(&settled[p..])
+                    .all(|(a, b)| (a - b).abs() < 1e-4)
+            });
+            assert_eq!(period, Some(frames), "level {level:#x}");
+        }
     }
 
     #[test]
