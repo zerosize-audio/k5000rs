@@ -53,6 +53,13 @@ pub struct PluginSettings {
     pub custom_wav_loops: BTreeMap<usize, bool>,
     pub enable_fx: bool,
     pub bg_animation: bool,
+    /// How opaque the 3D background is (`0.0..=1.0`).
+    #[serde(default = "default_bg_opacity")]
+    pub bg_opacity: f32,
+}
+
+const fn default_bg_opacity() -> f32 {
+    crate::bg3d::DEFAULT_OPACITY
 }
 
 impl Default for PluginSettings {
@@ -66,6 +73,7 @@ impl Default for PluginSettings {
             custom_wav_loops: BTreeMap::new(),
             enable_fx: true,
             bg_animation: true,
+            bg_opacity: default_bg_opacity(),
         }
     }
 }
@@ -406,4 +414,17 @@ pub fn wav_preview_peaks(path: &Path, n_bins: usize) -> Option<Vec<(f32, f32)>> 
         peaks.push((lo, hi));
     }
     Some(peaks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_the_opacity_keep_the_usual_look() {
+        let mut old = serde_json::to_value(PluginSettings::default()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("bg_opacity").is_some());
+        let read: PluginSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(read.bg_opacity, crate::bg3d::DEFAULT_OPACITY);
+    }
 }

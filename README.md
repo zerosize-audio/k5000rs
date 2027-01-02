@@ -31,7 +31,7 @@ Every edit in the plugin sends real Kawai K5000 SysEx (`F0 40 00 10 00 0A … F7
 | ![Filter](docs/screenshots/filter.png) **FILTER**: K015-FP 12 dB/oct LP/HP curve, cutoff, resonance, velocity/key scaling and 6-stage DCF envelope | ![Amp](docs/screenshots/amp.png) **AMP**: 6-stage DCA envelope, source level and pan, velocity curve and key-scaling rate/level modulation |
 | ![Modulation](docs/screenshots/mod.png) **MOD**: per-source LFO (vibrato, growl, tremolo), controller matrix (aftertouch, mod wheel, expression, assignable 1–2) and the K5000S/R macro assignments 1–4 (kept in the patch; the K5000W OS does not use them) | ![Effects](docs/screenshots/fx.png) **FX**: routing algorithms 1–4, four EFX slots (37 algorithms), reverb (11 algorithms), 7-band graphic EQ and realtime FX control |
 | ![Analyzer](docs/screenshots/analyzer.png) **ANALYZER**: live 1/3-oct & 4096-point Hann FFT spectrum, L/R peak meters, triggered oscilloscope and phase correlation bar | ![ROM Builder](docs/screenshots/rom.png) **ROM**: switch between the built-in CC0 1.0 ROM, build a custom ROM from your own `.wav` samples, or load external hardware ROM dumps |
-| ![Setup](docs/screenshots/setup.png) **SETUP**: OS firmware selector, ROM mode, FX rack bypass, 3D K5000R background toggle, window scale and live FR30/K018/K015 telemetry | |
+| ![Setup](docs/screenshots/setup.png) **SETUP**: OS firmware selector, ROM mode, FX rack bypass, 3D K5000R background toggle and opacity, window scale and live FR30/K018/K015 telemetry | |
 
 [`examples/screenshots.rs`](crates/k5000rs-plugin/examples/screenshots.rs) renders these from the real plugin editor while the emulator is running, using an offscreen OpenGL 3.2 Core framebuffer so the 3D K5000R wireframe background appears as it does in a DAW.
 
@@ -71,7 +71,7 @@ Kawai's OS updates do not include the physical K5000W Boot/Wave-Table and PCM Ma
 - **Formats:** VST3 and CLAP (`k5000rs.vst3`, `k5000rs.clap`).
 - **Editing:** drag dials vertically (hold `Shift` for fine adjustment), scroll over any control, **double-click** any dial, stepper, slider or GEQ bar to type an exact value (numbers, `%`/`dB`, MIDI notes like `C4`, `TRACK`, or unique enum prefixes like `rev` → `Reverse`), and **Alt/Option-click** to reset to the loaded program value.
 - **Window:** resizable from the bottom-right corner grip or via `50% / 75% / 100% / 125%` presets on SETUP; size persists with the project.
-- **Settings vs project state:** firmware path, ROM mode, custom WAV slot mappings, FX toggle and 3D background toggle live in `settings.json` in the data folder. DAW projects save your edited patch and window size.
+- **Settings vs project state:** firmware path, ROM mode, custom WAV slot mappings, FX toggle, 3D background toggle and its opacity live in `settings.json` in the data folder. DAW projects save your edited patch and window size.
 - **Audition & Panic:** hold or toggle **AUDITION** in the top bar to play C4 directly into the FR30 MIDI UART; **PANIC** sends All Notes Off and resets K015 voices.
 - **Latency & resampling:** ~11.6 ms ring lead (512 frames @ 44.1 kHz) reported for host PDC, with cubic-Hermite stereo resampling at non-44.1 kHz DAW sample rates and sample-accurate MIDI.
 

@@ -850,6 +850,24 @@ impl Gui {
             self.update_settings(|st| st.bg_animation = on);
             self.bg3d.set_enabled(on);
         }
+        let mut opacity = settings.bg_opacity;
+        let slider = zerosize_ui::AmountSlider::new(&mut opacity)
+            .caption("OPACITY")
+            .track(120.0)
+            .default(crate::bg3d::DEFAULT_OPACITY);
+        let at = Rect::from_min_size(
+            pos2(opt_x + 120.0, 466.0 - BUTTON_H / 2.0),
+            vec2(300.0, BUTTON_H),
+        );
+        let resp = cx.ui.put(at, slider);
+        if resp.changed() {
+            if let Ok(mut st) = self.params.settings.write() {
+                st.bg_opacity = opacity;
+            }
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            self.update_settings(|st| st.bg_opacity = opacity);
+        }
 
         cx.text(
             pos2(48.0, 516.0),
