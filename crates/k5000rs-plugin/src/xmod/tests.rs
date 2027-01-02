@@ -698,7 +698,8 @@ fn every_instrument_that_the_worker_starts_gets_the_cables() {
     for tempo in [97.0, 98.0] {
         let start = Instant::now();
         while panel.clock() != Some((tempo as f32, true)) {
-            assert!(start.elapsed() < Duration::from_secs(20), "{tempo}");
+            // Long, because the start is slow without optimisation on a busy machine.
+            assert!(start.elapsed() < Duration::from_secs(300), "{tempo}");
             if shared.status() == EngineStatus::Running {
                 let _ = engine.moments.push(Moment {
                     tempo,
