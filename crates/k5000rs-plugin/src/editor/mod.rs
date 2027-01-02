@@ -960,8 +960,9 @@ impl Gui {
     }
 
     fn update_bg3d(&mut self) {
-        let bg_anim = self.settings_clone().bg_animation;
-        self.bg3d.set_enabled(bg_anim);
+        let settings = self.settings_clone();
+        self.bg3d.set_enabled(settings.bg_animation);
+        self.bg3d.set_opacity(settings.bg_opacity);
 
         let s = self.src.min(5);
         let cutoff = self.patch.sources[s].get(src_idx::DCF_CUTOFF) as f32 / 127.0;
