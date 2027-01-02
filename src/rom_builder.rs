@@ -848,24 +848,38 @@ const SOFT_EP_CYCLE: usize = 401;
 /// A089) come closer to their recordings, whatever the random phases of the wave.
 const CHEESY_ORGAN_CYCLE: usize = 404;
 
-/// Corrections of waves #396, #408, #411 and #413 (index 395, 407, 410 and 412), found by moving one
-/// harmonic at a time and checked with six different sets of random phases. Each brings every factory
-/// preset that uses the wave closer to its recording (A077; A070; A009 and A016; A016, A031 and
-/// A099). For the two waves with a single preset both halves of the recording come closer.
+/// Corrections of waves #408, #411 and #413 (index 407, 410 and 412), found by moving one harmonic at
+/// a time and checked with six different sets of random phases. Each brings every factory preset that
+/// uses the wave closer to its recording (A070; A009 and A016; A016, A031 and A099). For #408, with a
+/// single preset, both halves of the recording come closer.
 const WAVE_410: [i8; 17] = [0, -5, 3, 4, 3, 3, 0, 0, 0, -5, -5, -5, -5, -5, -5, -5, 0];
-const WAVE_395_412_THIRD: f32 = 4.0;
+const WAVE_412_THIRD: f32 = 4.0;
 const WAVE_407_THIRD: f32 = 5.0;
 
-/// Level of the harmonics of #396 Beef Loop (index 395) above the 4th, in its samples from C4 up.
-/// Kawai's own wave directory gives the keys below C4 one sample and starts another at C4, and that
-/// one is duller. Two recordings by different players show it, a pad in Creaturz (band error 4.8 to
-/// 2.3 dB) and GasLeak (4.66 to 4.22). They disagree about the sample below C4, so it stays as it is.
-const BEEF_UPPER_DB_PER_OCTAVE: f32 = -5.0;
+/// #396 Beef Loop (index 395): every overtone against the fundamental, in all samples. A chord held
+/// while the mod wheel opens the filter shows it in Creaturz: with the filter open the overtones
+/// stand out too much. GasLeak, another recording, comes closer too (4.17 to 3.5 dB).
+const BEEF_OVERTONES_DB: f32 = -6.0;
 
-/// Level of the second harmonic of #396 in the samples from C4 and from C5 up, against the one
-/// below C4. Single keys of a held chord show it 5 dB weaker on G4 and 13 dB on C5 and F5.
+/// The samples of #396 from C4 up are duller still. Kawai's own wave directory gives the keys below
+/// C4 one sample and starts another at C4 and at C5. The second harmonic is weaker there, and the
+/// ones above the 4th fall off by this much per octave.
 const BEEF_SECOND_C4_DB: f32 = -5.0;
 const BEEF_SECOND_C5_DB: f32 = -10.0;
+const BEEF_UPPER_DB_PER_OCTAVE: f32 = -5.0;
+
+fn beef_loop_gain(tier: u8, h: usize) -> f32 {
+    let upper_samples = match (tier, h) {
+        (_, ..=1) => return 0.0,
+        (TIER_BASE, 2) => BEEF_SECOND_C4_DB,
+        (TIER_C5 | TIER_C6 | TIER_C7, 2) => BEEF_SECOND_C5_DB,
+        (TIER_BASE | TIER_C5 | TIER_C6 | TIER_C7, 5..) => {
+            BEEF_UPPER_DB_PER_OCTAVE * (h as f32 / 4.0).log2()
+        }
+        _ => 0.0,
+    };
+    BEEF_OVERTONES_DB + upper_samples
+}
 
 /// Wave #401 Digi EP Cyc (index 400) is an FM spectrum with a ratio of 7: the harmonics next to a
 /// multiple of 7 (6, 8, 13, 15, 20, 22 up to 41 and 43) stand out. They are measured on single notes
@@ -978,12 +992,8 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (DIGI_EP_CYCLE, _, 41) => 60.0,
         (DIGI_EP_CYCLE, _, 43) => 64.0,
         (410, ..) => measured(&WAVE_410),
-        (BEEF_LOOP, TIER_BASE | TIER_C5 | TIER_C6 | TIER_C7, 5..) => {
-            BEEF_UPPER_DB_PER_OCTAVE * (h as f32 / 4.0).log2()
-        }
-        (BEEF_LOOP, TIER_BASE, 2) => BEEF_SECOND_C4_DB,
-        (BEEF_LOOP, TIER_C5 | TIER_C6 | TIER_C7, 2) => BEEF_SECOND_C5_DB,
-        (395 | 412, _, 3) => WAVE_395_412_THIRD,
+        (BEEF_LOOP, ..) => beef_loop_gain(mip_tier, h),
+        (412, _, 3) => WAVE_412_THIRD,
         (407, _, 3) => WAVE_407_THIRD,
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
         (396, TIER_C6 | TIER_C7, 4..) => -6.0,
@@ -2991,13 +3001,16 @@ mod tests {
     #[test]
     fn beef_loop_is_duller_from_c4_up() {
         let gain = |tier, h| tier_harmonic_gain(BEEF_LOOP, tier, h);
-        for tier in [TIER_BASE, TIER_C5, TIER_C6, TIER_C7] {
-            assert_eq!(gain(tier, 4), 0.0);
-            assert_eq!(gain(tier, 8), -5.0);
-            assert!(gain(tier, 2) < gain(TIER_LOW, 2));
-            assert_eq!(gain(tier, 16), -10.0);
+        for h in [2, 4, 16] {
+            assert_eq!(gain(TIER_LOW, h), BEEF_OVERTONES_DB);
         }
-        assert_eq!(gain(TIER_LOW, 16), 0.0);
+        for tier in [TIER_BASE, TIER_C5, TIER_C6, TIER_C7] {
+            assert_eq!(gain(tier, 1), 0.0);
+            assert!(gain(tier, 2) < gain(TIER_LOW, 2));
+            assert_eq!(gain(tier, 4), BEEF_OVERTONES_DB);
+            assert_eq!(gain(tier, 8), BEEF_OVERTONES_DB - 5.0);
+            assert_eq!(gain(tier, 16), BEEF_OVERTONES_DB - 10.0);
+        }
     }
 
     #[test]
