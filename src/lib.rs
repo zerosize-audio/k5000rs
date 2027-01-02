@@ -1,4 +1,5 @@
 pub mod bus;
+mod cc0_loops;
 pub mod cc0_spectra;
 pub mod fr30;
 pub mod fx;

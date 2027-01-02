@@ -7,6 +7,7 @@
 //! - K016-FP 3× Effects DSP interface (bit-banged SPI PRAM/CRAM capture + firmware-driven FX/EQ rack)
 
 use crate::fx::{K5000EffectsRack, FX_BUSES};
+use crate::rom_builder::sample_len;
 use std::f32::consts::{PI, TAU};
 
 pub const NUM_VOICES: usize = 64; // Dual K015-FP chips: Chip 0 = voices 0..32, Chip 1 = voices 32..64
@@ -297,6 +298,16 @@ fn k018_hop(sample_rate: f32) -> usize {
     ((K018_FRAME_SEC * sample_rate).round() as usize).max(1)
 }
 
+/// Steps of the formant envelope per K018 frame, one every 64 samples. A ramp stops on its target
+/// and the next one starts with the next step. Each half sweep of Frogs then lasts 3.125 frames,
+/// which gives the 25 frames of its recording; 4, 6, 7, 9, 10 and 12 steps all miss its pattern.
+const K018_ENV_STEPS: u8 = 8;
+
+/// Smallest step of the fade between two frames, as a power of two below the largest difference
+/// between them (rounded up to a power of two). The recording of Frogs has white hiss of this level
+/// in just those frames in which the spectrum changes.
+const K018_FADE_BITS: f32 = 8.5;
+
 /// The K018's unsigned minifloat: `mant_bits` of mantissa with a hidden one, exponent above.
 /// The OS encoder at 0x1749A4..0x1749F4 builds rate bytes in exactly this format.
 #[inline]
@@ -444,6 +455,8 @@ pub struct AdditiveVoice {
     pub frame_prev: [f32; IFFT_SIZE],
     pub frame_curr: [f32; IFFT_SIZE],
     pub hop_pos: usize,
+    /// Step to which the fade between the frames is rounded (0: no fade)
+    frame_fade_step: f32,
 
     // K015-FP real-time smoothed parameters (driven live by FR30 OS!)
     pub dca_gain: f32,
@@ -496,6 +509,8 @@ pub struct AdditiveVoice {
     pub ff_env_stage: HarmStage,
     pub ff_env_loop: HarmLoop,
     pub ff_env_l: [f32; 4], // target levels (-1..+1) from regs[6..10]
+    /// Envelope steps to let pass before the first one of this note
+    ff_env_wait: u8,
     pub ff_env_r: [f32; 4], // linear slopes per second from regs[6..10]
 
     // K015-FP amplitude modulation role (verified: keyon[0] bit 3 = Modulator 2k, bit 4 = Carrier 2k+1)
@@ -552,6 +567,7 @@ impl Default for AdditiveVoice {
             freq_hz: 261.6256,
             frame_prev: [0.0; IFFT_SIZE],
             frame_curr: [0.0; IFFT_SIZE],
+            frame_fade_step: 0.0,
             hop_pos: 0,
             dca_gain: 0.0,
             dca_target: 0.0,
@@ -599,6 +615,7 @@ impl Default for AdditiveVoice {
             ff_env_loop: HarmLoop::Off,
             ff_env_l: [0.0; 4],
             ff_env_r: [0.1; 4],
+            ff_env_wait: 0,
             am_role: AmRole::None,
             pcm_addr: 0,
             pcm_len: 0,
@@ -1233,6 +1250,17 @@ impl AdditiveVoice {
         self.frame_prev.copy_from_slice(&self.frame_curr);
     }
 
+    /// Step to which the chip rounds the fade from the previous frame to the current one.
+    fn fade_step(&self) -> f32 {
+        let pairs = self.frame_prev.iter().zip(&self.frame_curr);
+        let largest = pairs.fold(0.0f32, |max, (prev, curr)| max.max((curr - prev).abs()));
+        if largest > 1e-9 {
+            (largest.log2().ceil() - K018_FADE_BITS).exp2()
+        } else {
+            0.0
+        }
+    }
+
     /// Advance per-harmonic envelopes & Formant Filter modulation by one K018-FP frame (`k018_hop`
     /// samples) and run the 256-point Radix-2 IFFT to produce the next time-domain wavetable!
     #[inline]
@@ -1246,25 +1274,18 @@ impl AdditiveVoice {
         if !self.gate && self.ff_env_loop == HarmLoop::Off {
             self.ff_env_stage = HarmStage::Release;
         }
-        // A ramp that reaches its target within the frame spends the rest of the frame on the next
-        // stage, so fast LFOs keep their period although the spectrum follows only once per frame.
-        let mut left = hop_dt;
-        for _ in 0..16 {
+        let step_dt = hop_dt / f32::from(K018_ENV_STEPS);
+        let wait = std::mem::take(&mut self.ff_env_wait);
+        for _ in wait..K018_ENV_STEPS {
             let stage = self.ff_env_stage;
             let delta = self.ff_env_l[stage as usize] - self.ff_env_val;
-            let slope = self.ff_env_r[stage as usize];
-            if delta.abs() > slope * left {
-                self.ff_env_val += (slope * left).copysign(delta);
-                break;
-            }
-            self.ff_env_val += delta;
-            self.ff_env_stage = stage.next(self.ff_env_loop);
-            if slope <= 0.0 {
-                break;
-            }
-            left -= delta.abs() / slope;
-            if delta == 0.0 && self.ff_env_stage == stage {
-                break;
+            let step = self.ff_env_r[stage as usize] * step_dt;
+            // The margin keeps rounding errors from adding a step to a ramp of whole steps.
+            if delta.abs() > step * 1.0001 {
+                self.ff_env_val += step.copysign(delta);
+            } else {
+                self.ff_env_val += delta;
+                self.ff_env_stage = stage.next(self.ff_env_loop);
             }
         }
         let ff_mod = self.ff_env_val * self.ff_mod_depth * ifft.ff_mod_bands;
@@ -1370,6 +1391,9 @@ pub struct K5000Synth {
     pub active_mask: u64,
     /// Voices triggered since the CPU clock was last advanced
     new_keyons: u64,
+    /// Samples since the start of the K018's current frame. Its clock runs freely: in the recording
+    /// of Frogs, notes show two different pulse patterns, as they start on an even or an odd step.
+    k018_clock: usize,
     /// CPU cycles executed since the last rendered block
     block_cycles: u64,
     /// Bitmask of voices with non-zero de-click tails
@@ -1401,6 +1425,7 @@ impl K5000Synth {
             active_mask: 0,
             new_keyons: 0,
             block_cycles: 0,
+            k018_clock: 0,
             tail_mask: 0,
         }
     }
@@ -1469,6 +1494,8 @@ impl K5000Synth {
 
         self.keyon_count += 1;
         self.new_keyons |= 1u64 << v;
+        let steps = usize::from(K018_ENV_STEPS);
+        voice.ff_env_wait = (self.k018_clock * steps / k018_hop(self.sample_rate)) as u8;
         voice.dca_fall = DCA_FALL;
         voice.start_delay = 0;
         voice.k015_keyon.copy_from_slice(&k015_ram[0xE0..0x100]);
@@ -1503,12 +1530,13 @@ impl K5000Synth {
                 // K015-FP hardware PCM key-on staging (copied from 0x0D2C6C/0x0D5A9C by STMATE.SYS @ 0x115046..0x115092):
                 //   stage[0] bit 7 = loop enable
                 //   stage[1..4]    = 24-bit sample start index in PCM ROM
-                //   stage[4..6]    = 16-bit sample/loop length
+                //   stage[4..6]    = 16-bit sample/loop length (see `sample_len`)
                 voice.pcm_loop = (voice.k015_keyon[0] & 0x80) != 0;
                 voice.pcm_addr = ((voice.k015_keyon[1] as u32) << 16)
                     | ((voice.k015_keyon[2] as u32) << 8)
                     | (voice.k015_keyon[3] as u32);
-                voice.pcm_len = ((voice.k015_keyon[4] as u32) << 8) | (voice.k015_keyon[5] as u32);
+                let length = u16::from_be_bytes([voice.k015_keyon[4], voice.k015_keyon[5]]);
+                voice.pcm_len = sample_len(length) as u32;
                 voice.pcm_pos = 0.0;
                 voice.active = voice.pcm_len > 0;
                 voice.gate = voice.active;
@@ -1694,6 +1722,7 @@ impl K5000Synth {
         let inv_hop = 1.0 / hop as f32;
 
         let out_len = out.len();
+        self.k018_clock = (self.k018_clock + out_len) % hop;
         for chunk in out.chunks_mut(64) {
             let n = chunk.len();
             let mut bus_l = [[0.0f32; 64]; FX_BUSES];
@@ -1786,6 +1815,7 @@ impl K5000Synth {
                         if voice.hop_pos >= hop {
                             voice.hop_pos = 0;
                             voice.compute_next_ifft_frame(sr, &self.ifft);
+                            voice.frame_fade_step = voice.fade_step();
                         }
                         let xfade = (voice.hop_pos as f32) * inv_hop;
                         voice.hop_pos += 1;
@@ -1798,7 +1828,11 @@ impl K5000Synth {
                             phase = phase.rem_euclid(IFFT_SIZE as f64);
                         }
 
-                        let mut raw_sample = s_prev + (s_curr - s_prev) * xfade;
+                        let mut fade = (s_curr - s_prev) * xfade;
+                        if voice.frame_fade_step > 0.0 {
+                            fade = (fade / voice.frame_fade_step).round() * voice.frame_fade_step;
+                        }
+                        let mut raw_sample = s_prev + fade;
                         if has_am_mod {
                             raw_sample *= 1.0 + am_mod_buf[i];
                         }
@@ -2195,6 +2229,34 @@ mod tests {
         });
         let (low, high) = swing.fold((0.0f32, 0.0f32), |(l, h), v| (l.min(v), h.max(v)));
         assert!(low < -0.4 && high > 0.4, "{low} {high}");
+    }
+
+    #[test]
+    fn formant_envelope_moves_in_eight_steps_and_stops_on_its_targets() {
+        let mut voice = AdditiveVoice::default();
+        voice.k018_regs[6..10].copy_from_slice(&[0x8FFF, 0xE692, 0xEA92, 0x00BF]);
+        voice.sync_formant_regs();
+        voice.gate = true;
+        voice.ff_env_loop = HarmLoop::Off;
+        voice.ff_env_l = [0.25, 1.0, 1.0, 0.0];
+        // 0.1 per step: the first ramp ends on 0.25 in its third step
+        voice.ff_env_r = [0.8 / k018_hop(44_100.0) as f32 * 44_100.0; 4];
+        voice.ff_env_wait = 4;
+        let ifft = IfftTables::new(44_100.0);
+        voice.compute_next_ifft_frame(44_100.0, &ifft);
+        assert!((voice.ff_env_val - 0.35).abs() < 1e-4);
+        voice.compute_next_ifft_frame(44_100.0, &ifft);
+        assert!((voice.ff_env_val - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn frame_fade_step_follows_the_largest_change() {
+        let mut voice = AdditiveVoice::default();
+        assert_eq!(voice.fade_step(), 0.0);
+        voice.frame_curr[7] = -0.75;
+        assert!((voice.fade_step() - (-K018_FADE_BITS).exp2()).abs() < 1e-7);
+        voice.frame_prev[7] = -0.5;
+        assert!((voice.fade_step() - (-2.0 - K018_FADE_BITS).exp2()).abs() < 1e-7);
     }
 
     #[test]

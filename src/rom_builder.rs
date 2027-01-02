@@ -19,6 +19,7 @@
 //! License of generated waveforms: **CC0 1.0 Universal (Public Domain)** — built from scratch
 //! with zero copyrighted Kawai sample data.
 
+use crate::cc0_loops::{measured_loop, root_above_c4, MEASURED_LOOPS, TAMBOURINE};
 use crate::cc0_spectra::{
     COLOUR_BANDS, ENHANCER_NOISE_BANDS, FITTED_HARMONICS, FITTED_SPECTRA, WAVE_COLOUR,
 };
@@ -26,6 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{PI, TAU};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
 
 pub const BOOT_ROM_BASE: u32 = 0x000C_0000;
 pub const BOOT_ROM_SIZE: usize = 0x04_0000; // 256 KiB
@@ -39,6 +41,46 @@ pub const NUM_KIT_SAMPLES: usize = 224;
 /// Flash-patched `wave[397]` (`398 MMBass Loop`) @ `0x0017D628` references 1-indexed sample IDs 1183 & 1184.
 pub const FLASH_W397_SAMPLE_LO: usize = 1183;
 pub const FLASH_W397_SAMPLE_HI: usize = 1184;
+
+/// The K5000S/R counts the length of a sample in pages of this many samples.
+pub(crate) const SAMPLE_PAGE: usize = 512;
+/// Lengths up to this in a sample header count pages, longer ones count samples.
+const MAX_PAGES: u16 = 256;
+
+/// Length of a sample in samples from the length word of its header.
+pub fn sample_len(word: u16) -> usize {
+    if word <= MAX_PAGES {
+        usize::from(word) * SAMPLE_PAGE
+    } else {
+        usize::from(word)
+    }
+}
+
+/// Length word for a sample of `len` samples. Above 65,535 samples it covers whole pages only.
+fn length_word(len: usize) -> u16 {
+    u16::try_from(len).unwrap_or_else(|_| {
+        let pages = (len / SAMPLE_PAGE) as u16;
+        if pages <= MAX_PAGES && len.is_multiple_of(SAMPLE_PAGE) {
+            pages
+        } else {
+            u16::MAX
+        }
+    })
+}
+
+/// A sample so short that its length would read as a number of pages: a loop is repeated, a one-shot
+/// gets silence after it.
+fn lengthen_tiny_sample(samples: &mut Vec<i16>, looped: bool) {
+    let min = usize::from(MAX_PAGES) + 1;
+    if samples.is_empty() || samples.len() >= min {
+        return;
+    }
+    if looped {
+        *samples = samples.repeat(min.div_ceil(samples.len()));
+    } else {
+        samples.resize(min, 0);
+    }
+}
 
 pub const ROM_SAMPLE_RATE: f32 = 44100.0;
 /// Pitch at which every built-in sample is rendered.
@@ -290,13 +332,13 @@ pub fn category_for_wave(idx: usize) -> WaveCategory {
 }
 
 /// Deterministic fast PRNG (xorshift64*) for reproducible CC0 waveform generation.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1)
     }
     #[inline]
-    fn next_f32(&mut self) -> f32 {
+    pub(crate) fn next_f32(&mut self) -> f32 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -310,7 +352,7 @@ impl Rng {
 /// Fast zero-drift double-precision trig-recurrence sine adder (`out[i] += amp * sin(omega * i + phase)`).
 /// ~15x faster than per-sample `f32::sin()` so long 256-cycle chorused loops build in milliseconds.
 #[inline]
-fn add_sine(out: &mut [f32], amp: f32, omega: f64, phase: f64) {
+pub(crate) fn add_sine(out: &mut [f32], amp: f32, omega: f64, phase: f64) {
     let a = amp as f64;
     let dc = omega.cos();
     let ds = omega.sin();
@@ -635,102 +677,6 @@ fn ease_loop_peaks(buf: &mut [f32]) {
     buf.iter_mut().for_each(|s| *s *= restore);
 }
 
-/// Omnibus Loop 8 (Kawai #464).
-const OMNIBUS_8: usize = 463;
-
-/// Samples of Omnibus Loop 8: 29 pages of 512, which is how often the sound repeats in the
-/// recording of Trolddom (A058) at every key.
-const OMNIBUS_8_LEN: usize = 29 * 512;
-
-/// Semitones by which the root of Omnibus Loop 8 lies above C4. Its sample header in the K5000S/R
-/// system file gives 85.68, so the loop is played slowly and holds nothing above 6.5 kHz at E4.
-const OMNIBUS_8_ROOT_ABOVE_C4: f32 = 25.68;
-
-/// Steps of the level tables of Omnibus Loop 8 over one pass of the loop.
-const OMNIBUS_8_STEPS: usize = 12;
-
-/// Inharmonic tones of Omnibus Loop 8: frequency in cycles per loop and the level in dB below
-/// full scale at each step. The sharp filter sweep of Trolddom picks them out one after another;
-/// the levels are medians over eight held notes.
-#[rustfmt::skip]
-const OMNIBUS_8_TONES: [(u16, [i8; OMNIBUS_8_STEPS]); 15] = [
-    (495, [-21, -30, -41, -38, -39, -37, -28, -35, -36, -38, -50, -38]),
-    (624, [-20, -23, -36, -41, -22, -20, -23, -23, -27, -38, -46, -34]),
-    (999, [-30, -34, -41, -40, -35, -50, -20, -20, -20, -25, -31, -36]),
-    (1307, [-20, -20, -47, -52, -46, -45, -45, -49, -40, -20, -40, -52]),
-    (1468, [-45, -43, -20, -37, -41, -40, -39, -47, -44, -53, -56, -43]),
-    (1585, [-52, -32, -30, -43, -36, -20, -37, -46, -62, -59, -63, -47]),
-    (1849, [-40, -44, -47, -49, -47, -33, -48, -20, -43, -54, -52, -37]),
-    (2035, [-34, -37, -40, -40, -43, -49, -49, -54, -54, -30, -20, -44]),
-    (2375, [-48, -49, -49, -46, -37, -38, -44, -55, -49, -56, -29, -20]),
-    (2665, [-26, -49, -55, -57, -56, -66, -66, -65, -49, -27, -52, -55]),
-    (2935, [-23, -42, -42, -50, -56, -62, -64, -46, -20, -31, -36, -44]),
-    (3628, [-59, -55, -74, -76, -65, -53, -60, -55, -56, -62, -64, -63]),
-    (4398, [-58, -61, -44, -60, -66, -57, -56, -58, -58, -57, -57, -57]),
-    (4660, [-60, -44, -54, -71, -69, -65, -63, -61, -62, -61, -61, -61]),
-    (5870, [-55, -48, -36, -59, -53, -50, -49, -47, -46, -47, -47, -47]),
-];
-
-/// Noise under those tones: first and last cycle of the band, and the level in dB against white
-/// noise of 0.2 RMS at each step, measured the same way.
-#[rustfmt::skip]
-const OMNIBUS_8_NOISE: [(u16, u16, [i8; OMNIBUS_8_STEPS]); 9] = [
-    (389, 554, [-1, -1, -3, 0, 0, 2, 12, 3, 4, -1, -2, 0]),
-    (554, 777, [-4, -4, -6, -1, -3, -1, -7, -10, -12, -14, -15, -13]),
-    (777, 1095, [-9, -9, -10, -9, -9, -16, -19, -23, -20, -21, -22, -18]),
-    (1095, 1555, [-12, -13, -15, -13, -13, -17, -20, -23, -26, -22, -26, -22]),
-    (1555, 2203, [-17, -20, -23, -22, -19, -22, -22, -24, -30, -28, -18, -24]),
-    (2203, 3110, [-16, -20, -26, -27, -25, -30, -28, -33, -30, -28, -35, -31]),
-    (3110, 4393, [-28, -27, -41, -41, -34, -36, -36, -34, -34, -34, -34, -34]),
-    (4393, 6243, [-38, -31, -42, -47, -46, -42, -41, -43, -43, -43, -43, -43]),
-    (6243, 7656, [-31, -30, -40, -39, -36, -36, -36, -36, -36, -36, -36, -36]),
-];
-
-/// Builds Omnibus Loop 8 from its measured levels.
-fn omnibus_8() -> Vec<i16> {
-    let n = OMNIBUS_8_LEN;
-    let mut rng = Rng::new((OMNIBUS_8 as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-    let mut out = vec![0.0f32; n];
-    let mut add_layer = |cycles: &[usize], amp: f32, levels: &[i8; OMNIBUS_8_STEPS]| {
-        let mut layer = vec![0.0f32; n];
-        for &c in cycles {
-            let phase = std::f64::consts::TAU * f64::from(rng.next_f32());
-            add_sine(
-                &mut layer,
-                amp,
-                std::f64::consts::TAU * c as f64 / n as f64,
-                phase,
-            );
-        }
-        for (i, (o, x)) in out.iter_mut().zip(layer).enumerate() {
-            // Levels belong to the middle of their step and the last one leads back to the first.
-            let pos = (i * OMNIBUS_8_STEPS) as f32 / n as f32 + OMNIBUS_8_STEPS as f32 - 0.5;
-            let (step, frac) = (pos as usize, pos.fract());
-            let [a, b] = [step, step + 1].map(|k| f32::from(levels[k % OMNIBUS_8_STEPS]));
-            *o += x * 10f32.powf((a + (b - a) * frac) / 20.0);
-        }
-    };
-    for (cycles, levels) in &OMNIBUS_8_TONES {
-        add_layer(&[usize::from(*cycles)], 1.0, levels);
-    }
-    // Every fifth partial of the band, at the power of all five. White noise has equal power in
-    // each of the n / 2 partials.
-    const STRIDE: usize = 5;
-    let partial = 0.2 * (4.0 * STRIDE as f32 / n as f32).sqrt();
-    for (from, to, levels) in &OMNIBUS_8_NOISE {
-        // The step varies so that the noise does not repeat within the loop.
-        let cycles: Vec<usize> = (usize::from(*from)..usize::from(*to))
-            .step_by(STRIDE)
-            .enumerate()
-            .map(|(i, c)| c + i * i % STRIDE)
-            .collect();
-        add_layer(&cycles, partial, levels);
-    }
-    out.iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-        .collect()
-}
-
 /// Noise modulation of the pad loops #392..=#397, as (up to the 5th harmonic, above it). Most have
 /// none: a clean recording of a real K5000W (Taurus) shows 80 to 90 dB below full scale between
 /// the overtones. The factory demo recordings carry noise of their own that
@@ -1035,8 +981,12 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
 /// and mip-map tier `mip_tier` (`0` = low/mid, `1` = C5, `2` = C6+).
 /// Looped waveforms use an exact integer number of C4 cycles (zero click at loop boundary!).
 fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, bool) {
-    if idx == OMNIBUS_8 {
-        return (omnibus_8(), true);
+    // The drum kits share the sample of the tambourine's slot and need it as a one-shot.
+    if let Some(wave) = Some(idx)
+        .filter(|&w| w != TAMBOURINE)
+        .and_then(measured_loop)
+    {
+        return (wave, true);
     }
     let colour = WAVE_COLOUR
         .binary_search_by_key(&idx, |&(wave, _)| wave)
@@ -2034,7 +1984,7 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     4.0,
                     0.50,
                 ),
-                _ => unreachable!("Omnibus Loop 8 has its own generator"),
+                _ => unreachable!("Omnibus Loops 4 and 8 have their own generator"),
             };
             for (pi, &(cyc, a)) in partials.iter().take(max_h).enumerate() {
                 let w = std::f64::consts::TAU * cyc / (n as f64);
@@ -2455,6 +2405,30 @@ fn write_sample_header(
     }
 }
 
+/// The measured loops take longest to make, so each has its own thread beside the builder.
+struct MeasuredLoops(HashMap<usize, JoinHandle<Option<Vec<i16>>>>);
+
+impl MeasuredLoops {
+    fn start() -> Self {
+        let spawn = |w| (w, thread::spawn(move || measured_loop(w)));
+        Self(MEASURED_LOOPS.into_iter().map(spawn).collect())
+    }
+
+    /// Waits for the loop of slot `w`. Each loop can be taken once.
+    fn take(&mut self, w: usize) -> Option<Vec<i16>> {
+        let wave = self.0.remove(&w)?.join();
+        wave.expect("measured loops are made from constant tables")
+    }
+}
+
+/// Moves the root of a sample (1-indexed id) up from C4.
+fn raise_sample_root(boot_rom: &mut [u8], sample_id: u16, semitones: f32) {
+    let c4 = u16::from_be_bytes([DEFAULT_ROOT_COARSE, DEFAULT_ROOT_FINE]);
+    let root = c4.wrapping_add_signed((semitones * 256.0).round() as i16);
+    let hdr = (SAMPLE_HDR_TABLE_VA - BOOT_ROM_BASE) as usize + (usize::from(sample_id) - 1) * 8;
+    boot_rom[hdr + 6..hdr + 8].copy_from_slice(&root.to_be_bytes());
+}
+
 #[inline]
 fn write_zone_entry(boot_rom: &mut [u8], off: usize, sample_id: u16) {
     boot_rom[off] = (sample_id >> 8) as u8;
@@ -2530,7 +2504,7 @@ pub fn build_cc0_rom_with_slots(
                                 boot_rom: &mut [u8],
                                 warnings: &mut Vec<String>,
                                 rom_full_warned: &mut bool,
-                                samples: &[i16],
+                                mut samples: Vec<i16>,
                                 looped: bool|
      -> Option<u16> {
         while next_extra_slot == FLASH_W397_SAMPLE_LO - 1
@@ -2541,8 +2515,10 @@ pub fn build_cc0_rom_with_slots(
         if next_extra_slot >= NUM_SAMPLE_HDRS {
             return None;
         }
-        let len_u16 = samples.len().min(65535) as u16;
-        if pcm_samples.len().saturating_add(len_u16 as usize) > MAX_K015_SAMPLES {
+        lengthen_tiny_sample(&mut samples, looped);
+        let len_u16 = length_word(samples.len());
+        let len = sample_len(len_u16);
+        if pcm_samples.len().saturating_add(len) > MAX_K015_SAMPLES {
             if !*rom_full_warned {
                 *rom_full_warned = true;
                 warnings.push(
@@ -2555,10 +2531,12 @@ pub fn build_cc0_rom_with_slots(
         let slot = next_extra_slot;
         next_extra_slot += 1;
         let start = pcm_samples.len() as u32;
-        pcm_samples.extend_from_slice(&samples[..len_u16 as usize]);
+        pcm_samples.extend_from_slice(&samples[..len]);
         write_sample_header(boot_rom, SAMPLE_HDR_TABLE_VA, slot, start, len_u16, looped);
         Some((slot + 1) as u16) // 1-indexed sample_id
     };
+
+    let mut measured = MeasuredLoops::start();
 
     // 1. Populate all 464 PCM Waves (`0..463` == Kawai #1..#464)
     for (w, &desc_va) in all_ptrs.iter().enumerate().take(NUM_PCM_WAVES) {
@@ -2579,7 +2557,7 @@ pub fn build_cc0_rom_with_slots(
         };
 
         let mut custom_f32: Option<Vec<f32>> = None;
-        let (samples_lo, looped) = if let Some(path) = custom_map.get(&w) {
+        let (mut samples_lo, looped) = if let Some(path) = custom_map.get(&w) {
             match fs::read(path)
                 .map_err(|e| format!("{e}"))
                 .and_then(|b| decode_wav_to_mono_44k(&b))
@@ -2605,15 +2583,18 @@ pub fn build_cc0_rom_with_slots(
                     generate_cc0_wave(w, cat, base_tier)
                 }
             }
+        } else if let Some(wave) = (w != TAMBOURINE).then(|| measured.take(w)).flatten() {
+            (wave, true)
         } else {
             generate_cc0_wave(w, cat, base_tier)
         };
 
-        let len_lo = samples_lo.len().min(65535) as u16;
+        lengthen_tiny_sample(&mut samples_lo, looped);
+        let len_lo = length_word(samples_lo.len());
         let (start_lo, actual_len_lo) =
-            if pcm_samples.len().saturating_add(len_lo as usize) <= MAX_K015_SAMPLES {
+            if pcm_samples.len().saturating_add(sample_len(len_lo)) <= MAX_K015_SAMPLES {
                 let st = pcm_samples.len() as u32;
-                pcm_samples.extend_from_slice(&samples_lo[..len_lo as usize]);
+                pcm_samples.extend_from_slice(&samples_lo[..sample_len(len_lo)]);
                 (st, len_lo)
             } else {
                 if !rom_full_warned {
@@ -2638,11 +2619,8 @@ pub fn build_cc0_rom_with_slots(
             looped,
         );
 
-        if w == OMNIBUS_8 && custom_f32.is_none() {
-            let c4 = u16::from_be_bytes([DEFAULT_ROOT_COARSE, DEFAULT_ROOT_FINE]);
-            let root = c4 + (OMNIBUS_8_ROOT_ABOVE_C4 * 256.0).round() as u16;
-            let hdr = (SAMPLE_HDR_TABLE_VA - BOOT_ROM_BASE) as usize + w * 8;
-            boot_rom[hdr + 6..hdr + 8].copy_from_slice(&root.to_be_bytes());
+        if custom_f32.is_none() && w != TAMBOURINE {
+            raise_sample_root(&mut boot_rom, base_sample_id, root_above_c4(w));
         }
 
         // Special case: wave[397] (#398 MMBass Loop) lives in Flash @ 0x0017D628 and references
@@ -2656,7 +2634,7 @@ pub fn build_cc0_rom_with_slots(
                 actual_len_lo,
                 looped,
             );
-            let (samples_hi, looped_hi) = if let Some(ref cf32) = custom_f32 {
+            let (mut samples_hi, looped_hi) = if let Some(ref cf32) = custom_f32 {
                 (
                     bandlimit_custom_tier(cf32, 5200.0, cat.target_peak()),
                     looped,
@@ -2664,11 +2642,12 @@ pub fn build_cc0_rom_with_slots(
             } else {
                 generate_cc0_wave(w, cat, TIER_C5)
             };
-            let len_hi = samples_hi.len().min(65535) as u16;
+            lengthen_tiny_sample(&mut samples_hi, looped_hi);
+            let len_hi = length_word(samples_hi.len());
             let (start_hi, actual_len_hi) =
-                if pcm_samples.len().saturating_add(len_hi as usize) <= MAX_K015_SAMPLES {
+                if pcm_samples.len().saturating_add(sample_len(len_hi)) <= MAX_K015_SAMPLES {
                     let st = pcm_samples.len() as u32;
-                    pcm_samples.extend_from_slice(&samples_hi[..len_hi as usize]);
+                    pcm_samples.extend_from_slice(&samples_hi[..sample_len(len_hi)]);
                     (st, len_hi)
                 } else {
                     (start_lo, actual_len_lo)
@@ -2728,7 +2707,7 @@ pub fn build_cc0_rom_with_slots(
                 };
                 let mut ids = [base_sample_id; 4];
                 let mut fallback = base_sample_id;
-                for (i, (smp, lp)) in tiers.iter().enumerate() {
+                for (i, (smp, lp)) in tiers.into_iter().enumerate() {
                     // Custom WAVs are already full-band: the low tier is the base sample itself.
                     if i == 0 && custom_f32.is_some() {
                         continue;
@@ -2739,7 +2718,7 @@ pub fn build_cc0_rom_with_slots(
                         &mut warnings,
                         &mut rom_full_warned,
                         smp,
-                        *lp,
+                        lp,
                     )
                     .unwrap_or(fallback);
                     if i > 0 {
@@ -2774,7 +2753,7 @@ pub fn build_cc0_rom_with_slots(
                         &mut boot_rom,
                         &mut warnings,
                         &mut rom_full_warned,
-                        &smp,
+                        smp,
                         lp,
                     );
                     boot_rom[off] = 0x02;
@@ -2785,8 +2764,24 @@ pub fn build_cc0_rom_with_slots(
                 }
             } else if off + 14 <= boot_rom.len() {
                 // Single-zone descriptor (`split_mode = 0x00`, 14 bytes)
+                let own = Some(w)
+                    .filter(|&w| w == TAMBOURINE && custom_f32.is_none())
+                    .and_then(|w| measured.take(w))
+                    .and_then(|samples| {
+                        alloc_extra_slot(
+                            &mut pcm_samples,
+                            &mut boot_rom,
+                            &mut warnings,
+                            &mut rom_full_warned,
+                            samples,
+                            true,
+                        )
+                    });
+                if let Some(id) = own {
+                    raise_sample_root(&mut boot_rom, id, root_above_c4(w));
+                }
                 boot_rom[off] = 0x00;
-                write_zone_entry(&mut boot_rom, off + 1, base_sample_id);
+                write_zone_entry(&mut boot_rom, off + 1, own.unwrap_or(base_sample_id));
             }
         }
     }
@@ -3036,16 +3031,6 @@ mod tests {
     }
 
     #[test]
-    fn omnibus_8_is_seamless_and_below_full_scale() {
-        let wave = omnibus_8();
-        assert_eq!(wave.len(), OMNIBUS_8_LEN);
-        let peak = wave.iter().map(|s| s.unsigned_abs()).max().unwrap();
-        assert!((3_000..32_767).contains(&peak), "{peak}");
-        let steepest = wave.windows(2).map(|w| w[0].abs_diff(w[1])).max().unwrap();
-        assert!(wave[0].abs_diff(wave[OMNIBUS_8_LEN - 1]) <= steepest);
-    }
-
-    #[test]
     fn colour_raises_one_band_and_keeps_the_loop_seamless() {
         let cycles = 32;
         let len = 5_394;
@@ -3069,5 +3054,19 @@ mod tests {
             assert!((db - expected).abs() < 0.3, "{h}: {db} dB");
             assert!((buf[0] - buf[len - 1]).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn header_lengths_cover_short_and_long_samples() {
+        for len in [257, 5_394, 65_535, 128 * 512, 256 * 512] {
+            assert_eq!(sample_len(length_word(len)), len);
+        }
+        assert_eq!(sample_len(length_word(70_001)), 65_535);
+        let mut cycle = vec![1, 2, 3];
+        lengthen_tiny_sample(&mut cycle, true);
+        assert!(cycle.len() > 256 && cycle.len() % 3 == 0 && cycle.ends_with(&[1, 2, 3]));
+        let mut hit = vec![5; 10];
+        lengthen_tiny_sample(&mut hit, false);
+        assert_eq!((hit.len(), hit[10]), (257, 0));
     }
 }
