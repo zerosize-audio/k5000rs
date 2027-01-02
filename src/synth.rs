@@ -1241,7 +1241,9 @@ impl AdditiveVoice {
 
         // Advance Formant Filter LFO / 4-Stage Hardware Envelope modulation
         let hop_dt = k018_hop(sr) as f32 / sr;
-        if !self.gate {
+        // A looping envelope, which is how the OS programs the formant LFO, goes on after key-off:
+        // every released note of Frogs (A067) keeps pulsing until it has faded.
+        if !self.gate && self.ff_env_loop == HarmLoop::Off {
             self.ff_env_stage = HarmStage::Release;
         }
         // A ramp that reaches its target within the frame spends the rest of the frame on the next
@@ -2185,6 +2187,14 @@ mod tests {
         }
         let hz = upward as f32 / (frames as f32 * K018_FRAME_SEC);
         assert!((hz - 13.8).abs() < 0.2, "{hz} Hz");
+        // Key-off does not stop the sweep
+        voice.gate = false;
+        let swing = (0..100).map(|_| {
+            voice.compute_next_ifft_frame(44_100.0, &ifft);
+            voice.ff_env_val
+        });
+        let (low, high) = swing.fold((0.0f32, 0.0f32), |(l, h), v| (l.min(v), h.max(v)));
+        assert!(low < -0.4 && high > 0.4, "{low} {high}");
     }
 
     #[test]

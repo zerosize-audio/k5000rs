@@ -638,6 +638,99 @@ fn ease_loop_peaks(buf: &mut [f32]) {
 /// Omnibus Loop 8 (Kawai #464).
 const OMNIBUS_8: usize = 463;
 
+/// Samples of Omnibus Loop 8: 29 pages of 512, which is how often the sound repeats in the
+/// recording of Trolddom (A058) at every key.
+const OMNIBUS_8_LEN: usize = 29 * 512;
+
+/// Semitones by which the root of Omnibus Loop 8 lies above C4. Its sample header in the K5000S/R
+/// system file gives 85.68, so the loop is played slowly and holds nothing above 6.5 kHz at E4.
+const OMNIBUS_8_ROOT_ABOVE_C4: f32 = 25.68;
+
+/// Steps of the level tables of Omnibus Loop 8 over one pass of the loop.
+const OMNIBUS_8_STEPS: usize = 12;
+
+/// Inharmonic tones of Omnibus Loop 8: frequency in cycles per loop and the level in dB below
+/// full scale at each step. The sharp filter sweep of Trolddom picks them out one after another;
+/// the levels are medians over eight held notes.
+#[rustfmt::skip]
+const OMNIBUS_8_TONES: [(u16, [i8; OMNIBUS_8_STEPS]); 15] = [
+    (495, [-21, -30, -41, -38, -39, -37, -28, -35, -36, -38, -50, -38]),
+    (624, [-20, -23, -36, -41, -22, -20, -23, -23, -27, -38, -46, -34]),
+    (999, [-30, -34, -41, -40, -35, -50, -20, -20, -20, -25, -31, -36]),
+    (1307, [-20, -20, -47, -52, -46, -45, -45, -49, -40, -20, -40, -52]),
+    (1468, [-45, -43, -20, -37, -41, -40, -39, -47, -44, -53, -56, -43]),
+    (1585, [-52, -32, -30, -43, -36, -20, -37, -46, -62, -59, -63, -47]),
+    (1849, [-40, -44, -47, -49, -47, -33, -48, -20, -43, -54, -52, -37]),
+    (2035, [-34, -37, -40, -40, -43, -49, -49, -54, -54, -30, -20, -44]),
+    (2375, [-48, -49, -49, -46, -37, -38, -44, -55, -49, -56, -29, -20]),
+    (2665, [-26, -49, -55, -57, -56, -66, -66, -65, -49, -27, -52, -55]),
+    (2935, [-23, -42, -42, -50, -56, -62, -64, -46, -20, -31, -36, -44]),
+    (3628, [-59, -55, -74, -76, -65, -53, -60, -55, -56, -62, -64, -63]),
+    (4398, [-58, -61, -44, -60, -66, -57, -56, -58, -58, -57, -57, -57]),
+    (4660, [-60, -44, -54, -71, -69, -65, -63, -61, -62, -61, -61, -61]),
+    (5870, [-55, -48, -36, -59, -53, -50, -49, -47, -46, -47, -47, -47]),
+];
+
+/// Noise under those tones: first and last cycle of the band, and the level in dB against white
+/// noise of 0.2 RMS at each step, measured the same way.
+#[rustfmt::skip]
+const OMNIBUS_8_NOISE: [(u16, u16, [i8; OMNIBUS_8_STEPS]); 9] = [
+    (389, 554, [-1, -1, -3, 0, 0, 2, 12, 3, 4, -1, -2, 0]),
+    (554, 777, [-4, -4, -6, -1, -3, -1, -7, -10, -12, -14, -15, -13]),
+    (777, 1095, [-9, -9, -10, -9, -9, -16, -19, -23, -20, -21, -22, -18]),
+    (1095, 1555, [-12, -13, -15, -13, -13, -17, -20, -23, -26, -22, -26, -22]),
+    (1555, 2203, [-17, -20, -23, -22, -19, -22, -22, -24, -30, -28, -18, -24]),
+    (2203, 3110, [-16, -20, -26, -27, -25, -30, -28, -33, -30, -28, -35, -31]),
+    (3110, 4393, [-28, -27, -41, -41, -34, -36, -36, -34, -34, -34, -34, -34]),
+    (4393, 6243, [-38, -31, -42, -47, -46, -42, -41, -43, -43, -43, -43, -43]),
+    (6243, 7656, [-31, -30, -40, -39, -36, -36, -36, -36, -36, -36, -36, -36]),
+];
+
+/// Builds Omnibus Loop 8 from its measured levels.
+fn omnibus_8() -> Vec<i16> {
+    let n = OMNIBUS_8_LEN;
+    let mut rng = Rng::new((OMNIBUS_8 as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+    let mut out = vec![0.0f32; n];
+    let mut add_layer = |cycles: &[usize], amp: f32, levels: &[i8; OMNIBUS_8_STEPS]| {
+        let mut layer = vec![0.0f32; n];
+        for &c in cycles {
+            let phase = std::f64::consts::TAU * f64::from(rng.next_f32());
+            add_sine(
+                &mut layer,
+                amp,
+                std::f64::consts::TAU * c as f64 / n as f64,
+                phase,
+            );
+        }
+        for (i, (o, x)) in out.iter_mut().zip(layer).enumerate() {
+            // Levels belong to the middle of their step and the last one leads back to the first.
+            let pos = (i * OMNIBUS_8_STEPS) as f32 / n as f32 + OMNIBUS_8_STEPS as f32 - 0.5;
+            let (step, frac) = (pos as usize, pos.fract());
+            let [a, b] = [step, step + 1].map(|k| f32::from(levels[k % OMNIBUS_8_STEPS]));
+            *o += x * 10f32.powf((a + (b - a) * frac) / 20.0);
+        }
+    };
+    for (cycles, levels) in &OMNIBUS_8_TONES {
+        add_layer(&[usize::from(*cycles)], 1.0, levels);
+    }
+    // Every fifth partial of the band, at the power of all five. White noise has equal power in
+    // each of the n / 2 partials.
+    const STRIDE: usize = 5;
+    let partial = 0.2 * (4.0 * STRIDE as f32 / n as f32).sqrt();
+    for (from, to, levels) in &OMNIBUS_8_NOISE {
+        // The step varies so that the noise does not repeat within the loop.
+        let cycles: Vec<usize> = (usize::from(*from)..usize::from(*to))
+            .step_by(STRIDE)
+            .enumerate()
+            .map(|(i, c)| c + i * i % STRIDE)
+            .collect();
+        add_layer(&cycles, partial, levels);
+    }
+    out.iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect()
+}
+
 /// Noise modulation of the pad loops #392..=#397, as (up to the 5th harmonic, above it). Most have
 /// none: a clean recording of a real K5000W (Taurus) shows 80 to 90 dB below full scale between
 /// the overtones. The factory demo recordings carry noise of their own that
@@ -942,6 +1035,9 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
 /// and mip-map tier `mip_tier` (`0` = low/mid, `1` = C5, `2` = C6+).
 /// Looped waveforms use an exact integer number of C4 cycles (zero click at loop boundary!).
 fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, bool) {
+    if idx == OMNIBUS_8 {
+        return (omnibus_8(), true);
+    }
     let colour = WAVE_COLOUR
         .binary_search_by_key(&idx, |&(wave, _)| wave)
         .map_or([0; COLOUR_BANDS.len()], |row| WAVE_COLOUR[row].1);
@@ -1938,54 +2034,11 @@ fn generate_cc0_wave(idx: usize, cat: WaveCategory, mip_tier: u8) -> (Vec<i16>, 
                     4.0,
                     0.50,
                 ),
-                // Omnibus 8 (#464, Steel & Thumper): deep pulsing groove under inharmonic tones. The
-                // sharp filter sweep of Steel (A058) picks these out at the same pitch ratios on
-                // E3, B3, A#3 and D#3; their levels are medians over those notes. Like
-                // the bass loop beside it there, the wave sounds an octave below its key.
-                _ => (
-                    &[
-                        (64.0, 1.00),
-                        (96.0, 0.46),
-                        (128.0, 0.62),
-                        (163.0, 0.16),
-                        (192.0, 0.34),
-                        (210.0, 0.14),
-                        (256.0, 0.28),
-                        (320.0, 0.20),
-                        (434.0, 0.316),
-                        (486.0, 0.07),
-                        (520.0, 0.045),
-                        (666.0, 0.35),
-                        (781.0, 0.126),
-                        (974.0, 0.045),
-                        (1930.0, 0.03),
-                        (2055.0, 0.04),
-                    ],
-                    2.0,
-                    0.54,
-                ),
+                _ => unreachable!("Omnibus Loop 8 has its own generator"),
             };
-            let inharmonic = idx == OMNIBUS_8;
-            // This step keeps the peak of the sixteen tones low.
-            let phase_step = if inharmonic { 1.8 } else { 0.55 };
-            // 28 is the harmonic count of the legacy base, so this is the tier's own limit.
-            let top_cycles = 128.0 * cap_harmonics(28, mip_tier) as f64;
-            for (pi, &(cyc, a)) in partials.iter().enumerate() {
-                let audible = if inharmonic {
-                    cyc <= top_cycles
-                } else {
-                    pi < max_h
-                };
-                if !audible {
-                    break;
-                }
+            for (pi, &(cyc, a)) in partials.iter().take(max_h).enumerate() {
                 let w = std::f64::consts::TAU * cyc / (n as f64);
-                add_sine(
-                    &mut out,
-                    a,
-                    w,
-                    (pi as f64) * phase_step + (variant as f64) * 0.4,
-                );
+                add_sine(&mut out, a, w, (pi as f64) * 0.55 + (variant as f64) * 0.4);
             }
             for (i, x) in out.iter_mut().enumerate() {
                 let t = (i as f32) / (n as f32);
@@ -2585,6 +2638,13 @@ pub fn build_cc0_rom_with_slots(
             looped,
         );
 
+        if w == OMNIBUS_8 && custom_f32.is_none() {
+            let c4 = u16::from_be_bytes([DEFAULT_ROOT_COARSE, DEFAULT_ROOT_FINE]);
+            let root = c4 + (OMNIBUS_8_ROOT_ABOVE_C4 * 256.0).round() as u16;
+            let hdr = (SAMPLE_HDR_TABLE_VA - BOOT_ROM_BASE) as usize + w * 8;
+            boot_rom[hdr + 6..hdr + 8].copy_from_slice(&root.to_be_bytes());
+        }
+
         // Special case: wave[397] (#398 MMBass Loop) lives in Flash @ 0x0017D628 and references
         // 1-indexed sample_ids 1183 (zones 0..8) and 1184 (zones 9..13)!
         if w == 397 {
@@ -2973,6 +3033,16 @@ mod tests {
             .windows(2)
             .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
         assert!((noise[0] - noise[noise.len() - 1]).abs() <= steepest);
+    }
+
+    #[test]
+    fn omnibus_8_is_seamless_and_below_full_scale() {
+        let wave = omnibus_8();
+        assert_eq!(wave.len(), OMNIBUS_8_LEN);
+        let peak = wave.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!((3_000..32_767).contains(&peak), "{peak}");
+        let steepest = wave.windows(2).map(|w| w[0].abs_diff(w[1])).max().unwrap();
+        assert!(wave[0].abs_diff(wave[OMNIBUS_8_LEN - 1]) <= steepest);
     }
 
     #[test]
