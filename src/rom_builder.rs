@@ -856,6 +856,12 @@ const WAVE_410: [i8; 17] = [0, -5, 3, 4, 3, 3, 0, 0, 0, -5, -5, -5, -5, -5, -5, 
 const WAVE_395_412_THIRD: f32 = 4.0;
 const WAVE_407_THIRD: f32 = 5.0;
 
+/// Level of the harmonics of #396 Beef Loop (index 395) above the 4th, in its samples from C4 up.
+/// Kawai's own wave directory gives the keys below C4 one sample and starts another at C4, and that
+/// one is duller. Two recordings by different players show it, a pad in Creaturz (band error 4.8 to
+/// 2.3 dB) and GasLeak (4.66 to 4.22). They disagree about the sample below C4, so it stays as it is.
+const BEEF_UPPER_DB_PER_OCTAVE: f32 = -5.0;
+
 /// Wave #401 Digi EP Cyc (index 400) is an FM spectrum with a ratio of 7: the harmonics next to a
 /// multiple of 7 (6, 8, 13, 15, 20, 22 up to 41 and 43) stand out. They are measured on single notes
 /// of the factory preset A045; the table has most of them 10 to 60 dB too weak. Ginza agrees.
@@ -967,6 +973,9 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (DIGI_EP_CYCLE, _, 41) => 60.0,
         (DIGI_EP_CYCLE, _, 43) => 64.0,
         (410, ..) => measured(&WAVE_410),
+        (BEEF_LOOP, TIER_BASE | TIER_C5 | TIER_C6 | TIER_C7, 5..) => {
+            BEEF_UPPER_DB_PER_OCTAVE * (h as f32 / 4.0).log2()
+        }
         (395 | 412, _, 3) => WAVE_395_412_THIRD,
         (407, _, 3) => WAVE_407_THIRD,
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
@@ -2970,6 +2979,17 @@ mod tests {
         };
         assert!(layer(BEEF_LOOP) < 0.2);
         assert!(layer(BEEF_LOOP + 1) > 0.5);
+    }
+
+    #[test]
+    fn beef_loop_is_duller_from_c4_up() {
+        let gain = |tier, h| tier_harmonic_gain(BEEF_LOOP, tier, h);
+        for tier in [TIER_BASE, TIER_C5, TIER_C6, TIER_C7] {
+            assert_eq!(gain(tier, 4), 0.0);
+            assert_eq!(gain(tier, 8), -5.0);
+            assert_eq!(gain(tier, 16), -10.0);
+        }
+        assert_eq!(gain(TIER_LOW, 16), 0.0);
     }
 
     #[test]
