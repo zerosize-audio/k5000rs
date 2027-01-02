@@ -81,7 +81,7 @@ The XMOD page connects k5000rs to every other synth with [XMOD](https://github.c
 
 Press **+ ROUTE** to connect a source to a destination. What arrives is added where the OS and the sound chips read a value. The patch, its SysEx and the pages know nothing of it, and without routes the sound is the same to the last bit.
 
-- **k5000rs sends** for each of the six sources its pitch, filter, amp and formant envelopes, its LFO and its output, and for the whole instrument the wheel, pitch bend, pressure, expression, pedal and the notes.
+- **k5000rs sends** for each of the six sources its pitch, filter, amp and formant envelopes, its LFO and its output, and for the whole instrument the wheel, pitch bend, pressure, expression, pedal, and gate, key and velocity of the notes.
 - **k5000rs takes while a note sounds**, for one source or for all: cutoff, resonance, pitch, FM, level, amp, pan, the formant filter (position, depth, speed), the harmonics (tilt, even, odd, envelope speed) and the LFO (speed, vibrato, growl, tremolo). In the effects it takes the reverb, the four EFX depths, the buses and the seven EQ bands.
 - **k5000rs takes when a note starts** most times and levels of the pitch, filter and amp envelopes, the key on delay and the LFO's fade. The depths of the controllers count when the controller moves.
 - **k5000rs takes notes** too, which play like notes from your DAW.

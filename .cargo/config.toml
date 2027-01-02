@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --package xtask --release --"
+
+# Without optimisation, the emulated machine on its way from one function to the next needs more
+# stack than a test's thread has.
+[env]
+RUST_MIN_STACK = "67108864"

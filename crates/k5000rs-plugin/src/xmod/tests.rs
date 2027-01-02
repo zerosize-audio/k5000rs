@@ -168,7 +168,7 @@ fn everything() -> Option<Patched> {
                 kit.params[i] = value;
             }
             for (i, band) in kit.formant.iter_mut().enumerate() {
-                *band = 30 + (i as u8 * 7) % 80;
+                *band = 30 + (i as u8).wrapping_mul(7) % 80;
             }
         }
         p.fx.reverb_wet = 30;
