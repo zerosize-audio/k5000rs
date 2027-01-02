@@ -862,6 +862,11 @@ const WAVE_407_THIRD: f32 = 5.0;
 /// 2.3 dB) and GasLeak (4.66 to 4.22). They disagree about the sample below C4, so it stays as it is.
 const BEEF_UPPER_DB_PER_OCTAVE: f32 = -5.0;
 
+/// Level of the second harmonic of #396 in the samples from C4 and from C5 up, against the one
+/// below C4. Single keys of a held chord show it 5 dB weaker on G4 and 13 dB on C5 and F5.
+const BEEF_SECOND_C4_DB: f32 = -5.0;
+const BEEF_SECOND_C5_DB: f32 = -10.0;
+
 /// Wave #401 Digi EP Cyc (index 400) is an FM spectrum with a ratio of 7: the harmonics next to a
 /// multiple of 7 (6, 8, 13, 15, 20, 22 up to 41 and 43) stand out. They are measured on single notes
 /// of the factory preset A045; the table has most of them 10 to 60 dB too weak. Ginza agrees.
@@ -976,6 +981,8 @@ fn tier_harmonic_gain(idx: usize, mip_tier: u8, h: usize) -> f32 {
         (BEEF_LOOP, TIER_BASE | TIER_C5 | TIER_C6 | TIER_C7, 5..) => {
             BEEF_UPPER_DB_PER_OCTAVE * (h as f32 / 4.0).log2()
         }
+        (BEEF_LOOP, TIER_BASE, 2) => BEEF_SECOND_C4_DB,
+        (BEEF_LOOP, TIER_C5 | TIER_C6 | TIER_C7, 2) => BEEF_SECOND_C5_DB,
         (395 | 412, _, 3) => WAVE_395_412_THIRD,
         (407, _, 3) => WAVE_407_THIRD,
         (396, TIER_C6 | TIER_C7, 1) => -12.0,
@@ -2987,6 +2994,7 @@ mod tests {
         for tier in [TIER_BASE, TIER_C5, TIER_C6, TIER_C7] {
             assert_eq!(gain(tier, 4), 0.0);
             assert_eq!(gain(tier, 8), -5.0);
+            assert!(gain(tier, 2) < gain(TIER_LOW, 2));
             assert_eq!(gain(tier, 16), -10.0);
         }
         assert_eq!(gain(TIER_LOW, 16), 0.0);
