@@ -98,6 +98,8 @@ struct IfftTables {
     pack_sin: [f32; IFFT_HALF],
     /// Precomputed 512-entry K018-FP 9-bit rate -> per-hop smoothing coeff LUT
     rate9_lut: [f32; 512],
+    /// Share of the new frame at each sample of the fade between two K018 frames
+    frame_fade: Vec<f32>,
     ff_mod_bands: f32,
     /// Saturation level of the summed waveform, in units of one full-level harmonic
     clip_level: f32,
@@ -185,6 +187,7 @@ impl IfftTables {
             pack_cos,
             pack_sin,
             rate9_lut,
+            frame_fade: k018_frame_fade(k018_hop(sample_rate)),
             ff_mod_bands,
             bus_gain: env_f("K5000_BUS", BUS_GAIN),
             sum_scale: env_f("K5000_SUM", K018_SUM_SCALE),
@@ -296,6 +299,17 @@ const K018_FRAME_SEC: f32 = 512.0 / 44_100.0;
 /// once per frame.
 fn k018_hop(sample_rate: f32) -> usize {
     ((K018_FRAME_SEC * sample_rate).round() as usize).max(1)
+}
+
+/// Share of the new frame at each sample of the fade between two K018 frames: a raised cosine.
+///
+/// Creaturz pings single harmonics for one frame each. Over 290 such pings its recording reads
+/// 0.16, 0.51, 0.87 and 1.02 of the peak at 3/4, 1/2, 1/4 and 0 frames from the middle, at every
+/// pitch from 2.5 to 15 kHz. A straight fade gives 0.25, 0.5, 0.75 and 1.
+fn k018_frame_fade(hop: usize) -> Vec<f32> {
+    (0..hop)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / hop as f32).cos())
+        .collect()
 }
 
 /// Steps of the formant envelope per K018 frame, one every 64 samples. A ramp stops on its target
@@ -1735,7 +1749,6 @@ impl K5000Synth {
         self.block_cycles = 0;
         let sr = self.sample_rate;
         let hop = k018_hop(sr);
-        let inv_hop = 1.0 / hop as f32;
 
         let out_len = out.len();
         self.k018_clock = (self.k018_clock + out_len) % hop;
@@ -1833,7 +1846,7 @@ impl K5000Synth {
                             voice.compute_next_ifft_frame(sr, &self.ifft);
                             voice.frame_fade_step = voice.fade_step();
                         }
-                        let xfade = (voice.hop_pos as f32) * inv_hop;
+                        let xfade = self.ifft.frame_fade[voice.hop_pos];
                         voice.hop_pos += 1;
 
                         let s_prev = read_wave(&voice.frame_prev, phase);
@@ -2292,6 +2305,16 @@ mod tests {
         assert!((voice.ff_env_val - 0.35).abs() < 1e-4);
         voice.compute_next_ifft_frame(44_100.0, &ifft);
         assert!((voice.ff_env_val - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn frames_fade_along_a_raised_cosine() {
+        let fade = k018_frame_fade(512);
+        for (at, share) in [(0, 0.0), (128, 0.146), (256, 0.5), (384, 0.854)] {
+            assert!((fade[at] - share).abs() < 1e-3, "{at}: {}", fade[at]);
+        }
+        // The old frame gives up exactly what the new one takes
+        assert!((1..512).all(|i| (fade[i] + fade[512 - i] - 1.0).abs() < 1e-6));
     }
 
     #[test]
