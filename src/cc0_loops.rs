@@ -326,7 +326,7 @@ fn tambourine() -> Vec<f32> {
     }
     let mut out = page.repeat(256);
     let len = BURST_PAGES * SAMPLE_PAGE;
-    for (row, levels) in burst.chunks_exact(BURST_STEPS).enumerate() {
+    for (row, levels) in burst.as_chunks::<BURST_STEPS>().0.iter().enumerate() {
         let edge = |k: f32| (BURST_FROM * ((k - 0.5) / HISS_PER_OCTAVE).exp2()).ceil() as usize;
         let mut band = vec![0.0; len];
         for k in edge(row as f32)..edge(row as f32 + 1.0).min(len / 2) {
