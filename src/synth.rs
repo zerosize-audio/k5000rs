@@ -416,12 +416,15 @@ fn k018_rate8_to_slope(rate8: u16) -> f32 {
 /// Highest formant rate the OS's rate tables reach. It writes a higher one only for the random LFO.
 const K018_TOP_RATE: u16 = 0xBF;
 
-/// Slope of the formant envelope while stage Decay 2 has a rate above [`K018_TOP_RATE`]: 128 of the
-/// 960 level units a frame. The envelope then bounces between the levels of Decay 1 and Decay 2
-/// without any loop bit. Creaturz on a real K5000 shows it: an open band bouncing that fast meets
-/// a harmonic only every 3, 5, 7, 9 or 15 frames, and the pings one frame apart lie 15 semitones
-/// apart. Symmetric bounces of other slopes, sawtooths and other turning points all fit worse.
-const K018_BOUNCE_SLOPE: f32 = 128.0 / (960.0 * K018_FRAME_SEC);
+/// Slope of the formant envelope while stage Decay 2 has a rate above [`K018_TOP_RATE`]: 64 of the
+/// 960 level units a step, 512 a frame. The envelope then bounces between plus and minus the level of
+/// Decay 2, without any loop bit. Creaturz on a real K5000 points to it: an open band bouncing that
+/// fast meets a harmonic only every few frames, and 88 % of the regular pings above 3.3 kHz repeat
+/// after an odd number of them (mostly 3, 7 and 15). Over six random starts this rule gives 92 % and
+/// series up to the top; a bounce from the level of Decay 1 at 128 units a frame gives 35 % and none
+/// above 5.3 kHz. The speed is the least certain part: 320 to 1024 units give odd counts as well,
+/// and the periods they bring fit less well. The recording has more pings above 6 kHz than any.
+const K018_BOUNCE_SLOPE: f32 = 512.0 / (960.0 * K018_FRAME_SEC);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarmStage {
@@ -1152,6 +1155,7 @@ impl AdditiveVoice {
         // The OS gives the random LFO this rate and rewrites the level of Decay 2 on its timer.
         if (r[8] & 0xFF) > K018_TOP_RATE {
             self.ff_env_loop = HarmLoop::Loop1;
+            self.ff_env_l[HarmStage::Decay1 as usize] = -self.ff_env_l[HarmStage::Sustain as usize];
             self.ff_env_r[HarmStage::Decay1 as usize] = K018_BOUNCE_SLOPE;
             self.ff_env_r[HarmStage::Sustain as usize] = K018_BOUNCE_SLOPE;
         }
@@ -2263,9 +2267,9 @@ mod tests {
     #[test]
     fn random_formant_lfo_bounces_and_meets_a_band_every_few_frames() {
         // Registers the OS writes for the random shape (Creaturz), and the frames between two
-        // visits of the same position for three of the levels it writes into Decay 2
+        // visits of the same position for some of the levels it writes into Decay 2
         let ifft = IfftTables::new(44_100.0);
-        for (level, frames) in [(0x66u16, 7usize), (0x54, 3), (0x67, 15)] {
+        for (level, frames) in [(0x66u16, 7usize), (0x64, 3), (0x54, 3), (0x67, 15)] {
             let mut voice = AdditiveVoice {
                 gate: true,
                 ..Default::default()
