@@ -2,21 +2,21 @@
 //!
 //! Renders every single editor page (`home`, `programs`, `source`, `harmonics`, `formant`,
 //! `filter`, `amp`, `mod`, `fx`, `rom`, `setup`) PLUS `onboarding` (first-launch OS prompt)
-//! using real hardware OpenGL 3.2 Core (macOS CGL offscreen FBO) so both the 24-part 3D
-//! Kawai K5000R architectural CAD wireframe AND the Silver & Black `egui` UI are captured
-//! pixel-for-pixel as they appear in a DAW.
+//! in an offscreen OpenGL 3.2 Core framebuffer (CGL on macOS; EGL without a window on Linux,
+//! where Mesa's software renderer is enough) so both the 24-part 3D Kawai
+//! K5000R architectural CAD wireframe AND the Silver & Black `egui` UI are captured pixel-for-pixel
+//! as they appear in a DAW.
 //!
 //! Usage:
 //!   K5000_FW_PATH=/path/to/STMATE.SYS cargo run --release -p k5000rs-plugin --example screenshots -- <out-dir>
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {
-    eprintln!("screenshots example requires macOS CGL offscreen OpenGL.");
+    eprintln!("screenshots example requires macOS (CGL) or Linux (EGL) offscreen OpenGL.");
 }
 
-#[cfg(target_os = "macos")]
-mod macos_screenshots {
-    use std::ffi::{c_char, c_int, c_void, CString};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod screenshots {
     use std::fs::File;
     use std::io::BufWriter;
     use std::path::{Path, PathBuf};
@@ -36,8 +36,10 @@ mod macos_screenshots {
     const NATIVE_PPP: f32 = 2.0; // Retina 2x (1920x1440 output for crisp visual inspection)
 
     #[cfg(target_os = "macos")]
-    mod cgl {
-        use super::*;
+    mod context {
+        use std::ffi::{c_char, c_int, c_void, CString};
+
+        use super::glow;
 
         type CGLPixelFormatObj = *mut c_void;
         type CGLContextObj = *mut c_void;
@@ -74,19 +76,12 @@ mod macos_screenshots {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
 
-        pub struct OffscreenGl {
-            w: usize,
-            h: usize,
-            gl: Arc<glow::Context>,
-            painter: egui_glow::Painter,
-            fbo: glow::Framebuffer,
-            color_tex: glow::Texture,
-            depth_rbo: glow::Renderbuffer,
-            cgl_ctx: CGLContextObj,
-        }
+        /// The current context, until it is dropped.
+        pub struct Context(CGLContextObj);
 
-        impl OffscreenGl {
-            pub fn new(w: usize, h: usize) -> Self {
+        impl Context {
+            /// Makes an OpenGL 3.2 core context, as the plugin's window has.
+            pub fn new() -> (Self, glow::Context) {
                 let attribs = [
                     K_CGL_PFA_OPENGL_PROFILE,
                     K_CGL_OGLP_VERSION_3_2_CORE,
@@ -129,12 +124,136 @@ mod macos_screenshots {
                 };
                 assert!(!handle.is_null(), "dlopen OpenGL.framework failed");
 
-                let gl = Arc::new(unsafe {
+                let gl = unsafe {
                     glow::Context::from_loader_function(|name| {
                         let c = CString::new(name).unwrap();
                         dlsym(handle, c.as_ptr()) as *const c_void
                     })
-                });
+                };
+                (Self(cgl_ctx), gl)
+            }
+        }
+
+        impl Drop for Context {
+            fn drop(&mut self) {
+                unsafe {
+                    CGLSetCurrentContext(std::ptr::null_mut());
+                    CGLDestroyContext(self.0);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod context {
+        use khronos_egl as egl;
+
+        use super::glow;
+
+        /// `EGL_PLATFORM_SURFACELESS_MESA`: a display without a window system.
+        const SURFACELESS: egl::Enum = 0x31DD;
+
+        /// The current context, until it is dropped.
+        pub struct Context {
+            egl: egl::DynamicInstance<egl::EGL1_5>,
+            display: egl::Display,
+            surface: egl::Surface,
+            context: egl::Context,
+        }
+
+        impl Context {
+            /// Makes an OpenGL 3.2 core context, as the plugin's window has.
+            pub fn new() -> (Self, glow::Context) {
+                // SAFETY: the system's own library.
+                let egl = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }
+                    .expect("libEGL 1.5");
+                // SAFETY: this platform takes no native display.
+                let display = unsafe {
+                    egl.get_platform_display(SURFACELESS, egl::DEFAULT_DISPLAY, &[egl::ATTRIB_NONE])
+                }
+                .expect("Mesa's surfaceless EGL display");
+                egl.initialize(display).expect("EGL initialised");
+                let wanted = [
+                    [egl::SURFACE_TYPE, egl::PBUFFER_BIT],
+                    [egl::RENDERABLE_TYPE, egl::OPENGL_BIT],
+                    [egl::RED_SIZE, 8],
+                    [egl::GREEN_SIZE, 8],
+                    [egl::BLUE_SIZE, 8],
+                    [egl::ALPHA_SIZE, 8],
+                ];
+                let config = egl
+                    .choose_first_config(display, &[wanted.as_flattened(), &[egl::NONE]].concat())
+                    .expect("EGL configurations")
+                    .expect("a fitting EGL configuration");
+                // The pages are drawn into a framebuffer of their own.
+                let surface = egl
+                    .create_pbuffer_surface(
+                        display,
+                        config,
+                        &[egl::WIDTH, 1, egl::HEIGHT, 1, egl::NONE],
+                    )
+                    .expect("an EGL surface");
+                egl.bind_api(egl::OPENGL_API).expect("desktop OpenGL");
+                let version = [
+                    egl::CONTEXT_MAJOR_VERSION,
+                    3,
+                    egl::CONTEXT_MINOR_VERSION,
+                    2,
+                    egl::CONTEXT_OPENGL_PROFILE_MASK,
+                    egl::CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    egl::NONE,
+                ];
+                let context = egl
+                    .create_context(display, config, None, &version)
+                    .expect("an OpenGL 3.2 core context");
+                egl.make_current(display, Some(surface), Some(surface), Some(context))
+                    .expect("the context is current");
+                // SAFETY: the context is current.
+                let gl = unsafe {
+                    glow::Context::from_loader_function(|name| {
+                        egl.get_proc_address(name)
+                            .map_or(std::ptr::null(), |f| f as *const _)
+                    })
+                };
+                let this = Self {
+                    egl,
+                    display,
+                    surface,
+                    context,
+                };
+                (this, gl)
+            }
+        }
+
+        impl Drop for Context {
+            fn drop(&mut self) {
+                let _ = self.egl.make_current(self.display, None, None, None);
+                let _ = self.egl.destroy_context(self.display, self.context);
+                let _ = self.egl.destroy_surface(self.display, self.surface);
+            }
+        }
+    }
+
+    mod offscreen {
+        use super::*;
+
+        pub struct OffscreenGl {
+            w: usize,
+            h: usize,
+            gl: Arc<glow::Context>,
+            painter: egui_glow::Painter,
+            fbo: glow::Framebuffer,
+            color_tex: glow::Texture,
+            depth_rbo: glow::Renderbuffer,
+            /// Last, so that it outlives what it holds.
+            _context: super::context::Context,
+        }
+
+        impl OffscreenGl {
+            pub fn new(w: usize, h: usize) -> Self {
+                let (context, gl) = super::context::Context::new();
+                #[allow(clippy::arc_with_non_send_sync)]
+                let gl = Arc::new(gl);
 
                 // Create offscreen FBO with RGBA8 texture + DEPTH24_STENCIL8 renderbuffer
                 let (fbo, color_tex, depth_rbo) = unsafe {
@@ -207,7 +326,7 @@ mod macos_screenshots {
                     fbo,
                     color_tex,
                     depth_rbo,
-                    cgl_ctx,
+                    _context: context,
                 }
             }
 
@@ -274,8 +393,6 @@ mod macos_screenshots {
                     self.gl.delete_framebuffer(self.fbo);
                     self.gl.delete_texture(self.color_tex);
                     self.gl.delete_renderbuffer(self.depth_rbo);
-                    CGLSetCurrentContext(std::ptr::null_mut());
-                    CGLDestroyContext(self.cgl_ctx);
                 }
             }
         }
@@ -291,7 +408,7 @@ mod macos_screenshots {
     }
 
     fn capture_page(
-        gl: &mut cgl::OffscreenGl,
+        gl: &mut offscreen::OffscreenGl,
         snap: &mut SnapshotGui,
         out_dir: &Path,
         filename: &str,
@@ -326,7 +443,7 @@ mod macos_screenshots {
 
         let w = (EDITOR_SIZE.0 as f32 * NATIVE_PPP) as usize;
         let h = (EDITOR_SIZE.1 as f32 * NATIVE_PPP) as usize;
-        let mut gl = cgl::OffscreenGl::new(w, h);
+        let mut gl = offscreen::OffscreenGl::new(w, h);
 
         // 1. Capture first-launch OS onboarding prompt (NoFirmware state)
         {
@@ -489,7 +606,7 @@ mod macos_screenshots {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {
-    macos_screenshots::main();
+    screenshots::main();
 }

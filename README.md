@@ -104,7 +104,7 @@ Tests that exercise the live FR30 OS read `$K5000_FW_PATH` (and skip if unset):
 K5000_FW_PATH=/path/to/STMATE.SYS cargo test --workspace --release
 ```
 
-To regenerate the README screenshots on macOS (OpenGL 3.2 Core offscreen FBO):
+To regenerate the README screenshots on macOS or Linux (OpenGL 3.2 Core offscreen FBO; on Linux through EGL, where Mesa's software renderer is enough):
 
 ```sh
 cargo build --release -p k5000rs-plugin --example screenshots
